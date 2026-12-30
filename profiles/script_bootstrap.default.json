@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "description": "MiniWorld Lua 桥自动注入配方。默认坐标基于真机实测（客户区 2560x1494，右下角 Lua 脚本编辑器 WebView 已打开且为默认模板）。coord_mode='ratio' 表示按客户区宽高的比例坐标，分辨率改变时按比例缩放；也可改为 'client_px' 固定像素。",
+  "ref_client_size": [2560, 1494],
+  "editor_hints": {
+    "file_menu_ratio": [0.58125, 0.5207497],
+    "debug_menu_ratio": [0.79921875, 0.5207497],
+    "code_area_ratio": [0.76171875, 0.7697457],
+    "run_button_ratio": [0.5390625, 0.9409625]
+  },
+  "save_mode": "hotkey",
+  "pre_inject_steps": [
+    {"op": "focus_game"}
+  ],
+  "inject_steps": [
+    {"op": "paste_bridge", "x": 0.76171875, "y": 0.7697457, "coord_mode": "ratio", "clear_existing": true, "label": "点击代码区-全选-粘贴Lua桥"}
+  ],
+  "save_steps": [
+    {"op": "hotkey", "combo": "ctrl+s", "label": "保存脚本(Ctrl+S)"}
+  ],
+  "run_steps": [
+    {"op": "click", "x": 0.5390625, "y": 0.9409625, "coord_mode": "ratio", "button": "left", "clicks": 1, "label": "点击编辑器左下角蓝色运行按钮", "after_ms": 300}
+  ]
+}

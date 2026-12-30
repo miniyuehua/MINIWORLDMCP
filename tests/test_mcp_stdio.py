@@ -38,6 +38,9 @@ async def _run_client_test(tmp_dir: Path):
                 "mw_block_place_blocks", "mw_spawn_prefab", "mw_save_import_profile",
                 "mw_fgui_probe", "mw_fgui_find", "mw_fgui_act", "mw_ui_coord_convert",
                 "mw_ui_shot", "mw_world_coords", "mw_axis_marker", "mw_official_tool",
+                "mw_game_status", "mw_game_launch", "mw_input_helper", "mw_editor_live_view",
+                "mw_script_recipe", "mw_script_auto_install",
+                "mw_official_mcp_status", "mw_official_mcp_call", "mw_script_inject_official",
             }
             missing = expected - names
             assert not missing, f"missing MCP tools: {missing}"
@@ -45,6 +48,11 @@ async def _run_client_test(tmp_dir: Path):
             for t in tools.tools:
                 assert t.annotations is not None, f"tool {t.name} missing ToolAnnotations"
             print(f"MCP stdio tools count: {len(names)}")
+
+            # 0. 一键自动注入 dry_run：返回规划坐标而不触碰真实鼠标
+            r0 = await session.call_tool("mw_script_auto_install", {"dry_run": True})
+            assert not r0.isError
+            assert r0.structuredContent["ok"] is True and len(r0.structuredContent["planned_input_steps"]) >= 5
 
             # 1. 非游戏工具：模型离线打包
             glb = tmp_dir / "box.glb"

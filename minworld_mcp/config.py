@@ -38,6 +38,9 @@ def default_config() -> dict[str, Any]:
         "http_token": os.environ.get("MW_MCP_HTTP_TOKEN", ""),
         "audit_log": True,
         "result_summary_chars": 4000,
+        "script_recipe_path": "",
+        "input_helper_idle_timeout": 14400,
+        "official_mcp_url": os.environ.get("MW_OFFICIAL_MCP_URL", "http://127.0.0.1:7800/mcp"),
     }
 
 
@@ -76,6 +79,9 @@ _ALLOWED_CONFIG_SCHEMA: dict[str, tuple[type, tuple[float, float] | None]] = {
     "http_token": (str, None),
     "audit_log": (bool, None),
     "result_summary_chars": (int, (500, 100000)),
+    "script_recipe_path": (str, None),
+    "input_helper_idle_timeout": (int, (60, 86400)),
+    "official_mcp_url": (str, None),
 }
 
 

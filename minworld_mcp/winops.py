@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import contextlib
 import time
 from pathlib import Path
 from typing import Any
@@ -16,31 +17,71 @@ from PIL import ImageGrab
 
 from .config import get_config, RUNTIME_DIR
 
-user32 = ctypes.windll.user32
+user32 = ctypes.WinDLL("user32", use_last_error=True)
+user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+user32.GetThreadDpiAwarenessContext.argtypes = []
+user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+user32.GetAwarenessFromDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+user32.GetAwarenessFromDpiAwarenessContext.restype = ctypes.c_int
+user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+user32.SetCursorPos.restype = ctypes.c_bool
+user32.GetCursorPos.argtypes = [ctypes.POINTER(ctypes.c_long)]
+user32.GetCursorPos.restype = ctypes.c_bool
+user32.ClientToScreen.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+user32.ClientToScreen.restype = ctypes.c_bool
+
+_DPI_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+
+
+@contextlib.contextmanager
+def thread_dpi_v2():
+    """临时把当前线程固定为 Per-Monitor DPI Aware V2 上下文（物理像素），退出时恢复原上下文。
+
+    实测 Python 进程内 COM/PIL/第三方库可能把线程 DPI 上下文改回 UNAWARE（导致坐标被按 150% 缩放），
+    因此所有窗口几何与鼠标操作都必须在该上下文块内执行，而不能只依赖进程级一次性设置。
+    """
+    prev = None
+    try:
+        prev = user32.SetThreadDpiAwarenessContext(_DPI_CONTEXT_PER_MONITOR_AWARE_V2)
+    except Exception:
+        prev = None
+    try:
+        yield
+    finally:
+        if prev:
+            try:
+                user32.SetThreadDpiAwarenessContext(ctypes.c_void_p(prev))
+            except Exception:
+                pass
+
+
+def _cursor_pos_v2() -> tuple[int, int]:
+    pt = (ctypes.c_long * 2)(0, 0)
+    with thread_dpi_v2():
+        user32.GetCursorPos(ctypes.cast(pt, ctypes.c_void_p))
+    return int(pt[0]), int(pt[1])
 
 
 def enable_dpi_awareness() -> bool:
-    """启用 Per-Monitor DPI Awareness V2，使 GetClientRect / ClientToScreen / 截图 / 鼠标注入全部处于物理像素空间。
+    """尝试启用进程级 Per-Monitor DPI Awareness，并返回当前线程上下文是否为 Aware（2）。
 
-    在 150% 缩放（DPI=144）的机器上，若进程非 DPI 感知，Windows 会把窗口矩形虚拟化为 2/3 尺寸，
-    导致“截图上的像素位置”和“鼠标点击位置”差 1.5 倍。此函数必须在任何窗口操作前调用。
+    即使进程清单锁定了 UNAWARE 导致进程级设置失败，thread_dpi_v2() 仍会在每次 API 调用时强制物理像素。
     """
     try:
-        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
-            return True
+        with thread_dpi_v2():
+            ctx = user32.GetThreadDpiAwarenessContext()
+            if user32.GetAwarenessFromDpiAwarenessContext(ctx) == 2:
+                return True
     except Exception:
         pass
     try:
-        hr = ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
-        if hr == 0:
-            return True
+        if user32.SetProcessDpiAwarenessContext(_DPI_CONTEXT_PER_MONITOR_AWARE_V2):
+            with thread_dpi_v2():
+                return True
     except Exception:
         pass
-    try:
-        return bool(user32.SetProcessDPIAware())
-    except Exception:
-        return False
+    return False
 
 
 DPI_AWARE = enable_dpi_awareness()
@@ -236,28 +277,21 @@ def focus_window(hwnd: int) -> None:
 
 def get_client_geometry(hwnd: int) -> dict[str, Any]:
     """获取窗口客户区几何信息（全部为物理像素，原点为客户区左上角而非外框左上角）。"""
-    l, t, r, b = win32gui.GetWindowRect(hwnd)
-    iconic = bool(win32gui.IsIconic(hwnd)) or l <= -10000
-    _flags, _show, _minp, _maxp, rcNormal = win32gui.GetWindowPlacement(hwnd)
-    rl, rt, rr, rb = rcNormal if iconic else (l, t, r, b)
-    cr = win32gui.GetClientRect(hwnd)  # (left, top, right, bottom)
-    cw, ch = int(cr[2] - cr[0]), int(cr[3] - cr[1])
-    pt = win32gui.ClientToScreen(hwnd, (int(cr[0]), int(cr[1])))
-    ox, oy = int(pt[0]), int(pt[1])
-    dpi = 96
-    try:
-        dpi = int(user32.GetDpiForWindow(hwnd) or 96)
-    except Exception:
-        pass
-    # 若宿主进程已固化为 DPI unaware，系统 API 返回逻辑像素，手动按缩放比换算为物理像素
+    with thread_dpi_v2():
+        l, t, r, b = win32gui.GetWindowRect(hwnd)
+        iconic = bool(win32gui.IsIconic(hwnd)) or l <= -10000
+        _flags, _show, _minp, _maxp, rcNormal = win32gui.GetWindowPlacement(hwnd)
+        rl, rt, rr, rb = rcNormal if iconic else (l, t, r, b)
+        cr = win32gui.GetClientRect(hwnd)  # (left, top, right, bottom)
+        cw, ch = int(cr[2] - cr[0]), int(cr[3] - cr[1])
+        pt = win32gui.ClientToScreen(hwnd, (int(cr[0]), int(cr[1])))
+        ox, oy = int(pt[0]), int(pt[1])
+        dpi = 96
+        try:
+            dpi = int(user32.GetDpiForWindow(hwnd) or 96)
+        except Exception:
+            pass
     logical_fallback = False
-    if not DPI_AWARE and dpi != 96 and cw > 0:
-        ratio = dpi / 96.0
-        # 逻辑客户区宽度通常恰好对应 rcNormal 宽扣掉边框
-        if abs(cw - int(round((rr - rl) / ratio))) < 4:
-            cw, ch = int(round(cw * ratio)), int(round(ch * ratio))
-            ox, oy = int(round(ox * ratio)), int(round(oy * ratio))
-            logical_fallback = True
     return {
         "hwnd": hwnd,
         "iconic": iconic,
@@ -267,6 +301,7 @@ def get_client_geometry(hwnd: int) -> dict[str, Any]:
         "dpi": dpi,
         "dpi_scale": round(dpi / 96.0, 4),
         "process_dpi_aware": DPI_AWARE,
+        "thread_dpi_v2_enforced": True,
         "logical_virtualized_fallback": logical_fallback,
         "coord_space": "client_px",
     }
@@ -286,7 +321,8 @@ def screenshot_game(hwnd: int | None = None, save: bool = True, scope: str = "cl
         l, t = geo["client_origin_screen"]
         w, h = geo["client_size"]
         space = "client_px"
-    img = ImageGrab.grab(bbox=(l, t, l + w, t + h), all_screens=True)
+    with thread_dpi_v2():
+        img = ImageGrab.grab(bbox=(l, t, l + w, t + h), all_screens=True)
     p = None
     if save:
         d = RUNTIME_DIR / "screenshots"
@@ -355,31 +391,91 @@ def _move_cursor_abs(sx: int, sy: int) -> str:
 
 
 def click_at(hwnd: int | None = None, x: float = 0, y: float = 0, normalized: bool = True,
-             button: str = "left", clicks: int = 1, focus: bool = True, space: str = "client_px") -> dict[str, Any]:
-    """在客户区物理像素（默认）/外框像素/屏幕像素空间执行点击，并回读真实光标位置核验落点。"""
+             button: str = "left", clicks: int = 1, focus: bool = True, space: str = "client_px",
+             strict: bool = False) -> dict[str, Any]:
+    """在客户区物理像素（默认）/外框像素/屏幕像素空间执行点击，并回读真实光标位置核验落点。
+
+    strict=True 时若 SetCursorPos 被 UIPI 拒绝或光标未到达目标（±2px 容差），抛出 RuntimeError 而不是静默点错。
+    """
     hwnd = find_game_window(hwnd=hwnd)
-    if focus:
-        focus_window(hwnd)
-    sx, sy = _to_screen_xy(hwnd, x, y, normalized, space)
-    move_method = _move_cursor_abs(sx, sy)
-    time.sleep(0.06)
-    for _ in range(clicks):
-        _send_mouse_button(button, True)
-        time.sleep(0.035)
-        _send_mouse_button(button, False)
-        time.sleep(0.09)
-    try:
-        ax, ay = win32api.GetCursorPos()
-    except Exception:
-        ax, ay = sx, sy
-    geo = get_client_geometry(hwnd)
-    ox, oy = geo["client_origin_screen"]
+    with thread_dpi_v2():
+        if focus:
+            focus_window(hwnd)
+            with thread_dpi_v2():
+                pass
+        # 重新在 V2 上下文内计算客户区原点与目标像素
+        if space == "screen_px":
+            sx, sy = int(round(x)), int(round(y))
+        else:
+            geo = get_client_geometry(hwnd)
+            if geo["iconic"] or geo["client_size"][0] <= 0:
+                raise RuntimeError("游戏窗口处于最小化状态，不能执行坐标点击。")
+            if space == "window_px":
+                l, t, _w, _h = get_window_rect(hwnd)
+                sx = l + (int(x * _w) if normalized else int(round(x)))
+                sy = t + (int(y * _h) if normalized else int(round(y)))
+            else:
+                ox, oy = geo["client_origin_screen"]
+                cw, ch = geo["client_size"]
+                sx = ox + (int(round(x * cw)) if normalized else int(round(x)))
+                sy = oy + (int(round(y * ch)) if normalized else int(round(y)))
+        set_ok = bool(user32.SetCursorPos(int(sx), int(sy)))
+        time.sleep(0.06)
+        ax, ay = _cursor_pos_v2()
+        landed_before_click = abs(ax - sx) <= 2 and abs(ay - sy) <= 2
+        uipi_blocked = (not set_ok) or (not landed_before_click)
+        if strict and uipi_blocked:
+            raise RuntimeError(
+                f"鼠标坐标注入被拦截（SetCursorPos={set_ok}，目标屏幕像素=({sx},{sy})，实际光标=({ax},{ay})）。"
+                "原因：目标游戏窗口以【管理员权限（High IL）】运行，Windows UIPI 禁止普通权限进程向其注入鼠标输入。"
+                "请调用 mw_input_helper(op='start') 授权一次 UAC 提权小助手，或以管理员身份运行 AI 外壳。"
+            )
+        move_method = "SetCursorPos(V2)" if set_ok else "SetCursorPos(BLOCKED)"
+        for _ in range(clicks):
+            _send_mouse_button(button, True)
+            time.sleep(0.035)
+            _send_mouse_button(button, False)
+            time.sleep(0.09)
+        ax, ay = _cursor_pos_v2()
+        geo = get_client_geometry(hwnd)
+        ox, oy = geo["client_origin_screen"]
     return {
         "target_screen_px": [sx, sy], "actual_cursor_screen_px": [ax, ay],
         "actual_client_px": [ax - ox, ay - oy], "offset_px": [ax - sx, ay - sy],
+        "set_cursor_ok": set_ok, "uipi_blocked": uipi_blocked,
         "move_method": move_method, "coord_space": "client_px", "dpi_scale": geo["dpi_scale"],
         "button": button, "clicks": clicks,
     }
+
+
+def alt_tab_to_window(target_hwnd: int, max_attempts: int = 20, timeout: float = 25.0) -> bool:
+    """通过系统 Alt+Tab 切换器把窗口（包括高权限游戏窗口）切到前台。
+
+    原理：Alt+Tab 窗口切换器由桌面外壳 explorer.exe 处理，不受目标窗口高完整性级别（UIPI）阻断。
+    仅切换前台与解除最小化，不向高权限窗口注入鼠标点击。
+    """
+    deadline = time.monotonic() + timeout
+    # 记录切换前的窗口用于循环检测
+    seen: set[int] = set()
+    for _ in range(max_attempts):
+        if time.monotonic() > deadline:
+            break
+        win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
+        time.sleep(0.07)
+        win32api.keybd_event(win32con.VK_TAB, 0, 0, 0)
+        time.sleep(0.06)
+        win32api.keybd_event(win32con.VK_TAB, 0, win32con.KEYEVENTF_KEYUP, 0)
+        time.sleep(0.05)
+        win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+        time.sleep(0.45)
+        fg = win32gui.GetForegroundWindow()
+        if fg == target_hwnd and not win32gui.IsIconic(target_hwnd):
+            return True
+        if fg in seen and fg != target_hwnd:
+            # 在有限窗口集合内循环仍未命中，继续额外尝试几次兜底
+            pass
+        seen.add(fg)
+    return bool(win32gui.GetForegroundWindow() == target_hwnd and not win32gui.IsIconic(target_hwnd))
 
 
 def press_key(key: str, hold_ctrl: bool = False, hold_alt: bool = False) -> None:

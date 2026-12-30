@@ -22,7 +22,7 @@ from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from . import fgui_client, winops
+from . import fgui_client, input_helper, launcher, official_mcp, script_bootstrap, winops
 from .bridge import BridgeError, BridgeOfflineError, BridgeTimeoutError, FileBridge
 from .config import RUNTIME_DIR, get_config, get_lua_script, update_config
 from .importer import load_profile, run_full_import, save_profile
@@ -59,7 +59,8 @@ mcp = FastMCP(
         "用 mw_world_coords 换算与相对朝向偏移，用 mw_axis_marker 放置红X绿Y蓝Z三色轴标定模型尺寸/原点。"
         "【结果契约】结构化数据在 structuredContent；业务失败 isError=false 且 success=false，查看 error.code 修正参数；"
         "超时（error.code=TIMEOUT）代表 outcome=unknown、retryable=false，调用方重试非幂等操作前必须先查询状态，避免重复生成。"
-        "【首次引导】调用 mw_bridge_get_script 把 Lua 脚本放进剪贴板，让用户粘贴到 UGC3.0 地图【世界节点脚本】并运行地图一次。"
+        "【首次引导】优先调用 mw_script_auto_install 一键全自动拉起游戏并用屏幕坐标粘贴/保存/运行 Lua 桥（若游戏以管理员运行，会弹一次 UAC 请用户授权输入小助手后本次会话复用）；"
+        "也可调用 mw_bridge_get_script 把 Lua 脚本放进剪贴板人工粘贴一次。配方坐标用 mw_script_recipe 查看与标定。"
         "【模型导入】mw_model_prepare_package 离线打包 -> mw_model_import_auto 全自动导入（优先 FGUI 语义点击）-> "
         "mw_model_set / mw_model_attach 挂载验证。做编辑器资产/预制体扩展可用 mw_official_tool 调用内置 luascript.ugc.mcp.tools.*。"
     ),
@@ -640,6 +641,147 @@ def mw_axis_marker(
         "op": op, "x": x, "y": y, "z": z, "length": length, "group_id": group_id or None,
         "blockid": blockid, "target": target,
     }, timeout=20)
+
+
+# ============================================================================
+# 7.5 游戏自动拉起与屏幕坐标 Lua 桥自动注入
+# ============================================================================
+@mcp.tool(annotations=RO)
+def mw_game_status() -> Any:
+    """检查迷你世界进程、进程权限级别（IL）、窗口几何、UAC 弹窗、输入小助手与 Lua 桥在线状态（只读）。"""
+    def _run():
+        st = launcher.game_status()
+        st["input_helper"] = input_helper.helper_status()
+        return st
+    return _safe_call("mw_game_status", _run)
+
+
+@mcp.tool(annotations=IDEM)
+def mw_game_launch(launch_if_missing: bool = True, restore_window: bool = True, allow_uac: bool = False,
+                   timeout: float = 120.0) -> Any:
+    """自动拉起迷你世界微端启动器（自动携带登录参数）并等待游戏窗口，支持 Alt+Tab 系统级恢复窗口到前台。"""
+    def _run():
+        hwnd, meta = launcher.ensure_game_window(launch_if_missing=launch_if_missing, timeout=timeout)
+        out: dict[str, Any] = {"ok": hwnd is not None, "hwnd": hwnd, "launch": meta}
+        if hwnd and restore_window:
+            out["restore"] = launcher.restore_game_window(hwnd, allow_uac=allow_uac)
+        st = launcher.game_status()
+        st.pop("lua_bridge", None)
+        out["game_status"] = st
+        if not hwnd:
+            out["error"] = _err("GAME_WINDOW_NOT_FOUND", "游戏窗口未在超时内出现；若有 UAC 或登录弹窗请先确认。", retryable=True)
+        return out
+    return _safe_call("mw_game_launch", _run)
+
+
+@mcp.tool(annotations=IDEM)
+def mw_input_helper(op: str = "status", allow_uac: bool = True, uac_timeout: float = 90.0,
+                    idle_timeout: int = 14400) -> Any:
+    """管理提权输入小助手（仅监听 127.0.0.1、白名单鼠标键盘/剪贴板操作，绝不执行任意代码）。
+    op=status 查询；op=start 启动（MCP 非管理员而游戏为管理员时会弹一次 Windows UAC，用户点「是」后本次会话复用）；op=stop 关闭小助手。
+    """
+    def _run():
+        try:
+            if op == "status":
+                return {"ok": True, "python_is_admin": winops.python_is_admin(), "helper": input_helper.helper_status(),
+                        "manual_bat": str(input_helper.manual_launcher_bat_path())}
+            if op == "start":
+                if winops.python_is_admin():
+                    return {"ok": True, "mode": "local_admin", "message": "当前 MCP 进程已是管理员权限，可直接本地执行屏幕点击，无需小助手。", "helper": input_helper.helper_status()}
+                st, meta = input_helper.ensure_helper(allow_uac=allow_uac, uac_timeout=uac_timeout, idle_timeout=idle_timeout)
+                return {"ok": True, "mode": "helper", "helper": st, "meta": meta}
+            if op == "stop":
+                return {"ok": True, **input_helper.stop_helper()}
+            return {"ok": False, "success": False, "error": _err("INVALID_PARAMS", "op 必须是 status / start / stop")}
+        except input_helper.HelperError as e:
+            return {
+                "ok": False, "success": False, "error": _err(e.code, str(e)),
+                "manual_bat": str(input_helper.manual_launcher_bat_path()),
+                "manual_steps": "在资源管理器中右键此 .bat 文件 -> 以管理员身份运行（保持黑窗口开着），再调用 mw_input_helper(op='status') 确认 running=true。",
+            }
+    return _safe_call("mw_input_helper", _run)
+
+
+@mcp.tool(annotations=RO)
+def mw_editor_live_view() -> Any:
+    """返回游戏内嵌 Lua 脚本编辑器实时背景帧（WebViewBG.png）。即使主游戏窗口最小化，也能看到脚本编辑器画面与新旧程度。"""
+    started = time.monotonic()
+    png, meta = script_bootstrap.editor_live_background()
+    images = [_img_content(png)] if png else None
+    meta["hint"] = "图片像素空间是编辑器面板自身尺寸（通常 1120x765），不能直接当作客户区坐标点击；需要点击时先恢复主窗口并用 mw_ui_screenshot。"
+    return _respond("mw_editor_live_view", meta, images=images, started=started)
+
+
+@mcp.tool(annotations=RW)
+def mw_script_recipe(action: str = "get", section: str = "inject_steps", index: int = -1,
+                     step: dict[str, Any] | None = None, steps: list[dict[str, Any]] | None = None,
+                     client_w: int = 0, client_h: int = 0) -> Any:
+    """查看或标定「Lua 脚本自动注入」的屏幕点击配方。
+    section: pre_inject_steps / inject_steps / save_steps / run_steps / open_editor_steps。
+    action: get / set_steps / append_step / set_step / reset。
+    step 支持 op=click(x,y,coord_mode='ratio'或'client_px') / hotkey(combo) / key(key) / paste_bridge / save_editor / sleep(ms)。
+    若传 client_w/client_h，传 client_px 坐标的 step 会自动转成比例坐标，换分辨率也不易错位。
+    """
+    return _safe_call("mw_script_recipe", script_bootstrap.manage_recipe,
+                      action=action, section=section, index=index, step=step, steps=steps, client_w=client_w, client_h=client_h)
+
+
+@mcp.tool(annotations=RO)
+def mw_official_mcp_status() -> Any:
+    """查询游戏内置官方 MCP（默认 http://127.0.0.1:7800/mcp，uprefab-mcp，约 118 个工具）是否在线、已登录 uin、可用工具数。"""
+    return _safe_call("mw_official_mcp_status", official_mcp.OfficialMCPClient().status)
+
+
+@mcp.tool(annotations=RW)
+def mw_official_mcp_call(tool_name: str, arguments: dict[str, Any] | None = None, confirm: bool = False) -> Any:
+    """代理调用游戏内置官方 MCP 的任意工具（create_prefab / create_script_component / list_map_resources / set_property / place_blueprint 等）。
+    delete_*/remove_* 等破坏性工具必须 confirm=True 才执行。注意该接口走纯 HTTP，无需 Lua 桥在线、无需管理员权限。
+    """
+    return _safe_call("mw_official_mcp_call", official_mcp.OfficialMCPClient().proxy_call,
+                      tool_name, arguments or {}, confirm=confirm)
+
+
+@mcp.tool(annotations=IDEM)
+def mw_script_inject_official(attach_to_world: bool = True, run_in_editor: bool = True,
+                              run_env: str = "run_and_edit", open_editor: bool = False) -> Any:
+    """【无鼠标/免管理员】通过游戏内置官方 MCP 的 create_script_component 直接把 Lua 桥源码写入地图并挂载世界节点（同 uiid 原地更新，不重复创建）。
+    注意：已启动的地图运行会话需重开/重新运行一次让新挂载组件启动；之后地图每次加载都会自动启动桥。
+    """
+    def _run():
+        om = official_mcp.OfficialMCPClient()
+        if not om.is_available():
+            return {"ok": False, "success": False, "error": _err("OFFICIAL_MCP_OFFLINE", f"内置官方 MCP {om.url} 不可达（需新版客户端且已进入地图）。", retryable=True)}
+        return om.inject_bridge_script(attach_to_world=attach_to_world, run_in_editor=run_in_editor, run_env=run_env, open_editor=open_editor)
+    return _safe_call("mw_script_inject_official", _run)
+
+
+@mcp.tool(annotations=IDEM)
+def mw_script_auto_install(launch_game_if_missing: bool = True, allow_uac: bool = False, uac_timeout: float = 90.0,
+                           game_launch_timeout: float = 150.0, bridge_wait_timeout: float = 45.0,
+                           run_after_inject: bool = True, dry_run: bool = False,
+                           use_official_mcp: bool = True, click_run_with_helper: bool = False) -> Any:
+    """一键全自动引导 Lua 桥：① 桥已在线则直接幂等返回 → ② 默认优先用游戏内置官方 MCP 无头写入脚本代码并挂到世界节点（免鼠标/免管理员） → ③ 若无内置接口或显式 use_official_mcp=False，则用屏幕坐标配方点击编辑器粘贴/保存/运行 Lua 桥并轮询上线。
+    屏幕坐标路径若遇游戏高权限且未开输入小助手，附手动启动输入小助手的 .bat 路径。
+    """
+    started = time.monotonic()
+    try:
+        res = script_bootstrap.auto_bootstrap_bridge(
+            launch_game_if_missing=launch_game_if_missing, allow_uac=allow_uac, uac_timeout=uac_timeout,
+            game_launch_timeout=game_launch_timeout, bridge_wait_timeout=bridge_wait_timeout,
+            run_after_inject=run_after_inject, dry_run=dry_run,
+            use_official_mcp=use_official_mcp, click_run_with_helper=click_run_with_helper,
+        )
+    except Exception as e:
+        return _respond("mw_script_auto_install", {"ok": False, "success": False, "error": _err("EXEC_FAILED", f"{type(e).__name__}: {e}")}, started=started)
+    images = []
+    png = res.pop("_screenshot_png", None) or res.pop("screenshot_png_final", None)
+    res.pop("screenshot_png_final", None)
+    if png:
+        images.append(_img_content(png))
+    ok = bool(res.get("ok"))
+    is_err = (not ok) and (res.get("error") or {}).get("code") in ("TIMEOUT",)
+    res.setdefault("success", ok)
+    return _respond("mw_script_auto_install", res, is_error=is_err, images=images or None, started=started)
 
 
 # ============================================================================
