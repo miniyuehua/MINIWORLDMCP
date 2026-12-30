@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8.0
+luaparser>=4.0
+lupa>=2.0

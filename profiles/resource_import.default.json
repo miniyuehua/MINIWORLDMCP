@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "calibrated": false,
+  "comment": "游戏窗口内归一化坐标（0~1，相对窗口左上角）。首次由 AI 通过 mw_ui_screenshot + mw_ui_click 视觉标定后，调用 mw_save_import_profile 保存为 calibrated=true，之后 mw_model_import_auto 可一键全自动导入。",
+  "before_file_dialog": [
+    {"name": "open_resource_center", "action": "click", "x": 0.95, "y": 0.08, "button": "left", "wait_sec": 1.5},
+    {"name": "select_model_tab", "action": "click", "x": 0.14, "y": 0.20, "button": "left", "wait_sec": 0.8},
+    {"name": "click_new_model", "action": "click", "x": 0.90, "y": 0.88, "button": "left", "wait_sec": 0.8},
+    {"name": "click_import_external", "action": "click", "x": 0.86, "y": 0.93, "button": "left", "wait_sec": 1.5}
+  ],
+  "after_file_dialog": [
+    {"name": "confirm_import", "action": "click", "x": 0.63, "y": 0.78, "button": "left", "wait_sec": 3.0, "optional": true}
+  ],
+  "copy_id_steps": [
+    {"name": "right_click_new_model", "action": "click", "button": "right", "x": 0.20, "y": 0.32, "wait_sec": 0.6},
+    {"name": "click_copy_resource_id", "action": "click", "button": "left", "x": 0.24, "y": 0.45, "wait_sec": 0.5}
+  ],
+  "import_wait_sec": 5.0
+}
