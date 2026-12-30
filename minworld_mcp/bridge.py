@@ -23,6 +23,11 @@ class BridgeOfflineError(BridgeError):
     pass
 
 
+class BridgeTimeoutError(BridgeError):
+    """指令等待超时：游戏端可能已经执行、部分执行或完全未执行（outcome=unknown）。"""
+    pass
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     unique = f"{os.getpid()}.{threading.get_ident()}.{time.monotonic_ns() % 10_000_000}"
@@ -177,7 +182,10 @@ class FileBridge:
         timeout = float(timeout if timeout is not None else self.timeout)
         cmd_id = f"{int(time.time() * 1000)}_{os.getpid() % 10000}_{int(time.monotonic() * 1000) % 1000}"
         fname = f"cmd_{cmd_id}.json"
-        payload = {"id": cmd_id, "action": action, "params": params or {}}
+        payload = {
+            "id": cmd_id, "action": action, "params": params or {},
+            "deadline_ms": int((time.time() + timeout) * 1000),
+        }
 
         # 指令写入全部活跃通道目录（Lua 端 state.processed 保证即使重复也只会执行一次；
         # 但为避免跨目录重复执行，优先只写到第一个有活跃 beacon 的目录）
@@ -188,6 +196,7 @@ class FileBridge:
         self._write_index(target_dir, pending)
 
         res_path = target_dir / f"res_{cmd_id}.json"
+        beacon_path = target_dir / BEACON_FILE
         deadline = time.monotonic() + timeout
         try:
             while time.monotonic() < deadline:
@@ -199,8 +208,18 @@ class FileBridge:
                     except (json.JSONDecodeError, UnicodeDecodeError, OSError):
                         # 文件正在写入或暂时被占用，下一轮再读
                         pass
+                # 心跳存活联动：beacon 每 10 tick（默认约 2.5s）刷新一次；连续 15s 未刷新视为桥已离线，
+                # 提前失败（最多能节省一半以上的无效超时等待），同时避免误伤单次几秒内的正常长调用。
+                try:
+                    age = time.time() - beacon_path.stat().st_mtime
+                    if age > 15.0 and time.monotonic() - (deadline - timeout) > 4.0:
+                        raise BridgeOfflineError(
+                            f"指令 {action} 等待期间 Lua 桥心跳已停止刷新（beacon 已 {age:.1f}s 未更新），脚本或地图可能已停止运行"
+                        )
+                except OSError:
+                    pass
                 time.sleep(0.08)
-            raise BridgeError(f"指令 {action} 在 {timeout:.1f}s 内未收到 Lua 桥响应（地图是否暂停或脚本是否停止运行？）")
+            raise BridgeTimeoutError(f"指令 {action} 在 {timeout:.1f}s 内未收到 Lua 桥响应（游戏可能已执行该指令，重试前请先查询状态避免重复操作）")
         finally:
             # 清理指令，防止超时后游戏恢复突然执行过期指令
             for f in list(pending):

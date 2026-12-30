@@ -36,9 +36,14 @@ async def _run_client_test(tmp_dir: Path):
                 "mw_model_attach", "mw_model_play_anim", "mw_item_add_part",
                 "mw_ui_screenshot", "mw_ui_click", "mw_ui_fill_file_dialog",
                 "mw_block_place_blocks", "mw_spawn_prefab", "mw_save_import_profile",
+                "mw_fgui_probe", "mw_fgui_find", "mw_fgui_act", "mw_ui_coord_convert",
+                "mw_ui_shot", "mw_world_coords", "mw_axis_marker", "mw_official_tool",
             }
             missing = expected - names
             assert not missing, f"missing MCP tools: {missing}"
+            # 校验所有工具都声明了 MCP 行为注解
+            for t in tools.tools:
+                assert t.annotations is not None, f"tool {t.name} missing ToolAnnotations"
             print(f"MCP stdio tools count: {len(names)}")
 
             # 1. 非游戏工具：模型离线打包
@@ -48,6 +53,7 @@ async def _run_client_test(tmp_dir: Path):
             assert not r1.isError
             txt1 = r1.content[0].text
             assert "import_file" in txt1 and "obj_zip" in txt1
+            assert r1.structuredContent and r1.structuredContent.get("ok") is True
 
             # 2. 离线状态下调用游戏桥：应返回结构化 offline=True 而不是崩溃
             r2 = await session.call_tool("mw_ping", {})
@@ -55,13 +61,17 @@ async def _run_client_test(tmp_dir: Path):
             txt2 = r2.content[0].text
             assert "offline" in txt2 and "mw_bridge_get_script" in txt2
 
-            # 3. 生成 Lua 桥脚本到临时文件（不复制剪贴板以免干扰用户）
+            # 2b. 高权限 Lua 执行默认 confirm 守卫：业务拒绝 isError=False
+            r2b = await session.call_tool("mw_lua_exec", {"code": "return 1"})
+            assert not r2b.isError
+            assert r2b.structuredContent["error"]["code"] == "CONFIRM_REQUIRED"
+
+            # 3. 生成 Lua 桥脚本（完整内容在 structuredContent，文本块为可读摘要）
             r3 = await session.call_tool("mw_bridge_get_script", {"auto_copy": False, "include_code": True})
             assert not r3.isError
-            parsed3 = json.loads(r3.content[0].text)
-            payload3 = parsed3.get("result", parsed3) if isinstance(parsed3, dict) else {}
-            script = payload3["script_text"]
+            script = r3.structuredContent["script_text"]
             assert "DoPeriodicTask" in script and "mw_mcp_beacon.json" in script
+            assert "simulateClick" in script and "ui_coord_convert" in script
 
             # 4. 列出桌面窗口工具可用
             r4 = await session.call_tool("mw_ui_list_windows", {})

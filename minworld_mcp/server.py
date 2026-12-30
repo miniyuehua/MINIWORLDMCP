@@ -1,12 +1,29 @@
-"""Standard MCP Server exposing MiniWorld automation tools (stdio / Streamable HTTP)."""
+"""Standard MCP Server exposing MiniWorld automation tools (stdio / Streamable HTTP).
+
+Contract conventions (aligned with production MCP servers):
+- structuredContent is the authoritative machine-readable result; text block is a readable summary for large payloads.
+- Business rejections (INVALID_PARAMS, NOT_FOUND, CONFIRM_REQUIRED, STALE_REF, EXEC_FAILED...) return isError=False with
+  success=false and a structured error{code,message,outcome,retryable}.
+- Transport failures (BRIDGE_OFFLINE, TIMEOUT) are reported with clear codes; timeouts carry outcome="unknown" and
+  retryable=false so AI never blindly retries non-idempotent mutations. Health tools (mw_ping / mw_bridge_status) keep
+  offline responses as normal results (isError=False) for convenient diagnostics.
+"""
 from __future__ import annotations
 
+import asyncio
+import base64
 import json
+import os
+import time
+from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP, Image
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from .bridge import BridgeError, BridgeOfflineError, FileBridge
+from . import fgui_client, winops
+from .bridge import BridgeError, BridgeOfflineError, BridgeTimeoutError, FileBridge
 from .config import RUNTIME_DIR, get_config, get_lua_script, update_config
 from .importer import load_profile, run_full_import, save_profile
 from .model_tools import (
@@ -15,342 +32,420 @@ from .model_tools import (
     prepare_model_package,
     snapshot_model_files,
 )
-from . import winops
+
+KNOWN_BIZ_CODES = {
+    "INVALID_PARAMS", "UNKNOWN_TOOL", "NOT_FOUND", "NOT_SUPPORTED", "CONFIRM_REQUIRED",
+    "STALE_REF", "SESSION_UNAVAILABLE", "VALIDATION_FAILED", "TOOL_UNAVAILABLE",
+    "REVISION_MISMATCH", "EXEC_FAILED", "COMMAND_EXPIRED",
+}
+
+RO = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
+RW = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+IDEM = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True)
+DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
+LUA_EXEC = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
 
 mcp = FastMCP(
     "MiniWorld MCP",
     instructions=(
-        "迷你世界 UGC3.0 自动化与 3D 模型控制服务。底层通过游戏内 Lua 桥脚本调用官方 API。"
-        "首次使用：调用 mw_bridge_get_script 把 Lua 桥脚本放进剪贴板，指导用户在地图【世界节点脚本】粘贴并运行一次；"
-        "之后所有指令都通过 MCP 工具远程下发。做外部 3D 模型导入：先 mw_model_prepare_package 生成资源包，"
-        "再 mw_model_import_auto 自动导入并解析 modelStr，最后 mw_model_set / mw_model_attach 挂载模型。"
+        "迷你世界 3D 模型与场景自动化标准 MCP。底层通过游戏内 Lua 桥调用官方接口。"
+        "【坐标体系约定】四套显式坐标空间，绝不混用："
+        "1) fgui：FGUI 引擎根逻辑坐标（GRoot 宽高空间，不受 DPI 与窗口分辨率影响），优先用 mw_fgui_find(text=...) 按按钮文字定位，"
+        "再用 mw_fgui_act(op='click', ref=...) 在 Lua 内部 simulateClick（绕过 Windows UIPI 管理员权限限制，绝不盲点坐标）；"
+        "2) client_px：Win32 客户区物理像素（本服务已启用 Per-Monitor DPI V2），mw_ui_screenshot 返回的客户区截图上的像素坐标"
+        "可直接用 mw_ui_click(x=px, y=py, normalized=False, space='client_px') 零误差点击；"
+        "3) screen_px：Windows 屏幕物理像素（多显示器原点在主屏左上）；"
+        "4) world / block：游戏三维世界浮点坐标（Y 向上、角色脚底基准）与方块格整数坐标（格中心=bx+0.5,by+0.5,bz+0.5），"
+        "用 mw_world_coords 换算与相对朝向偏移，用 mw_axis_marker 放置红X绿Y蓝Z三色轴标定模型尺寸/原点。"
+        "【结果契约】结构化数据在 structuredContent；业务失败 isError=false 且 success=false，查看 error.code 修正参数；"
+        "超时（error.code=TIMEOUT）代表 outcome=unknown、retryable=false，调用方重试非幂等操作前必须先查询状态，避免重复生成。"
+        "【首次引导】调用 mw_bridge_get_script 把 Lua 脚本放进剪贴板，让用户粘贴到 UGC3.0 地图【世界节点脚本】并运行地图一次。"
+        "【模型导入】mw_model_prepare_package 离线打包 -> mw_model_import_auto 全自动导入（优先 FGUI 语义点击）-> "
+        "mw_model_set / mw_model_attach 挂载验证。做编辑器资产/预制体扩展可用 mw_official_tool 调用内置 luascript.ugc.mcp.tools.*。"
     ),
 )
 
 
+# ============================================================================
+# 统一响应封装、结构化错误与审计日志
+# ============================================================================
 def _bridge() -> FileBridge:
     return FileBridge()
 
 
-def _call_bridge(action: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> dict[str, Any]:
+def _summarize_for_text(value: Any, max_chars: int, depth: int = 0) -> Any:
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            if k in ("script_text",):
+                out[k] = f"<{len(str(v))} chars omitted in text; see script_path or structuredContent>"
+            else:
+                out[k] = _summarize_for_text(v, max_chars, depth + 1)
+        return out
+    if isinstance(value, list):
+        if len(value) > 6 and depth >= 1:
+            return {"_list_count": len(value), "_preview": [_summarize_for_text(x, max_chars, depth + 1) for x in value[:2]]}
+        return [_summarize_for_text(x, max_chars, depth + 1) for x in value[:12]]
+    if isinstance(value, str) and len(value) > 600 and depth >= 1:
+        return value[:600] + f"...(<truncated {len(value)} chars>)"
+    return value
+
+
+def _audit(tool_name: str, ok: bool, is_error: bool, elapsed_ms: float, extra: dict[str, Any] | None = None) -> None:
     try:
-        res = _bridge().call(action, params, timeout=timeout)
-        return {"ok": True, "data": res}
+        if not get_config().get("audit_log", True):
+            return
+        p = RUNTIME_DIR / "logs" / "audit.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        rec = {
+            "ts": round(time.time(), 3), "tool": tool_name, "ok": ok, "isError": is_error,
+            "elapsed_ms": round(elapsed_ms, 1), "pid": os.getpid(),
+        }
+        if extra:
+            rec["detail"] = extra
+        with p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass  # 审计日志失败绝不阻塞业务
+
+
+def _respond(tool_name: str, data: dict[str, Any], is_error: bool = False, images: list[ImageContent] | None = None,
+             started: float | None = None, audit_detail: dict[str, Any] | None = None) -> CallToolResult:
+    elapsed = (time.monotonic() - started) * 1000.0 if started is not None else 0.0
+    _audit(tool_name, bool(data.get("ok", data.get("success", True))), is_error, elapsed, audit_detail)
+    max_chars = int(get_config().get("result_summary_chars", 4000) or 4000)
+    full_text = json.dumps(data, ensure_ascii=False, default=str)
+    if len(full_text) > max_chars:
+        preview = _summarize_for_text(data, max_chars)
+        if isinstance(preview, dict):
+            preview["_note"] = "结果较大，文本块仅展示摘要/预览；完整结构化数据见 structuredContent"
+        text_payload = json.dumps(preview, ensure_ascii=False, default=str)
+    else:
+        text_payload = full_text
+    content: list[Any] = []
+    if images:
+        content.extend(images)
+    content.append(TextContent(type="text", text=text_payload))
+    return CallToolResult(content=content, structuredContent=data, isError=is_error)
+
+
+def _err(code: str, message: str, outcome: str = "failed", retryable: bool = False, upstream: Any = None) -> dict[str, Any]:
+    return {"code": code, "message": str(message), "outcome": outcome, "retryable": retryable, "upstream": upstream}
+
+
+def _normalize_biz_result(res: Any) -> tuple[dict[str, Any], bool]:
+    """Convert Lua bridge result into consistent envelope; return (data, is_biz_failure)."""
+    if not isinstance(res, dict):
+        return {"ok": True, "success": True, "data": res}, False
+    failed = res.get("success") is False or res.get("error_code") is not None or ("error" in res and res.get("error") and res.get("success") is not True and "pong" not in res)
+    if not failed:
+        out = dict(res)
+        out.setdefault("ok", True)
+        return out, False
+    msg = res.get("error") if isinstance(res.get("error"), str) else json.dumps(res.get("error") or "执行失败", ensure_ascii=False)
+    raw_code = str(res.get("error_code") or "").upper()
+    code = raw_code if raw_code in KNOWN_BIZ_CODES else "EXEC_FAILED"
+    mlow = str(msg).lower()
+    if code == "EXEC_FAILED":
+        if "confirm" in mlow and "required" in mlow:
+            code = "CONFIRM_REQUIRED"
+        elif "not found" in mlow or "不存在" in str(msg) or "未找到" in str(msg):
+            code = "NOT_FOUND"
+        elif "invalid" in mlow or "参数" in str(msg):
+            code = "INVALID_PARAMS"
+    out = {k: v for k, v in res.items() if k != "error"}
+    out["ok"] = False
+    out["success"] = False
+    out["error"] = _err(code, msg, retryable=False)
+    return out, True
+
+
+def _call_bridge(tool_name: str, action: str, params: dict[str, Any] | None = None, timeout: float | None = None,
+                 health_check: bool = False) -> CallToolResult:
+    started = time.monotonic()
+    try:
+        res = _bridge().call(action, params or {}, timeout=timeout)
     except BridgeOfflineError as e:
-        return {"ok": False, "offline": True, "error": str(e)}
+        data = {
+            "ok": False, "success": False, "offline": True,
+            "error": _err("BRIDGE_OFFLINE", f"{e} 若尚未安装 Lua 桥，请先调用 mw_bridge_get_script 把脚本放进世界节点脚本。", retryable=False),
+        }
+        return _respond(tool_name, data, is_error=False, started=started)
+    except BridgeTimeoutError as e:
+        data = {
+            "ok": False, "success": False,
+            "error": _err("TIMEOUT", str(e), outcome="unknown", retryable=False),
+        }
+        return _respond(tool_name, data, is_error=True, started=started)
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        data = {"ok": False, "success": False, "error": _err("INTERNAL_ERROR", f"{type(e).__name__}: {e}", retryable=False)}
+        return _respond(tool_name, data, is_error=True, started=started)
+
+    data, biz_failed = _normalize_biz_result(res)
+    return _respond(tool_name, data, is_error=False, started=started)
 
 
-def _safe(fn, *args, **kwargs) -> Any:
+def _safe_call(tool_name: str, fn, *args, **kwargs) -> CallToolResult:
+    started = time.monotonic()
     try:
-        return fn(*args, **kwargs)
+        res = fn(*args, **kwargs)
+        if isinstance(res, dict):
+            data = dict(res)
+            data.setdefault("ok", True)
+            return _respond(tool_name, data, is_error=False, started=started)
+        return _respond(tool_name, {"ok": True, "data": res}, is_error=False, started=started)
     except Exception as e:
-        return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        data = {"ok": False, "success": False, "error": _err("INVALID_PARAMS", f"{type(e).__name__}: {e}", retryable=False)}
+        return _respond(tool_name, data, is_error=False, started=started)
+
+
+def _img_content(png_bytes: bytes) -> ImageContent:
+    return ImageContent(type="image", data=base64.b64encode(png_bytes).decode("ascii"), mimeType="image/png")
 
 
 # ============================================================================
 # 1. 桥接与生命周期
 # ============================================================================
-@mcp.tool()
-def mw_bridge_status() -> dict[str, Any]:
-    """检查 Lua 桥是否在线（通过游戏内周期任务刷新的 beacon 文件判断），并报告本 MCP 进程是否有管理员权限（影响 UI 模拟点击）。"""
-    res = _safe(_bridge().status)
-    if isinstance(res, dict):
-        res["python_is_admin"] = winops.python_is_admin()
-    return res
+@mcp.tool(annotations=RO)
+def mw_bridge_status() -> Any:
+    """检查 Lua 桥是否在线（beacon 心跳新鲜度），报告游戏窗口客户区几何与当前 MCP 管理员权限/DPI 感知状态。"""
+    try:
+        res = _bridge().status()
+    except Exception as e:
+        res = {"online": False, "error": str(e)}
+    res["python_is_admin"] = winops.python_is_admin()
+    res["process_dpi_aware"] = winops.DPI_AWARE
+    try:
+        hwnd = winops.find_game_window()
+        res["window_geometry"] = winops.get_client_geometry(hwnd)
+    except Exception as e:
+        res["window_geometry"] = {"available": False, "note": str(e)}
+    return _respond("mw_bridge_status", {"ok": True, **res})
 
 
-@mcp.tool()
-def mw_bridge_get_script(auto_copy: bool = True, include_code: bool = False) -> dict[str, Any]:
-    """生成已配置好桥目录与令牌的 Lua 桥脚本，并默认复制到剪贴板。
-
-    一次性引导：用户在 UGC3.0 地图【创作工具 3.0 -> 世界节点脚本】新建脚本，清空默认代码，
-    粘贴本脚本并保存、进入游玩状态。之后地图开着即可被 MCP 远程调用。
-    """
+@mcp.tool(annotations=RO)
+def mw_bridge_get_script(auto_copy: bool = True, include_code: bool = False) -> Any:
+    """生成已配置桥目录与令牌的 Lua 桥脚本（含 FGUI 内部点击与三套坐标转换），默认复制到剪贴板。"""
     script = get_lua_script()
     out_path = RUNTIME_DIR / "mw_bridge_rendered.lua"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(script, encoding="utf-8")
-    copied = False
-    err = None
+    copied, err = False, None
     if auto_copy:
         try:
             winops.set_clipboard_text(script)
             copied = True
         except Exception as e:
             err = str(e)
-    res = {
-        "ok": True,
-        "script_path": str(out_path),
-        "bridge_dir": str(_bridge().bridge_dir).replace("\\", "/"),
-        "clipboard_copied": copied,
-        "clipboard_error": err,
-        "lines": script.count("\n") + 1,
+    res: dict[str, Any] = {
+        "ok": True, "script_path": str(out_path), "bridge_dir": str(_bridge().bridge_dir).replace("\\", "/"),
+        "clipboard_copied": copied, "clipboard_error": err, "lines": script.count("\n") + 1,
         "bootstrap_steps": [
-            "1. 打开一张【创作工具 3.0（UGC3.0）】地图（冒险/极限或自制玩法，非旧版 1.0/2.0 工具地图）。",
+            "1. 打开一张【创作工具 3.0（UGC3.0）】地图。",
             "2. 点击右上角脚本图标创建【世界节点脚本】，删除模板代码，Ctrl+V 粘贴剪贴板脚本。",
             "3. 保存并运行/进入地图（脚本会在世界启动时自动运行）。",
-            "4. 看到聊天框提示 [MiniWorld MCP] 桥接已启动 后，调用 mw_ping 验证在线。",
+            "4. 看到聊天框提示 [MiniWorld MCP] 桥接已启动 后，调用 mw_ping 验证在线；调用 mw_fgui_probe 确认 FGUI 内部点击能力。",
         ],
     }
     if include_code:
         res["script_text"] = script
-    return res
+    return _respond("mw_bridge_get_script", res)
 
 
-@mcp.tool()
-def mw_ping() -> dict[str, Any]:
-    """测试游戏内 Lua 桥连通性，返回 Lua 端读写后端和主机玩家 UIN。"""
-    return _call_bridge("ping", {}, timeout=10)
+@mcp.tool(annotations=RO)
+def mw_ping() -> Any:
+    """测试游戏内 Lua 桥连通性，返回 Lua 端读写后端与主机 UIN（离线时返回 offline=true 的结构化指引）。"""
+    return _call_bridge("mw_ping", "ping", {}, timeout=10, health_check=True)
 
 
-@mcp.tool()
-def mw_lua_exec(code: str, timeout: float = 30.0) -> dict[str, Any]:
-    """在游戏 Lua 沙盒中执行任意 Lua 代码（return 的值会作为 results 返回）。用于调用全部官方 API。"""
-    return _call_bridge("lua", {"code": code}, timeout=timeout)
+@mcp.tool(annotations=LUA_EXEC)
+def mw_lua_exec(code: str, timeout: float = 30.0, confirm: bool = False) -> Any:
+    """在游戏 Lua 沙盒执行任意 Lua 代码并返回 return 值。属于高权限能力，需传 confirm=true 确认执行。"""
+    if not confirm:
+        return _respond("mw_lua_exec", {
+            "ok": False, "success": False,
+            "error": _err("CONFIRM_REQUIRED", "mw_lua_exec 可在游戏内执行任意 Lua 代码，请确认代码安全后传 confirm=true 调用", retryable=False),
+        })
+    return _call_bridge("mw_lua_exec", "lua", {"code": code}, timeout=timeout)
 
 
-@mcp.tool()
-def mw_probe_environment() -> dict[str, Any]:
-    """探测游戏 Lua 环境：可用文件 IO 后端、getStdioRoot 路径、全局函数/模块绑定情况。"""
-    return _call_bridge("probe", {}, timeout=15)
+@mcp.tool(annotations=RO)
+def mw_probe_environment() -> Any:
+    """探测游戏 Lua 环境：文件 IO 后端、getStdioRoot 路径、关键全局/单例绑定。"""
+    return _call_bridge("mw_probe_environment", "probe", {}, timeout=15)
 
 
-@mcp.tool()
-def mw_probe_lua_import_bindings() -> dict[str, Any]:
-    """探测当前客户端 Lua 沙盒是否暴露了内部模型导入函数（如 importResModelZip 等）。"""
-    return _call_bridge("probe_import_bindings", {}, timeout=15)
+@mcp.tool(annotations=RO)
+def mw_probe_lua_import_bindings() -> Any:
+    """探测当前客户端 Lua 沙盒是否暴露内部模型导入函数。"""
+    return _call_bridge("mw_probe_lua_import_bindings", "probe_import_bindings", {}, timeout=15)
 
 
 # ============================================================================
 # 2. 玩家、世界、方块、预制体
 # ============================================================================
-@mcp.tool()
-def mw_player_get_pos(target: str = "host_player") -> dict[str, Any]:
-    """获取玩家/对象坐标。target 默认本机主机玩家，也可传对象 ID 数字字符串。"""
-    return _call_bridge("player_pos", {"target": target})
+@mcp.tool(annotations=RO)
+def mw_player_get_pos(target: str = "host_player") -> Any:
+    """获取玩家/对象世界坐标（world 空间浮点，脚底位置）。"""
+    return _call_bridge("mw_player_get_pos", "player_pos", {"target": target})
 
 
-@mcp.tool()
-def mw_player_teleport(x: float, y: float, z: float, target: str = "host_player") -> dict[str, Any]:
-    """传送玩家/对象到指定三维坐标。"""
-    return _call_bridge("teleport", {"x": x, "y": y, "z": z, "target": target})
+@mcp.tool(annotations=RW)
+def mw_player_teleport(x: float, y: float, z: float, target: str = "host_player") -> Any:
+    """传送玩家/对象到指定三维世界坐标 (x, y, z)。"""
+    return _call_bridge("mw_player_teleport", "teleport", {"x": x, "y": y, "z": z, "target": target})
 
 
-@mcp.tool()
+@mcp.tool(annotations=RW)
 def mw_spawn_prefab(
-    prefab_id: str | int | None = None,
-    object_type: int | str | None = "Mob",
-    x: float = 0, y: float = 0, z: float = 0,
-    num: int = 1,
-    asset_id: str | None = None,
-    world_id: int | None = None,
-    trigger: bool = False,
-) -> dict[str, Any]:
-    """生成预制体/生物对象并返回 objids。字符串预制 ID 用 CreatePrefabInst；asset_id(r2_...) 自动经 Mod:GetCfgIdByAssetId 转换。"""
-    return _call_bridge("spawn_prefab", {
+    prefab_id: str | int | None = None, object_type: int | str | None = "Mob",
+    x: float = 0, y: float = 0, z: float = 0, num: int = 1,
+    asset_id: str | None = None, world_id: int | None = None, trigger: bool = False,
+) -> Any:
+    """在世界坐标生成预制体/生物对象并返回 objids（非幂等，超时后重试前请先确认是否已生成）。"""
+    return _call_bridge("mw_spawn_prefab", "spawn_prefab", {
         "prefab_id": prefab_id, "object_type": object_type, "x": x, "y": y, "z": z,
         "num": num, "asset_id": asset_id, "world_id": world_id, "trigger": trigger,
     }, timeout=40)
 
 
-@mcp.tool()
+@mcp.tool(annotations=IDEM)
 def mw_block_place_blocks(
-    blocks: list[dict[str, Any]] | None = None,
-    box: dict[str, int] | None = None,
-    blockid: int | str = 605,
-    color: int | None = None,
-    face: int = 0,
-    batch_per_tick: int = 150,
-) -> dict[str, Any]:
-    """非阻塞分帧批量放置方块（默认 605 颜色方块，color 为 0xRRGGBB 整数，关闭全局触发事件防卡顿）。
-
-    可传 blocks=[{"x":1,"y":2,"z":3,"color":16711680}, ...] 或 box={"x1":..,"y1":..,"z1":..,"x2":..,"y2":..,"z2":..}。
-    立即返回 job_id，用 mw_job_status 查询进度。
-    """
-    return _call_bridge("place_blocks", {
+    blocks: list[dict[str, Any]] | None = None, box: dict[str, int] | None = None,
+    blockid: int | str = 605, color: int | None = None, face: int = 0, batch_per_tick: int = 150,
+) -> Any:
+    """非阻塞分帧放置方块（block 整数格坐标空间；color 为 0xRRGGBB 整数，关闭触发器防卡顿）。"""
+    return _call_bridge("mw_block_place_blocks", "place_blocks", {
         "blocks": blocks, "box": box, "blockid": blockid, "color": color,
         "face": face, "batch_per_tick": batch_per_tick,
     }, timeout=25)
 
 
-@mcp.tool()
-def mw_job_status(job_id: str) -> dict[str, Any]:
-    """查询批量方块任务进度（total / done / failed / finished）。"""
-    return _call_bridge("job_status", {"job_id": job_id})
+@mcp.tool(annotations=RO)
+def mw_job_status(job_id: str) -> Any:
+    """查询批量方块任务进度（total/done/failed/finished）。"""
+    return _call_bridge("mw_job_status", "job_status", {"job_id": job_id})
 
 
-@mcp.tool()
-def mw_notify(msg: str) -> dict[str, Any]:
+@mcp.tool(annotations=RW)
+def mw_notify(msg: str) -> Any:
     """在游戏内发送系统聊天消息。"""
-    return _call_bridge("notify", {"msg": msg})
+    return _call_bridge("mw_notify", "notify", {"msg": msg})
 
 
 # ============================================================================
 # 3. 真实 3D 模型挂载、挂点拼装、动画、道具子部件
 # ============================================================================
-@mcp.tool()
+@mcp.tool(annotations=RW)
 def mw_model_set(
-    model: str = "",
-    candidates: list[str] | None = None,
-    asset_id: str = "",
-    target: str = "host_player",
-    method: str = "auto",
-    enable_custom: bool = True,
-) -> dict[str, Any]:
-    """给玩家或生物设置三维模型外观。
-
-    model 支持官方资源串，如 UGCPackage_s_<资源ID>、mob_3101、itemprefab_<id> 等；
-    不确定前缀时传 asset_id（如雪花数字 ID）自动生成 UGCObj_/UGCOmod_/UGCPackage_s_ 候选依次尝试。
-    target 默认 "host_player"（本机玩家），也可传任意生物 objid。
-    """
+    model: str = "", candidates: list[str] | None = None, asset_id: str = "",
+    target: str = "host_player", method: str = "auto", enable_custom: bool = True,
+) -> Any:
+    """给玩家或生物设置三维模型外观，支持候选串用 ChangeCustomModel 布尔结果自动验证。"""
     cand_list = list(candidates or [])
     if model:
         cand_list.append(model)
     if asset_id:
         cand_list.extend(candidate_model_strings(asset_id))
     if not cand_list:
-        return {"ok": False, "error": "请提供 model、candidates 或 asset_id 之一"}
-    return _call_bridge("set_model", {
+        return _respond("mw_model_set", {"ok": False, "success": False, "error": _err("INVALID_PARAMS", "请提供 model、candidates 或 asset_id 之一")})
+    return _call_bridge("mw_model_set", "set_model", {
         "target": target, "candidates": cand_list, "method": method, "enable_custom": enable_custom,
     }, timeout=45)
 
 
-@mcp.tool()
-def mw_model_recover(target: str = "host_player") -> dict[str, Any]:
-    """恢复角色初始外观模型。"""
-    return _call_bridge("recover_model", {"target": target})
+@mcp.tool(annotations=DESTRUCTIVE)
+def mw_model_recover(target: str = "host_player", confirm: bool = False) -> Any:
+    """恢复角色初始外观模型（会覆盖当前自定义外观，需 confirm=true）。"""
+    if not confirm:
+        return _respond("mw_model_recover", {"ok": False, "success": False, "error": _err("CONFIRM_REQUIRED", "恢复初始模型会覆盖当前外观，请传 confirm=true 确认")})
+    return _call_bridge("mw_model_recover", "recover_model", {"target": target})
 
 
-@mcp.tool()
+@mcp.tool(annotations=RW)
 def mw_model_attach(
-    model: str,
-    target: str = "host_player",
-    bone_name: str = "",
-    pos: dict[str, float] | None = None,
-    scale: dict[str, float] | None = None,
-    rotate: dict[str, float] | None = None,
-    part_name: str = "",
-    anchor_id: int | None = None,
-    part_type: int = 0,
-) -> dict[str, Any]:
-    """给角色的骨骼/挂点添加模型子部件（翅膀、披风、肩甲、头盔、悬浮武器等）。
-
-    传 bone_name（骨骼名，如头部/手部骨骼）走 AddAnchorMeshItemForTrigger（可带局部偏移/缩放/旋转）；
-    传 anchor_id 走 AddAnchorMeshItemWithParam（官方枪械/Avatar 挂点编号）。
-    """
+    model: str, target: str = "host_player", bone_name: str = "",
+    pos: dict[str, float] | None = None, scale: dict[str, float] | None = None, rotate: dict[str, float] | None = None,
+    part_name: str = "", anchor_id: int | None = None, part_type: int = 0,
+) -> Any:
+    """给角色骨骼/挂点添加模型子部件（局部坐标 pos 单位米、rotate 角度制、scale 倍率）。"""
     p: dict[str, Any] = {"model": model, "target": target, "part_type": part_type}
     if bone_name:
         p.update({"bone_name": bone_name, "pos": pos, "scale": scale, "rotate": rotate, "part_name": part_name or None})
     else:
         p.update({"anchor_id": anchor_id if anchor_id is not None else 0})
-    return _call_bridge("attach_model", p, timeout=30)
+    return _call_bridge("mw_model_attach", "attach_model", p, timeout=30)
 
 
-@mcp.tool()
-def mw_model_remove_part(
-    target: str = "host_player", part_name: str = "", bone_name: str = "", index: int = 0
-) -> dict[str, Any]:
-    """移除指定挂点子部件（按 part_name / bone_name / 从1开始的 index 三选一）。"""
-    return _call_bridge("remove_model_part", {
+@mcp.tool(annotations=DESTRUCTIVE)
+def mw_model_remove_part(target: str = "host_player", part_name: str = "", bone_name: str = "", index: int = 0) -> Any:
+    """移除指定挂点子部件。"""
+    return _call_bridge("mw_model_remove_part", "remove_model_part", {
         "target": target, "part_name": part_name or None, "bone_name": bone_name or None, "index": index,
     })
 
 
-@mcp.tool()
-def mw_model_play_anim(anim: str, speed: float = 1.0, loop: bool = False, target: str = "host_player") -> dict[str, Any]:
-    """播放模型动画（Model:PlayAni，失败回退 Actor:PlayAnim）。anim 为动画名或编号。"""
-    return _call_bridge("play_anim", {"anim": anim, "speed": speed, "loop": loop, "target": target})
+@mcp.tool(annotations=RW)
+def mw_model_play_anim(anim: str, speed: float = 1.0, loop: bool = False, target: str = "host_player") -> Any:
+    """播放模型动画。"""
+    return _call_bridge("mw_model_play_anim", "play_anim", {"anim": anim, "speed": speed, "loop": loop, "target": target})
 
 
-@mcp.tool()
+@mcp.tool(annotations=RW)
 def mw_item_add_part(
-    inst_id: int,
-    model: str,
-    part_name: str = "part1",
-    bone_name: str = "muzzle",
-    offset: dict[str, float] | None = None,
-    rot: dict[str, float] | None = None,
-    scale: dict[str, float] | None = None,
-) -> dict[str, Any]:
-    """给道具实例动态添加模型子部件（Item:AddSubModelPart），例如给枪械挂枪口/给武器加装饰部件。模型同步约需0.5秒。"""
-    return _call_bridge("item_add_part", {
+    inst_id: int, model: str, part_name: str = "part1", bone_name: str = "muzzle",
+    offset: dict[str, float] | None = None, rot: dict[str, float] | None = None, scale: dict[str, float] | None = None,
+) -> Any:
+    """给道具实例动态添加模型子部件（Item:AddSubModelPart）。"""
+    return _call_bridge("mw_item_add_part", "item_add_part", {
         "inst_id": inst_id, "model": model, "part_name": part_name, "bone_name": bone_name,
         "offset": offset, "rot": rot, "scale": scale,
     })
 
 
-@mcp.tool()
-def mw_item_del_part(inst_id: int, part_name: str = "", index: int = 1) -> dict[str, Any]:
+@mcp.tool(annotations=DESTRUCTIVE)
+def mw_item_del_part(inst_id: int, part_name: str = "", index: int = 1) -> Any:
     """删除道具实例上的模型子部件。"""
-    return _call_bridge("item_del_part", {"inst_id": inst_id, "part_name": part_name or None, "index": index})
+    return _call_bridge("mw_item_del_part", "item_del_part", {"inst_id": inst_id, "part_name": part_name or None, "index": index})
 
 
 # ============================================================================
 # 4. 外部模型资源包制作与全自动导入
 # ============================================================================
-@mcp.tool()
+@mcp.tool(annotations=RO)
 def mw_model_prepare_package(
-    input_path: str,
-    package_format: str = "auto",
-    target_height: float | None = 2.0,
-    flip_z: bool = False,
-) -> dict[str, Any]:
-    """离线把外部 3D 模型转为迷你世界可导入的资源包（不需要游戏在线）。
-
-    支持 .glb / .obj / .fbx：
-      - .fbx（UGC3.0 PC 1.43+ 原生支持外部 FBX 导入）：直接返回 .fbx 文件路径。
-      - .glb / .obj：转换并打包成 <base>.obj + <base>.png 扁平 zip（模型对象名、obj名、png名一致）。
-      - target_height：自动缩放到目标高度（角色建议 2.0 单位，摆件可传 None 保持原尺寸）；脚底自动落在 y=0。
-    """
-    return _safe(prepare_model_package, input_path, package_format=package_format, target_height=target_height, flip_z=flip_z)
+    input_path: str, package_format: str = "auto", target_height: float | None = 2.0, flip_z: bool = False,
+) -> Any:
+    """离线把 .glb/.obj/.fbx 转成可导入资源包（GLB/OBJ 转扁平 OBJ+PNG zip；FBX 直传；脚底对齐 y=0）。"""
+    return _safe_call("mw_model_prepare_package", prepare_model_package, input_path, package_format=package_format, target_height=target_height, flip_z=flip_z)
 
 
-@mcp.tool()
+@mcp.tool(annotations=RW)
 def mw_model_import_auto(
-    input_path: str = "",
-    package_format: str = "auto",
-    target_height: float | None = 2.0,
-    flip_z: bool = False,
-    mode: str = "auto",
-    ui_steps: list[dict[str, Any]] | None = None,
-    apply_after: bool = False,
-    target: str = "host_player",
-    model_str: str = "",
-    asset_id: str = "",
-) -> dict[str, Any]:
-    """全自动外部模型导入编排工具（无需人类点击鼠标）。
-
-    流程：模型格式转换打包 -> 探测 Lua 内部导入接口 -> UI 自动导入（使用已标定 profile 或 ui_steps）
-         -> 原生文件对话框自动填路径 -> 复制资源 ID/扫描新文件 -> 可选 Lua 自动试挂载验证 modelStr。
-
-    若首次使用且坐标 profile 未标定（calibrated=false），不会盲点坐标，而返回当前窗口截图和 need_ui_steps；
-    AI 外壳只需看截图点击【资源库->模型->新建->导入外部资源】后调用 mw_ui_fill_file_dialog，
-    或把点击序列通过 ui_steps 传给本工具（或保存为标定 profile），即可全程自动完成。
-    也可直接传已有的 model_str / asset_id 跳过文件导入直接挂载。
-    """
-    return _safe(run_full_import, input_path, package_format=package_format, target_height=target_height,
-                 flip_z=flip_z, mode=mode, ui_steps=ui_steps, apply_after=apply_after, target=target,
-                 model_str=model_str or None, asset_id=asset_id or None)
+    input_path: str = "", package_format: str = "auto", target_height: float | None = 2.0, flip_z: bool = False,
+    mode: str = "auto", ui_steps: list[dict[str, Any]] | None = None,
+    apply_after: bool = False, target: str = "host_player", model_str: str = "", asset_id: str = "",
+) -> Any:
+    """全自动外部模型导入：打包 -> Lua 绑定探测 -> FGUI 语义点击（优先，绕开 UIPI）/DPI 精确像素点击 -> 对话框自动填路径 -> ID 捕获与 Lua 试挂载。"""
+    return _safe_call("mw_model_import_auto", run_full_import, input_path, package_format=package_format, target_height=target_height,
+                      flip_z=flip_z, mode=mode, ui_steps=ui_steps, apply_after=apply_after, target=target,
+                      model_str=model_str or None, asset_id=asset_id or None)
 
 
-@mcp.tool()
-def mw_model_discover_candidates(since_ts: float = 0.0) -> dict[str, Any]:
-    """扫描本地自定义模型目录，查找指定时间戳之后新导入/修改的资源文件并提取候选 modelStr 列表。"""
+@mcp.tool(annotations=RO)
+def mw_model_discover_candidates(since_ts: float = 0.0) -> Any:
+    """扫描本地自定义模型目录，提取新导入/修改资源的候选 modelStr。"""
     snap = snapshot_model_files()
     before = {p: meta for p, meta in snap.items() if meta[0] < since_ts} if since_ts > 0 else {}
-    return find_new_model_candidates(before)
+    return _safe_call("mw_model_discover_candidates", find_new_model_candidates, before)
 
 
-@mcp.tool()
+@mcp.tool(annotations=IDEM)
 def mw_save_import_profile(
-    before_file_dialog: list[dict[str, Any]],
-    after_file_dialog: list[dict[str, Any]] | None = None,
-    copy_id_steps: list[dict[str, Any]] | None = None,
-    import_wait_sec: float = 5.0,
-) -> dict[str, Any]:
-    """保存标定后的 UI 自动导入点击坐标（归一化 0~1），之后 mw_model_import_auto 可直接一键无人值守导入。"""
+    before_file_dialog: list[dict[str, Any]], after_file_dialog: list[dict[str, Any]] | None = None,
+    copy_id_steps: list[dict[str, Any]] | None = None, import_wait_sec: float = 5.0,
+) -> Any:
+    """保存标定后的导入步骤（推荐存 action=fgui_click, text=按钮文字 的语义步骤；兼容客户区坐标步骤）。"""
     prof = load_profile()
     prof["calibrated"] = True
     prof["before_file_dialog"] = before_file_dialog
@@ -360,69 +455,267 @@ def mw_save_import_profile(
         prof["copy_id_steps"] = copy_id_steps
     prof["import_wait_sec"] = import_wait_sec
     path = save_profile(prof)
-    return {"ok": True, "profile_path": str(path), "calibrated": True}
+    return _respond("mw_save_import_profile", {"ok": True, "profile_path": str(path), "calibrated": True})
+
+
+@mcp.tool(annotations=RO)
+def mw_official_tool(module: str, tool_name: str = "", args: dict[str, Any] | None = None) -> Any:
+    """桥接客户端内置官方 Lua 工具模块（luascript.ugc.mcp.tools.*，如 ResourceAssetTools / AssetCreationTools），模块缺失时返回 TOOL_UNAVAILABLE。"""
+    return _call_bridge("mw_official_tool", "official_tool", {"module": module, "tool_name": tool_name, "args": args or {}}, timeout=40)
 
 
 # ============================================================================
-# 5. 窗口视觉与 UI 驱动（AI 外壳可直接“看见”游戏并操控界面）
+# 5. FGUI 引擎内 UI 驱动（语义坐标，绕开 UIPI 与像素误差）
 # ============================================================================
-@mcp.tool()
-def mw_ui_screenshot(hwnd: int = 0):
-    """截取迷你世界游戏窗口画面，返回 PNG 图片（供视觉模型直接查看）及保存路径。"""
-    png_bytes, path, rect = winops.screenshot_game(hwnd=hwnd or None)
-    meta = json.dumps({"screenshot_path": str(path) if path else None, "window_rect": rect}, ensure_ascii=False)
-    return [Image(data=png_bytes, format="png"), meta]
+@mcp.tool(annotations=RO)
+def mw_fgui_probe() -> Any:
+    """探测游戏内 FGUI 根节点（尺寸、逻辑坐标空间）、simulateClick 内部点击能力、相机投影与资源管理单例可用性。"""
+    return _call_bridge("mw_fgui_probe", "ui_probe", {}, timeout=15)
 
 
-@mcp.tool()
-def mw_ui_click(
-    x: float, y: float, normalized: bool = True, button: str = "left", clicks: int = 1, hwnd: int = 0
-) -> dict[str, Any]:
-    """点击游戏窗口内坐标。normalized=True 时 x/y 为窗口宽高比例（0~1），否则为像素偏移。"""
-    return _safe(winops.click_at, hwnd=hwnd or None, x=x, y=y, normalized=normalized, button=button, clicks=clicks)
+@mcp.tool(annotations=RO)
+def mw_fgui_snapshot(max_depth: int = 6, max_nodes: int = 250, filter: str = "all", root: str = "all") -> Any:
+    """读取 FGUI 界面树快照。每个节点含 ref/path/name/cls/text 及 fgui 逻辑矩形 rect(x,y,w,h) 和中心 center；ref 跨界面失效时返回 STALE_REF 而绝不误点。"""
+    return _call_bridge("mw_fgui_snapshot", "ui_snapshot", {"max_depth": max_depth, "max_nodes": max_nodes, "filter": filter, "root": root}, timeout=20)
 
 
-@mcp.tool()
-def mw_ui_hotkey(combo: str, hwnd: int = 0) -> dict[str, Any]:
+@mcp.tool(annotations=RO)
+def mw_fgui_find(name: str = "", text: str = "", cls: str = "", path: str = "", limit: int = 50, root: str = "all") -> Any:
+    """按按钮文字 text、名称 name、类名 cls 在 FGUI 树中查找控件（纯子串匹配），返回可直接传给 mw_fgui_act 的 target 对象。"""
+    return _call_bridge("mw_fgui_find", "ui_find", {"name": name or None, "text": text or None, "cls": cls or None, "path": path or None, "limit": limit, "root": root}, timeout=15)
+
+
+@mcp.tool(annotations=RO)
+def mw_fgui_hit(x: float, y: float, root: str = "GRoot") -> Any:
+    """命中测试：给定 FGUI 逻辑坐标 (x, y)，返回真实点击会命中的最上层 FGUI 节点。"""
+    return _call_bridge("mw_fgui_hit", "ui_hit", {"x": x, "y": y, "root": root}, timeout=15)
+
+
+@mcp.tool(annotations=RW)
+def mw_fgui_act(
+    op: str = "click", target: dict[str, Any] | None = None, ref: str = "", path: str = "",
+    text: str = "", method: str = "", event: str = "", confirm: bool = False,
+) -> Any:
+    """在 Lua 引擎内部直接操作 FGUI 控件（无需鼠标移动、绕开 Windows UIPI）：op=click(simulateClick)|set(输入文本+事件)|focus|back|invoke|emit。敏感词或危险方法需 confirm=true。"""
+    t = target or ({k: v for k, v in {"ref": ref or None, "path": path or None}.items() if v} if (ref or path) else None)
+    return _call_bridge("mw_fgui_act", "ui_act", {
+        "op": op, "target": t, "text": text, "method": method or None, "event": event or None, "confirm": confirm,
+    }, timeout=20)
+
+
+@mcp.tool(annotations=RO)
+def mw_ui_coord_convert(x: float, y: float, space: str = "fgui") -> Any:
+    """精确坐标互转：fgui(FGUI逻辑坐标) / client_px(客户区物理像素) / screen_px(屏幕物理像素)，返回三套完整数值与换算参数。"""
+    started = time.monotonic()
+    geo: dict[str, Any] = {}
+    try:
+        hwnd = winops.find_game_window()
+        geo = winops.get_client_geometry(hwnd)
+    except Exception as e:
+        geo = {"error": str(e), "client_origin_screen": [0, 0], "client_size": [0, 0]}
+    cw, ch = geo.get("client_size", [0, 0])
+    ox, oy = geo.get("client_origin_screen", [0, 0])
+    if geo.get("iconic"):
+        # 最小化时用正常外框估算尺寸供逻辑换算（截图与 OS 点击仍需恢复窗口）
+        wn = geo.get("window_rect_normal", [0, 0, 0, 0])
+        cw, ch = wn[2], wn[3]
+    try:
+        res = _bridge().call("ui_coord_convert", {"x": x, "y": y, "space": space, "client_w": cw, "client_h": ch, "client_origin_x": ox, "client_origin_y": oy}, timeout=15)
+    except Exception as e:
+        res = {"success": False, "error": str(e)}
+    data, _ = _normalize_biz_result(res)
+    data["window_geometry"] = geo
+    return _respond("mw_ui_coord_convert", data, started=started)
+
+
+# ============================================================================
+# 6. 视觉截图（含 Set-of-Mark 编号标注）与 Win32 精确像素操作
+# ============================================================================
+@mcp.tool(annotations=RO)
+def mw_ui_screenshot(hwnd: int = 0, scope: str = "client") -> Any:
+    """截取游戏客户区（默认，物理像素 client_px，与 mw_ui_click 默认坐标 1:1 对应）或窗口外框。返回 PNG Image 与几何元数据。"""
+    started = time.monotonic()
+    try:
+        png_bytes, path, meta = winops.screenshot_game(hwnd=hwnd or None, scope=scope)
+    except Exception as e:
+        return _respond("mw_ui_screenshot", {"ok": False, "success": False, "error": _err("EXEC_FAILED", str(e))}, started=started)
+    out = {"ok": True, "screenshot_path": str(path) if path else None, "window_rect": meta, "coord_space": meta["coord_space"]}
+    return _respond("mw_ui_screenshot", out, images=[_img_content(png_bytes)], started=started)
+
+
+@mcp.tool(annotations=RO)
+def mw_ui_shot(mark_text: str = "", mark_cls: str = "", use_engine: bool = True) -> Any:
+    """增强截图：优先用引擎内 Snapshot 截图（不可用时回退 DPI 感知客户区截图）；可传 mark_text 把匹配控件在图上画编号框返回（视觉定位神器）。"""
+    started = time.monotonic()
+    bridge = _bridge()
+    marks = None
+    if mark_text or mark_cls:
+        try:
+            marks = fgui_client.find_nodes(bridge, {"text": mark_text or None, "cls": mark_cls or None}, limit=20)
+        except Exception:
+            marks = None
+    try:
+        png_bytes, meta = fgui_client.capture_game_screenshot(bridge, mark_targets=marks, try_engine=use_engine)
+    except Exception as e:
+        return _respond("mw_ui_shot", {"ok": False, "success": False, "error": _err("EXEC_FAILED", f"截图失败: {e}（若窗口最小化请恢复窗口或使用 Lua 桥）")}, is_error=False, started=started)
+    out = {"ok": True, **{k: v for k, v in meta.items() if k != "client_geometry" or meta.get("marks")}}
+    if meta.get("client_geometry"):
+        out["dpi_scale"] = meta["client_geometry"].get("dpi_scale")
+    return _respond("mw_ui_shot", out, images=[_img_content(png_bytes)], started=started)
+
+
+@mcp.tool(annotations=RW)
+def mw_ui_click(x: float, y: float, normalized: bool = True, button: str = "left", clicks: int = 1,
+                hwnd: int = 0, space: str = "client_px") -> Any:
+    """Windows 鼠标点击（SendInput 注入并回读光标核验）：space=client_px（默认，对应截图物理像素）| window_px | screen_px | fgui（自动经 Lua 桥转客户区像素）。"""
+    def _do() -> dict[str, Any]:
+        use_hwnd = hwnd or None
+        if space == "fgui":
+            w = use_hwnd or winops.find_game_window()
+            geo = winops.get_client_geometry(w)
+            cw, ch = geo["client_size"]
+            ox, oy = geo["client_origin_screen"]
+            conv = _bridge().call("ui_coord_convert", {"x": x, "y": y, "space": "fgui", "client_w": cw, "client_h": ch, "client_origin_x": ox, "client_origin_y": oy}, timeout=15)
+            cx = conv["client_px"]["x"]
+            cy = conv["client_px"]["y"]
+            r = winops.click_at(hwnd=w, x=cx, y=cy, normalized=False, button=button, clicks=clicks, space="client_px")
+            r["converted_from_fgui"] = {"x": x, "y": y}
+            return r
+        return winops.click_at(hwnd=use_hwnd, x=x, y=y, normalized=normalized, button=button, clicks=clicks, space=space)
+    return _safe_call("mw_ui_click", _do)
+
+
+@mcp.tool(annotations=RW)
+def mw_ui_hotkey(combo: str, hwnd: int = 0) -> Any:
     """在游戏窗口发送组合键或单键，如 'ctrl+v'、'esc'、'enter'。"""
-    return _safe(winops.hotkey, combo, hwnd=hwnd or None)
+    return _safe_call("mw_ui_hotkey", winops.hotkey, combo, hwnd=hwnd or None)
 
 
-@mcp.tool()
-def mw_ui_type_text(text: str, press_enter: bool = False, hwnd: int = 0) -> dict[str, Any]:
+@mcp.tool(annotations=RW)
+def mw_ui_type_text(text: str, press_enter: bool = False, hwnd: int = 0) -> Any:
     """向游戏窗口输入文本（剪贴板粘贴方式，支持中文），可选按回车。"""
-    return _safe(winops.type_text, text, hwnd=hwnd or None, press_enter=press_enter)
+    return _safe_call("mw_ui_type_text", winops.type_text, text, hwnd=hwnd or None, press_enter=press_enter)
 
 
-@mcp.tool()
-def mw_ui_fill_file_dialog(file_path: str) -> dict[str, Any]:
-    """自动在弹出的 Windows 系统文件打开对话框中填入指定文件路径并点击‘打开’（支持 .zip / .fbx 等）。"""
-    return _safe(winops.fill_file_dialog, file_path)
+@mcp.tool(annotations=RW)
+def mw_ui_fill_file_dialog(file_path: str) -> Any:
+    """在弹出的 Windows 系统文件对话框中自动填入文件路径并点击‘打开’（若游戏为管理员运行需同权限）。"""
+    return _safe_call("mw_ui_fill_file_dialog", winops.fill_file_dialog, file_path)
 
 
-@mcp.tool()
-def mw_ui_list_windows() -> list[dict[str, Any]]:
+@mcp.tool(annotations=RO)
+def mw_ui_list_windows() -> Any:
     """列出当前可见桌面窗口，便于排查游戏窗口句柄。"""
-    return winops.list_windows()
+    return _safe_call("mw_ui_list_windows", winops.list_windows)
 
 
 # ============================================================================
-# 6. 配置
+# 7. 三维世界坐标、相机投影与轴向标定
 # ============================================================================
-@mcp.tool()
-def mw_get_config() -> dict[str, Any]:
-    """查看 MCP 当前配置（桥目录、游戏数据目录、超时时间、窗口标题等）。"""
-    return get_config()
+@mcp.tool(annotations=RO)
+def mw_world_to_screen(x: float | None = None, y: float | None = None, z: float | None = None, target: str = "") -> Any:
+    """用游戏引擎 Camera 投影接口（WorldToUIPoint / WorldToViewportPoint）把三维世界坐标投影到屏幕/UI 坐标，或传 target 投影角色头顶。"""
+    return _call_bridge("mw_world_to_screen", "world_to_screen", {"x": x, "y": y, "z": z, "target": target or None}, timeout=15)
 
 
-@mcp.tool()
-def mw_update_config(updates: dict[str, Any]) -> dict[str, Any]:
-    """更新 MCP 运行配置（例如 bridge_dir、game_data_dir、poll_interval、command_timeout）。"""
-    return update_config(updates)
+@mcp.tool(annotations=RO)
+def mw_world_coords(
+    op: str = "convert", x: float = 0, y: float = 0, z: float = 0, space: str = "world",
+    target: str = "host_player", forward: float = 0, right: float = 0, up: float = 0, yaw_deg: float | None = None,
+) -> Any:
+    """三维坐标精确换算：op=convert 做 world 浮点坐标与 block 整数格互转（格中心=+0.5）；op=relative 以角色为基准按前/右/上距离与朝向角算目标世界坐标与所在格。"""
+    return _call_bridge("mw_world_coords", "world_coords", {
+        "op": op, "x": x, "y": y, "z": z, "space": space, "target": target,
+        "forward": forward, "right": right, "up": up, "yaw_deg": yaw_deg,
+    }, timeout=15)
 
 
-def main(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765) -> None:
+@mcp.tool(annotations=IDEM)
+def mw_axis_marker(
+    op: str = "place", x: float | None = None, y: float | None = None, z: float | None = None,
+    length: int = 3, group_id: str = "", blockid: int = 605, target: str = "host_player",
+) -> Any:
+    """在三维场景中放置/清除坐标轴标定块（白=原点、红=+X、绿=+Y高度、蓝=+Z），用于直观核验模型尺寸、脚底对齐与挂点偏移。清除传 op='clear'。"""
+    return _call_bridge("mw_axis_marker", "axis_marker", {
+        "op": op, "x": x, "y": y, "z": z, "length": length, "group_id": group_id or None,
+        "blockid": blockid, "target": target,
+    }, timeout=20)
+
+
+# ============================================================================
+# 8. 配置
+# ============================================================================
+@mcp.tool(annotations=RO)
+def mw_get_config() -> Any:
+    """查看 MCP 当前配置（不含敏感 token 明文，仅报告是否已设置）。"""
+    cfg = dict(get_config())
+    tok = str(cfg.get("http_token") or "")
+    cfg["http_token_set"] = bool(tok)
+    if tok:
+        cfg.pop("http_token", None)
+    return _respond("mw_get_config", {"ok": True, **cfg})
+
+
+@mcp.tool(annotations=IDEM)
+def mw_update_config(updates: dict[str, Any]) -> Any:
+    """更新持久化配置（白名单校验键名/类型/范围）。环境变量 MW_BRIDGE_DIR 等仍优先于磁盘配置。"""
+    return _safe_call("mw_update_config", update_config, updates)
+
+
+# ============================================================================
+# Streamable HTTP 安全启动：非回环强制 Bearer Token + Host 头校验
+# ============================================================================
+def _is_loopback_host(host: str) -> bool:
+    return host.strip().lower() in ("127.0.0.1", "localhost", "::1")
+
+
+class _HttpSecurityGuard:
+    """纯 ASGI 中间件：Bearer Token 鉴权 + Host 头白名单（防局域网未授权调用与 DNS Rebinding）。"""
+
+    def __init__(self, app, token: str, allowed_hosts: set[str]):
+        self.app = app
+        self.token = token
+        self.allowed_hosts = {h.lower() for h in allowed_hosts}
+
+    async def _reject(self, send, status: int, message: str):
+        body = json.dumps({"error": message}, ensure_ascii=False).encode("utf-8")
+        await send({"type": "http.response.start", "status": status, "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = {k.lower(): v for k, v in (scope.get("headers") or [])}
+        host_val = headers.get(b"host", b"").decode("latin1").lower()
+        host_only = host_val.split(":")[0]
+        if self.allowed_hosts and host_val not in self.allowed_hosts and host_only not in ("127.0.0.1", "localhost"):
+            await self._reject(send, 403, "Forbidden Host header")
+            return
+        auth = headers.get(b"authorization", b"").decode("latin1")
+        if not self.token or auth != f"Bearer {self.token}":
+            await self._reject(send, 401, "Unauthorized: missing or invalid Bearer token")
+            return
+        await self.app(scope, receive, send)
+
+
+def main(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765, token: str | None = None) -> None:
     if transport in ("streamable-http", "sse"):
         mcp.settings.host = host
         mcp.settings.port = port
+    if transport == "streamable-http":
+        tok = token or os.environ.get("MW_MCP_HTTP_TOKEN") or str(get_config().get("http_token") or "")
+        if not _is_loopback_host(host) and not tok:
+            raise ValueError(
+                f"安全策略拒绝在非回环地址 {host} 上启动无鉴权的 Streamable HTTP MCP（局域内任何人都能执行 Lua/操控角色）。"
+                "请设置环境变量 MW_MCP_HTTP_TOKEN（或 --token / config http_token），或改用 127.0.0.1。"
+            )
+        if tok:
+            import uvicorn
+            app = mcp.streamable_http_app()
+            allowed = {f"{host}:{port}", f"{host}", f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+            guarded = _HttpSecurityGuard(app, token=tok, allowed_hosts=allowed)
+            cfg = uvicorn.Config(guarded, host=host, port=port, log_level=mcp.settings.log_level.lower())
+            asyncio.run(uvicorn.Server(cfg).serve())
+            return
     mcp.run(transport=transport)  # type: ignore[arg-type]

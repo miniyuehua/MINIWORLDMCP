@@ -1,4 +1,4 @@
-"""Full-auto external model import pipeline (Lua internal import + UI automation + ID capture)."""
+"""Full-auto external model import pipeline (Lua internal import + FGUI semantic UI + precise Win32 fallback + ID capture)."""
 from __future__ import annotations
 
 import json
@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import fgui_client, winops
 from .bridge import BridgeError, FileBridge
 from .config import PROFILE_PATH, RUNTIME_DIR, RUNTIME_PROFILE_PATH, get_config
 from .model_tools import (
@@ -14,7 +15,6 @@ from .model_tools import (
     prepare_model_package,
     snapshot_model_files,
 )
-from . import winops
 
 
 def load_profile() -> dict[str, Any]:
@@ -33,32 +33,23 @@ def save_profile(profile: dict[str, Any]) -> Path:
     return RUNTIME_PROFILE_PATH
 
 
-def _run_steps(steps: list[dict[str, Any]], hwnd: int) -> list[dict[str, Any]]:
-    log = []
+def _run_steps(steps: list[dict[str, Any]], hwnd: int, bridge: FileBridge | None = None, allow_win32_fallback: bool = False) -> list[dict[str, Any]]:
+    if bridge is not None:
+        # run_semantic_steps 内部对纯 click 步骤走 DPI 感知 client_px 坐标，对 fgui_click 走引擎内点击
+        if not allow_win32_fallback:
+            steps = [{k: v for k, v in s.items() if k != "fallback"} for s in steps]
+        return fgui_client.run_semantic_steps(bridge, steps, hwnd=hwnd)
+    out = []
     for step in steps:
         try:
-            if step.get("action", "click") == "key":
-                winops.press_key(step.get("key", "ENTER"))
-                r = {"key": step.get("key")}
-            elif step.get("action") == "hotkey":
-                winops.hotkey(step.get("combo", "ctrl+v"))
-                r = {"hotkey": step.get("combo")}
-            else:
-                r = winops.click_at(
-                    hwnd=hwnd,
-                    x=float(step.get("x", 0.5)),
-                    y=float(step.get("y", 0.5)),
-                    normalized=True,
-                    button=step.get("button", "left"),
-                    clicks=int(step.get("clicks", 1)),
-                )
-            log.append({"name": step.get("name"), "ok": True, **r})
+            r = fgui_client._run_win32_step(step, hwnd)
+            out.append({"name": step.get("name"), "ok": True, **r})
         except Exception as e:
-            log.append({"name": step.get("name"), "ok": False, "error": str(e)})
+            out.append({"name": step.get("name"), "ok": False, "error": str(e)})
             if not step.get("optional", False):
                 raise
         time.sleep(float(step.get("wait_sec", 0.8)))
-    return log
+    return out
 
 
 def _looks_like_asset_or_model_str(s: str) -> bool:
@@ -68,11 +59,11 @@ def _looks_like_asset_or_model_str(s: str) -> bool:
     return s.startswith(("r2_", "UGCObj_", "UGCOmod_", "UGCPackage_", "r1_", "r0_")) or s.isdigit()
 
 
-def _capture_id_from_clipboard(steps: list[dict[str, Any]], hwnd: int) -> str | None:
+def _capture_id_from_clipboard(steps: list[dict[str, Any]], hwnd: int, bridge: FileBridge | None = None) -> str | None:
     before = winops.get_clipboard_text()
     winops.set_clipboard_text("")
     try:
-        _run_steps(steps, hwnd)
+        _run_steps(steps, hwnd, bridge=bridge, allow_win32_fallback=True)
         val = winops.get_clipboard_text().strip()
         if val and val != before.strip() and _looks_like_asset_or_model_str(val):
             return val
@@ -82,7 +73,6 @@ def _capture_id_from_clipboard(steps: list[dict[str, Any]], hwnd: int) -> str | 
 
 
 def _try_lua_internal_import(bridge: FileBridge, package_path: str) -> dict[str, Any]:
-    """Try runtime-exposed model import bindings inside Lua; return found/bound info."""
     try:
         probe = bridge.call("probe_import_bindings", {}, timeout=12)
         return {"attempted": True, "lua_bindings": probe, "used_lua_import": False}
@@ -92,16 +82,22 @@ def _try_lua_internal_import(bridge: FileBridge, package_path: str) -> dict[str,
 
 def _verify_candidates_in_game(bridge: FileBridge, candidates: list[str], target: str = "host_player",
                                apply_target: str | None = None) -> dict[str, Any] | None:
-    """Try candidate model strings in Lua until one reports success."""
     if not candidates or not bridge.status()["online"]:
         return None
     try:
         if apply_target:
             return bridge.call("set_model", {"target": apply_target, "candidates": candidates, "method": "auto"}, timeout=40)
-        # 不在宿主角色的外观上做试错，默认只返回候选；调用方指定 apply_after 时才挂载
         return None
     except Exception as e:
         return {"error": str(e)}
+
+
+def _fgui_online(bridge: FileBridge) -> bool:
+    try:
+        pr = bridge.call("ui_probe", {}, timeout=8)
+        return bool(isinstance(pr, dict) and pr.get("success") and (pr.get("caps") or {}).get("fgui_roots", 0) > 0)
+    except Exception:
+        return False
 
 
 def run_full_import(
@@ -118,19 +114,18 @@ def run_full_import(
 ) -> dict[str, Any]:
     """Orchestrate model packaging + import + resource ID/modelStr resolution.
 
-    mode:
-      - "auto": Lua 内部绑定探测 + UI 导入（优先已标定 profile；未标定时返回 need_ui_steps 让 AI 看截图接管点击）
-      - "lua":  仅尝试 Lua 内部导入绑定
-      - "ui":   走 Windows UI 自动导入（profile 已标定或用 ui_steps）
+    导入 UI 驱动优先级：
+      1. FGUI 引擎内语义点击（按按钮文字定位，simulateClick 内部触发，绕过 Windows UIPI 管理员权限限制，且不会盲点坐标）
+      2. DPI 感知（Per-Monitor V2）Win32 客户区物理像素点击（仅 profile 已标定或显式传入坐标步骤时兜底）
+      3. 原生文件对话框 WM_SETTEXT + BM_CLICK 自动填路径
     """
     result: dict[str, Any] = {"ok": False, "stages": {}}
 
-    # 若用户已经给出资源 ID / 模型串，直接跳过导入并进入 Lua 挂载
     if model_str or asset_id:
         mstrs = [model_str] if model_str else []
         if asset_id:
             if asset_id.startswith("r2_"):
-                mstrs.append(asset_id)  # Lua 可 Mod:GetCfgIdByAssetId，或拼 UGC 前缀
+                mstrs.append(asset_id)
             mstrs.extend(candidate_model_strings(asset_id))
         result["stages"]["input_id"] = {"model_str": model_str, "asset_id": asset_id}
         if apply_after:
@@ -144,75 +139,95 @@ def run_full_import(
             result["model_str_candidates"] = mstrs
         return result
 
-    # 1. 打包 / 转换格式
     pkg = prepare_model_package(input_path, target_height=target_height, flip_z=flip_z, package_format=package_format)
     result["stages"]["package"] = pkg
     import_file = pkg["import_file"]
 
     br = FileBridge()
+    fgui_ok = _fgui_online(br)
+    result["fgui_available"] = fgui_ok
 
-    # 2. Lua 内部导入绑定探测（只读探测是否存在内部接口）
     if mode in ("auto", "lua"):
         result["stages"]["lua_import_probe"] = _try_lua_internal_import(br, import_file)
         if mode == "lua":
             return result
 
-    # 3. UI 自动导入
     profile = load_profile()
-    hwnd = winops.find_game_window()
-    result["window_hwnd"] = hwnd
+    try:
+        hwnd = winops.find_game_window()
+        result["window_hwnd"] = hwnd
+    except Exception as e:
+        hwnd = None
+        result["window_find_error"] = str(e)
 
     steps_before = ui_steps if ui_steps is not None else profile.get("before_file_dialog", [])
     use_profile_after = profile.get("after_file_dialog", [])
     use_copy_steps = profile.get("copy_id_steps", [])
 
+    # 若未标定：只有具备 FGUI 引擎内桥时才尝试“语义安全步骤”（找不到按钮文字绝不乱点），否则返回 need_ui_steps
     if ui_steps is None and not profile.get("calibrated", False):
-        # 不盲点未知坐标：返回当前游戏窗口截图与操作指引，由 AI 外壳视觉点击或传入 ui_steps
+        if fgui_ok and hwnd is not None:
+            try:
+                safe_steps = [s for s in steps_before if str(s.get("action", "")).startswith("fgui_") or s.get("text")]
+                if safe_steps:
+                    log = _run_steps(safe_steps, hwnd, bridge=br, allow_win32_fallback=False)
+                    result["stages"]["ui_semantic_probe"] = log
+                    if all(item.get("ok") for item in log):
+                        steps_before = safe_steps
+                        # 直接进入后续文件对话框流程（跳过重复前置点击）
+                        return _finish_ui_import_steps(br, hwnd, import_file, result, steps_before, use_profile_after, use_copy_steps, profile, steps_already_run=True, apply_target=target)
+            except Exception as e:
+                result["stages"]["ui_semantic_probe_error"] = str(e)
+
         shot_bytes, shot_path, rect = winops.screenshot_game(hwnd)
-        shot_out = str(shot_path)
         result.update({
-            "ok": False,
-            "status": "need_ui_steps",
-            "import_file": import_file,
-            "screenshot_path": shot_out,
-            "window_rect": rect,
+            "ok": False, "status": "need_ui_steps", "import_file": import_file,
+            "screenshot_path": str(shot_path), "window_rect": rect,
             "message": (
-                "模型资源包已生成，但当前导入 UI 坐标尚未标定。为不点错按钮，未执行盲点击。"
-                "全自动完成方式（无需人类操作）：AI 查看截图后用 mw_ui_click / mw_ui_hotkey 依次点击 "
-                "【资源库】->【模型】->【新建】->【导入外部资源】；弹出文件框后调用 "
-                "mw_ui_fill_file_dialog(file_path=import_file)；再点【确定导入】，最后调用 "
-                "mw_model_discover_candidates(since_ts) 或传入 ui_steps 重新调用本工具完成闭环，"
-                "并用 mw_save_import_profile 保存标定坐标供下次一键执行。"
+                "模型资源包已生成。当前 FGUI 语义定位未完整匹配（或 Lua 桥未开启 FGUI 能力），已停止盲点坐标。"
+                "AI 全自动接管方式：调用 mw_fgui_find(text='资源库') / mw_fgui_act(op='click') 在引擎内点击【资源库】->【模型】->【新建】->【导入外部资源】"
+                "（FGUI 内部点击不受游戏管理员 UIPI 权限影响），或参考窗口截图调用 mw_ui_click 点击，"
+                "文件框弹出后调用 mw_ui_fill_file_dialog(file_path=import_file)。也可把点击序列作为 ui_steps 传给本工具。"
             ),
         })
         return result
 
+    return _finish_ui_import_steps(br, hwnd, import_file, result, steps_before, use_profile_after, use_copy_steps, profile, steps_already_run=False, apply_target=target)
+
+
+def _finish_ui_import_steps(
+    br: FileBridge, hwnd: int, import_file: str, result: dict[str, Any],
+    steps_before: list[dict[str, Any]], use_profile_after: list[dict[str, Any]],
+    use_copy_steps: list[dict[str, Any]], profile: dict[str, Any], steps_already_run: bool,
+    apply_target: str = "host_player",
+) -> dict[str, Any]:
     before_snap = snapshot_model_files()
     since_ts = time.time()
     clipboard_before = winops.get_clipboard_text()
 
-    # 窗口前置与导入前点击
     winops.focus_window(hwnd)
-    stage_log = _run_steps(steps_before, hwnd)
-    result["stages"]["ui_before"] = stage_log
+    if not steps_already_run:
+        has_semantic = any(str(s.get("action", "")).startswith("fgui_") for s in steps_before)
+        use_br = br if has_semantic else None
+        result["stages"]["ui_before"] = _run_steps(steps_before, hwnd, bridge=use_br, allow_win32_fallback=bool(profile.get("calibrated", False)))
 
-    # 原生文件对话框自动填写并确认
     result["stages"]["file_dialog"] = winops.fill_file_dialog(import_file, timeout=25.0)
     time.sleep(1.5)
 
     if use_profile_after:
-        result["stages"]["ui_after"] = _run_steps(use_profile_after, hwnd)
+        result["stages"]["ui_after"] = _run_steps(
+            use_profile_after, hwnd, bridge=br if any(str(s.get("action", "")).startswith("fgui_") for s in use_profile_after) else None,
+            allow_win32_fallback=True,
+        )
 
-    wait_s = float(profile.get("import_wait_sec", 5.0))
-    time.sleep(wait_s)
+    time.sleep(float(profile.get("import_wait_sec", 5.0)))
     result["stages"]["post_import_candidates"] = find_new_model_candidates(before_snap)
 
     model_strs: list[str] = []
     asset_ids: list[str] = []
 
-    # 优先：右键复制资源 ID
     if use_copy_steps:
-        copied = _capture_id_from_clipboard(use_copy_steps, hwnd)
+        copied = _capture_id_from_clipboard(use_copy_steps, hwnd, bridge=br)
         if copied:
             result["stages"]["clipboard_id"] = copied
             if copied.startswith("r2_"):
@@ -223,15 +238,12 @@ def run_full_import(
             else:
                 model_strs.extend(candidate_model_strings(copied))
 
-    # 次选：磁盘扫描到的候选 ID 生成 modelStr
-    pc = result["stages"]["post_import_candidates"]
-    for m in pc.get("model_str_candidates", []):
+    for m in result["stages"]["post_import_candidates"].get("model_str_candidates", []):
         if m.startswith("r2_"):
             asset_ids.append(m)
         else:
             model_strs.append(m)
 
-    # 去重
     model_strs = list(dict.fromkeys(model_strs))
     asset_ids = list(dict.fromkeys(asset_ids))
     result["model_str_candidates"] = model_strs
@@ -240,22 +252,14 @@ def run_full_import(
     result["status"] = "import_triggered"
     result["import_since_ts"] = since_ts
 
-    # 可选：直接在 Lua 中挂载候选模型验证哪个真实可用（全自动闭环的最后一步）
-    if apply_after:
-        target_list = model_strs[:8]
-        if asset_ids:
-            target_list = target_list + [f"__ASSET__{a}" for a in asset_ids[:3]]
+    if apply_after and model_strs:
         try:
-            if model_strs:
-                result["stages"]["apply"] = br.call(
-                    "set_model", {"target": target, "candidates": model_strs[:10], "method": "auto"}, timeout=60
-                )
-                if result["stages"]["apply"].get("success"):
-                    result["model_str_used"] = result["stages"]["apply"].get("model_str")
+            result["stages"]["apply"] = br.call("set_model", {"target": apply_target, "candidates": model_strs[:10], "method": "auto"}, timeout=60)
+            if result["stages"]["apply"].get("success"):
+                result["model_str_used"] = result["stages"]["apply"].get("model_str")
         except Exception as e:
             result["stages"]["apply_error"] = str(e)
 
     if clipboard_before and clipboard_before != winops.get_clipboard_text():
-        # 不强行还原用户剪贴板，避免干扰复制结果，仅记录
         result["clipboard_note"] = "剪贴板已更新为导入相关文本"
     return result

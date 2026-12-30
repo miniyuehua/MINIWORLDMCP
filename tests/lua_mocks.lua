@@ -161,6 +161,7 @@ Player = {
 Chat = { SendSystemMsg = function(self, msg) table.insert(__msg_log, tostring(msg)) end }
 Actor = {
     GetPosition = function(self, id) return {x = 10, y = 20, z = 30} end,
+    GetFaceYaw = function(self, id) return 0 end,
     SetPosition = function(self, id, x, y, z) return true end,
     ChangeCustomModel = function(self, id, m)
         table.insert(__changed_models, m)
@@ -206,6 +207,105 @@ ObjType = { Mob = 1 }
 if __sandbox_root ~= "" then
     getStdioRoot = function() return __sandbox_root end
 end
+
+-- ============================================================================
+-- Mock FGUI 引擎对象（tolower/驼峰小写方法名与 tolua 底层绑定一致，0-based 子索引）
+-- 坐标空间：fgui 逻辑空间 1280x720
+-- ============================================================================
+__simulated_clicks = {}
+__import_btn_clicks = 0
+UIEventType = { TextChange = "TextChange" }
+
+local function newNode(opts)
+    local n = {
+        _name = opts.name or "", _text = opts.text or "",
+        _x = opts.x or 0, _y = opts.y or 0, _w = opts.w or 40, _h = opts.h or 20,
+        _parent = nil, _kids = opts.kids or {}, _visible = true, touchable = opts.touchable ~= false,
+        _cls = opts.cls or "GButton", cls = opts.cls or "GButton",
+    }
+    for i, k in ipairs(n._kids) do k._parent = n end
+    function n:getName() return self._name end
+    function n:getText() return self._text end
+    function n:getTitle() return "" end
+    function n:setText(t) self._text = t; return true end
+    function n:setTitle(t) self._text = t; return true end
+    function n:getX() return self._x end
+    function n:getY() return self._y end
+    function n:getWidth() return self._w end
+    function n:getHeight() return self._h end
+    function n:getParent() return self._parent end
+    function n:getNumChildren() return #self._kids end
+    function n:getChildAt(i) return self._kids[i + 1] end
+    function n:isVisible() return self._visible end
+    function n:localToGlobal(pt)
+        local gx, gy = self._x, self._y
+        local p = self._parent
+        while p ~= nil do gx = gx + p._x; gy = gy + p._y; p = p._parent end
+        return { x = gx + (pt and pt.x or 0), y = gy + (pt and pt.y or 0) }
+    end
+    function n:setPosition(x, y) self._x, self._y = x, y end
+    function n:removeFromParent()
+        if self._parent then
+            for i, k in ipairs(self._parent._kids) do
+                if k == self then table.remove(self._parent._kids, i); break end
+            end
+        end
+    end
+    if opts.cls == "GTextInput" then
+        n._fuiIn = { _txt = "", setText = function(_, t) n._fuiIn._txt = t; n._text = t end }
+        function n:getFuiInput() return self._fuiIn end
+    end
+    return n
+end
+
+__btn_import = newNode({ name = "btn_import", text = "导入外部资源", x = 80, y = 60, w = 200, h = 40, cls = "GButton" })
+local panel = newNode({ name = "panel_res", x = 100, y = 80, w = 600, h = 500, cls = "GComponent", kids = {
+    newNode({ name = "btn_res", text = "资源库", x = 40, y = 30, w = 120, h = 36, cls = "GButton" }),
+    __btn_import,
+    newNode({ name = "input_search", text = "", x = 10, y = 180, w = 260, h = 32, cls = "GTextInput" }),
+} })
+local rootKids = {
+    panel,
+    newNode({ name = "btn_danger", text = "删除资源", x = 20, y = 20, w = 120, h = 30, cls = "GButton" }),
+}
+
+local proc = {
+    simulateClick = function(self, node)
+        table.insert(__simulated_clicks, node._name)
+        if node == __btn_import then __import_btn_clicks = __import_btn_clicks + 1 end
+        return true
+    end,
+}
+
+GRoot = {
+    getWidth = function(self) return 1280 end,
+    getHeight = function(self) return 720 end,
+    getNumChildren = function(self) return #rootKids end,
+    getChildAt = function(self, i) return rootKids[i + 1] end,
+    getInputProcessor = function(self) return proc end,
+    getObjByPos = function(self, pt)
+        local function hit(n)
+            local r = n:localToGlobal({x = 0, y = 0})
+            for i = #n._kids, 1, -1 do
+                local sub = hit(n._kids[i])
+                if sub then return sub end
+            end
+            if pt.x >= r.x and pt.x <= r.x + n._w and pt.y >= r.y and pt.y <= r.y + n._h then return n end
+            return nil
+        end
+        for i = #rootKids, 1, -1 do
+            local s = hit(rootKids[i])
+            if s then return s end
+        end
+        return nil
+    end,
+    addChild = function(self, n) table.insert(rootKids, n) end,
+}
+__root_kids = rootKids
+
+Camera = {
+    WorldToViewportPoint = function(self, x, y, z) return { x = x * 2, y = y * 2, z = 1 }, true end,
+}
 
 __periodic_fn = nil
 __make_host = function()

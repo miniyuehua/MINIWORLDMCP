@@ -1,19 +1,16 @@
 {
-  "version": 1,
+  "version": 2,
   "calibrated": false,
-  "comment": "游戏窗口内归一化坐标（0~1，相对窗口左上角）。首次由 AI 通过 mw_ui_screenshot + mw_ui_click 视觉标定后，调用 mw_save_import_profile 保存为 calibrated=true，之后 mw_model_import_auto 可一键全自动导入。",
+  "comment": "v2 坐标体系：优先 FGUI 语义选择器（action=fgui_click + text，按按钮文字在引擎界面树中定位并内部 simulateClick，不怕分辨率/DPI变化、不受 UIPI 限制）；fallback 为 Win32 客户区物理像素归一化坐标（仅 calibrated=true 或显式传入 ui_steps 时启用）。",
   "before_file_dialog": [
-    {"name": "open_resource_center", "action": "click", "x": 0.95, "y": 0.08, "button": "left", "wait_sec": 1.5},
-    {"name": "select_model_tab", "action": "click", "x": 0.14, "y": 0.20, "button": "left", "wait_sec": 0.8},
-    {"name": "click_new_model", "action": "click", "x": 0.90, "y": 0.88, "button": "left", "wait_sec": 0.8},
-    {"name": "click_import_external", "action": "click", "x": 0.86, "y": 0.93, "button": "left", "wait_sec": 1.5}
+    {"name": "open_resource_center", "action": "fgui_click", "text": "资源库", "wait_timeout_sec": 8, "wait_sec": 1.5, "fallback": {"x": 0.95, "y": 0.08}},
+    {"name": "select_model_tab", "action": "fgui_click", "text": "模型", "wait_timeout_sec": 6, "wait_sec": 0.8, "fallback": {"x": 0.14, "y": 0.20}},
+    {"name": "click_new_model", "action": "fgui_click", "text": "新建", "wait_timeout_sec": 6, "wait_sec": 0.8, "fallback": {"x": 0.90, "y": 0.88}},
+    {"name": "click_import_external", "action": "fgui_click", "text": "导入", "wait_timeout_sec": 6, "wait_sec": 1.5, "fallback": {"x": 0.86, "y": 0.93}}
   ],
   "after_file_dialog": [
-    {"name": "confirm_import", "action": "click", "x": 0.63, "y": 0.78, "button": "left", "wait_sec": 3.0, "optional": true}
+    {"name": "confirm_import", "action": "fgui_click", "text": "确定", "wait_timeout_sec": 5, "wait_sec": 3.0, "optional": true, "fallback": {"action": "click", "x": 0.63, "y": 0.78}}
   ],
-  "copy_id_steps": [
-    {"name": "right_click_new_model", "action": "click", "button": "right", "x": 0.20, "y": 0.32, "wait_sec": 0.6},
-    {"name": "click_copy_resource_id", "action": "click", "button": "left", "x": 0.24, "y": 0.45, "wait_sec": 0.5}
-  ],
+  "copy_id_steps": [],
   "import_wait_sec": 5.0
 }

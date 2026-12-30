@@ -5,6 +5,7 @@ while a Python worker thread talks to it strictly through the filesystem FileBri
 """
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 import threading
@@ -25,11 +26,11 @@ def _run_case(runtime_cls, sandbox_mode: bool):
     tmp = Path(tempfile.mkdtemp(prefix="mw_mcp_test_"))
     orig_cfg_path = cfg_mod.CONFIG_PATH
     orig_runtime_dir = cfg_mod.RUNTIME_DIR
-    cwd_beacon = Path.cwd() / "mw_mcp_beacon.json"
-    cwd_probe = Path.cwd() / "mw_mcp_probe.tmp"
-    pre_existing = {p: p.read_bytes() if p.exists() else None for p in (cwd_beacon, cwd_probe)}
+    orig_cwd = Path.cwd()
     orig_bridge_get_cfg = bridge_mod.get_config
     try:
+        # 切到临时工作目录，避免 Lua 相对路径 "." 候选目录把 beacon 写进仓库根目录
+        os.chdir(tmp)
         # 完全隔离持久化配置与 token 目录，不污染仓库 runtime/config.json
         cfg_mod.CONFIG_PATH = tmp / "runtime" / "config.json"
         cfg_mod.RUNTIME_DIR = tmp / "runtime"
@@ -132,11 +133,7 @@ def _run_case(runtime_cls, sandbox_mode: bool):
         bridge_mod.get_config = orig_bridge_get_cfg
         cfg_mod.CONFIG_PATH = orig_cfg_path
         cfg_mod.RUNTIME_DIR = orig_runtime_dir
-        for p, content in pre_existing.items():
-            if content is None and p.exists():
-                p.unlink()
-            elif content is not None:
-                p.write_bytes(content)
+        os.chdir(orig_cwd)
         shutil.rmtree(tmp, ignore_errors=True)
 
 

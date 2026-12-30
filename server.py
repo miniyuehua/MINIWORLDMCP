@@ -28,8 +28,9 @@ def main() -> None:
     )
     parser.add_argument("--host", default="127.0.0.1", help="HTTP bind host")
     parser.add_argument("--port", type=int, default=8765, help="HTTP bind port")
+    parser.add_argument("--token", default=None, help="Bearer token for HTTP transport (or env MW_MCP_HTTP_TOKEN)")
     args = parser.parse_args()
-    run_server(transport=args.transport, host=args.host, port=args.port)
+    run_server(transport=args.transport, host=args.host, port=args.port, token=args.token)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,50 @@ from .config import get_config, RUNTIME_DIR
 
 user32 = ctypes.windll.user32
 
+
+def enable_dpi_awareness() -> bool:
+    """启用 Per-Monitor DPI Awareness V2，使 GetClientRect / ClientToScreen / 截图 / 鼠标注入全部处于物理像素空间。
+
+    在 150% 缩放（DPI=144）的机器上，若进程非 DPI 感知，Windows 会把窗口矩形虚拟化为 2/3 尺寸，
+    导致“截图上的像素位置”和“鼠标点击位置”差 1.5 倍。此函数必须在任何窗口操作前调用。
+    """
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return True
+    except Exception:
+        pass
+    try:
+        hr = ctypes.windll.shcore.SetProcessDpiAwareness(2)  # PROCESS_PER_MONITOR_DPI_AWARE
+        if hr == 0:
+            return True
+    except Exception:
+        pass
+    try:
+        return bool(user32.SetProcessDPIAware())
+    except Exception:
+        return False
+
+
+DPI_AWARE = enable_dpi_awareness()
+
+
+class MOUSEINPUT(ctypes.Structure):
+    _fields_ = [
+        ("dx", ctypes.c_long), ("dy", ctypes.c_long),
+        ("mouseData", ctypes.c_uint),
+        ("dwFlags", ctypes.c_uint), ("time", ctypes.c_uint), ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _INPUT_U(ctypes.Union):
+    _fields_ = [("mi", MOUSEINPUT)]
+
+
+class INPUT(ctypes.Structure):
+    _anonymous_ = ("u",)
+    _fields_ = [("type", ctypes.c_uint), ("u", _INPUT_U)]
+
 VK_MAP = {
     "ENTER": win32con.VK_RETURN, "RETURN": win32con.VK_RETURN, "ESC": win32con.VK_ESCAPE,
     "ESCAPE": win32con.VK_ESCAPE, "TAB": win32con.VK_TAB, "SPACE": win32con.VK_SPACE,
@@ -190,10 +234,58 @@ def focus_window(hwnd: int) -> None:
     time.sleep(0.2)
 
 
-def screenshot_game(hwnd: int | None = None, save: bool = True) -> tuple[bytes, Path | None, dict[str, int]]:
+def get_client_geometry(hwnd: int) -> dict[str, Any]:
+    """获取窗口客户区几何信息（全部为物理像素，原点为客户区左上角而非外框左上角）。"""
+    l, t, r, b = win32gui.GetWindowRect(hwnd)
+    iconic = bool(win32gui.IsIconic(hwnd)) or l <= -10000
+    _flags, _show, _minp, _maxp, rcNormal = win32gui.GetWindowPlacement(hwnd)
+    rl, rt, rr, rb = rcNormal if iconic else (l, t, r, b)
+    cr = win32gui.GetClientRect(hwnd)  # (left, top, right, bottom)
+    cw, ch = int(cr[2] - cr[0]), int(cr[3] - cr[1])
+    pt = win32gui.ClientToScreen(hwnd, (int(cr[0]), int(cr[1])))
+    ox, oy = int(pt[0]), int(pt[1])
+    dpi = 96
+    try:
+        dpi = int(user32.GetDpiForWindow(hwnd) or 96)
+    except Exception:
+        pass
+    # 若宿主进程已固化为 DPI unaware，系统 API 返回逻辑像素，手动按缩放比换算为物理像素
+    logical_fallback = False
+    if not DPI_AWARE and dpi != 96 and cw > 0:
+        ratio = dpi / 96.0
+        # 逻辑客户区宽度通常恰好对应 rcNormal 宽扣掉边框
+        if abs(cw - int(round((rr - rl) / ratio))) < 4:
+            cw, ch = int(round(cw * ratio)), int(round(ch * ratio))
+            ox, oy = int(round(ox * ratio)), int(round(oy * ratio))
+            logical_fallback = True
+    return {
+        "hwnd": hwnd,
+        "iconic": iconic,
+        "client_origin_screen": [ox, oy],
+        "client_size": [cw, ch],
+        "window_rect_normal": [int(rl), int(rt), int(rr - rl), int(rb - rt)],
+        "dpi": dpi,
+        "dpi_scale": round(dpi / 96.0, 4),
+        "process_dpi_aware": DPI_AWARE,
+        "logical_virtualized_fallback": logical_fallback,
+        "coord_space": "client_px",
+    }
+
+
+def screenshot_game(hwnd: int | None = None, save: bool = True, scope: str = "client") -> tuple[bytes, Path | None, dict[str, Any]]:
+    """截取游戏客户区（默认）或整个外框。客户区截图上的像素坐标可直接传给 space='client_px' 点击。"""
     hwnd = find_game_window(hwnd=hwnd)
     focus_window(hwnd)
-    l, t, w, h = get_window_rect(hwnd)
+    geo = get_client_geometry(hwnd)
+    if geo["iconic"] or geo["client_size"][0] <= 0 or geo["client_size"][1] <= 0:
+        raise RuntimeError("游戏窗口当前处于最小化状态，无法截取有效画面。请先恢复游戏窗口，或使用 Lua 引擎内截图。")
+    if scope == "window":
+        l, t, w, h = get_window_rect(hwnd)
+        space = "window_px"
+    else:
+        l, t = geo["client_origin_screen"]
+        w, h = geo["client_size"]
+        space = "client_px"
     img = ImageGrab.grab(bbox=(l, t, l + w, t + h), all_screens=True)
     p = None
     if save:
@@ -204,35 +296,90 @@ def screenshot_game(hwnd: int | None = None, save: bool = True) -> tuple[bytes, 
     import io
     buf = io.BytesIO()
     img.save(buf, format="PNG")
-    return buf.getvalue(), p, {"left": l, "top": t, "width": w, "height": h}
+    meta: dict[str, Any] = {
+        "left": l, "top": t, "width": w, "height": h,
+        "coord_space": space, "pixel_to_click": "space='client_px', normalized=False, 传截图上的像素坐标",
+        "dpi": geo["dpi"], "dpi_scale": geo["dpi_scale"], "process_dpi_aware": DPI_AWARE,
+    }
+    return buf.getvalue(), p, meta
 
 
-def _to_screen_xy(hwnd: int, x: float, y: float, normalized: bool) -> tuple[int, int]:
-    l, t, w, h = get_window_rect(hwnd)
-    px = int(x * w) if normalized else int(x)
-    py = int(y * h) if normalized else int(y)
-    return l + px, t + py
+def _to_screen_xy(hwnd: int, x: float, y: float, normalized: bool, space: str = "client") -> tuple[int, int]:
+    if space == "screen_px":
+        return int(round(x)), int(round(y))
+    geo = get_client_geometry(hwnd)
+    if geo["iconic"] or geo["client_size"][0] <= 0:
+        raise RuntimeError("游戏窗口处于最小化状态，不能执行坐标点击。请先恢复窗口，或使用 Lua 内 FGUI 点击（无需窗口恢复）。")
+    if space == "window_px":
+        l, t, w, h = get_window_rect(hwnd)
+        return l + (int(x * w) if normalized else int(round(x))), t + (int(y * h) if normalized else int(round(y)))
+    ox, oy = geo["client_origin_screen"]
+    cw, ch = geo["client_size"]
+    return ox + (int(round(x * cw)) if normalized else int(round(x))), oy + (int(round(y * ch)) if normalized else int(round(y)))
+
+
+def _virtual_desktop_rect() -> tuple[int, int, int, int]:
+    # SM_XVIRTUALSCREEN=76, SM_YVIRTUALSCREEN=77, SM_CXVIRTUALSCREEN=78, SM_CYVIRTUALSCREEN=79
+    vx = user32.GetSystemMetrics(76)
+    vy = user32.GetSystemMetrics(77)
+    vw = user32.GetSystemMetrics(78) or 1
+    vh = user32.GetSystemMetrics(79) or 1
+    return vx, vy, vw, vh
+
+
+def _send_mouse_button(button: str, is_down: bool) -> bool:
+    flags_map = {
+        "left": (0x0002, 0x0004), "right": (0x0008, 0x0010), "middle": (0x0020, 0x0040),
+    }
+    flags = flags_map.get(button.lower(), flags_map["left"])[0 if is_down else 1]
+    inp = INPUT()
+    inp.type = 0  # INPUT_MOUSE
+    inp.mi = MOUSEINPUT(dx=0, dy=0, mouseData=0, dwFlags=flags, time=0, dwExtraInfo=0)
+    arr = (INPUT * 1)(inp)
+    sent = user32.SendInput(1, ctypes.byref(arr), ctypes.sizeof(INPUT))
+    return sent == 1
+
+
+def _move_cursor_abs(sx: int, sy: int) -> str:
+    vx, vy, vw, vh = _virtual_desktop_rect()
+    nx = int(round((sx - vx) * 65535.0 / max(vw - 1, 1)))
+    ny = int(round((sy - vy) * 65535.0 / max(vh - 1, 1)))
+    inp = INPUT()
+    inp.type = 0
+    inp.mi = MOUSEINPUT(dx=nx, dy=ny, mouseData=0, dwFlags=0x8000 | 0x0001 | 0x4000, time=0, dwExtraInfo=0)  # ABSOLUTE|MOVE|VIRTUALDESK
+    arr = (INPUT * 1)(inp)
+    if user32.SendInput(1, ctypes.byref(arr), ctypes.sizeof(INPUT)) == 1:
+        return "SendInput(ABSOLUTE|VIRTUALDESK)"
+    win32api.SetCursorPos((int(sx), int(sy)))
+    return "SetCursorPos(fallback)"
 
 
 def click_at(hwnd: int | None = None, x: float = 0, y: float = 0, normalized: bool = True,
-             button: str = "left", clicks: int = 1, focus: bool = True) -> dict[str, Any]:
+             button: str = "left", clicks: int = 1, focus: bool = True, space: str = "client_px") -> dict[str, Any]:
+    """在客户区物理像素（默认）/外框像素/屏幕像素空间执行点击，并回读真实光标位置核验落点。"""
     hwnd = find_game_window(hwnd=hwnd)
     if focus:
         focus_window(hwnd)
-    sx, sy = _to_screen_xy(hwnd, x, y, normalized)
-    win32api.SetCursorPos((sx, sy))
-    time.sleep(0.05)
-    down, up = {
-        "left": (win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP),
-        "right": (win32con.MOUSEEVENTF_RIGHTDOWN, win32con.MOUSEEVENTF_RIGHTUP),
-        "middle": (win32con.MOUSEEVENTF_MIDDLEDOWN, win32con.MOUSEEVENTF_MIDDLEUP),
-    }.get(button.lower(), (win32con.MOUSEEVENTF_LEFTDOWN, win32con.MOUSEEVENTF_LEFTUP))
+    sx, sy = _to_screen_xy(hwnd, x, y, normalized, space)
+    move_method = _move_cursor_abs(sx, sy)
+    time.sleep(0.06)
     for _ in range(clicks):
-        win32api.mouse_event(down, 0, 0, 0, 0)
-        time.sleep(0.03)
-        win32api.mouse_event(up, 0, 0, 0, 0)
-        time.sleep(0.08)
-    return {"clicked_screen_xy": [sx, sy], "button": button, "clicks": clicks}
+        _send_mouse_button(button, True)
+        time.sleep(0.035)
+        _send_mouse_button(button, False)
+        time.sleep(0.09)
+    try:
+        ax, ay = win32api.GetCursorPos()
+    except Exception:
+        ax, ay = sx, sy
+    geo = get_client_geometry(hwnd)
+    ox, oy = geo["client_origin_screen"]
+    return {
+        "target_screen_px": [sx, sy], "actual_cursor_screen_px": [ax, ay],
+        "actual_client_px": [ax - ox, ay - oy], "offset_px": [ax - sx, ay - sy],
+        "move_method": move_method, "coord_space": "client_px", "dpi_scale": geo["dpi_scale"],
+        "button": button, "clicks": clicks,
+    }
 
 
 def press_key(key: str, hold_ctrl: bool = False, hold_alt: bool = False) -> None:
