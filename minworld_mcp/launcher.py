@@ -81,8 +81,9 @@ def snapshot_game_processes() -> dict[str, list[dict[str, Any]]]:
 
 
 def _auto_detect_install_dir() -> Path | None:
-    cfg_dir = Path(str(get_config().get("game_install_dir") or ""))
-    if (cfg_dir / MICRO_LAUNCHER_EXE).exists() or (cfg_dir / INNER_LAUNCHER_EXE).exists():
+    raw_cfg = str(get_config().get("game_install_dir") or "").strip()
+    cfg_dir = Path(raw_cfg) if raw_cfg else None
+    if cfg_dir and ((cfg_dir / MICRO_LAUNCHER_EXE).exists() or (cfg_dir / INNER_LAUNCHER_EXE).exists()):
         return cfg_dir
     # Registry uninstall entries (pure winreg, no external commands)
     for root, sub in [
@@ -120,7 +121,7 @@ def _auto_detect_install_dir() -> Path | None:
         for cand in (Path(drive) / "花生搬家" / "miniworldLauncher", Path(drive) / "miniworldLauncher", Path(drive) / "MiniWorld" / "miniworldLauncher"):
             if (cand / MICRO_LAUNCHER_EXE).exists() or (cand / INNER_LAUNCHER_EXE).exists():
                 return cand
-    return cfg_dir if cfg_dir.exists() else None
+    return cfg_dir if cfg_dir and cfg_dir.exists() else None
 
 
 def resolve_executables(install_dir: str | None = None) -> dict[str, str]:

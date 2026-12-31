@@ -72,13 +72,16 @@ def fake_bridge(tmp_path, monkeypatch):
 def test_bridge_config_roundtrip(tmp_path, monkeypatch):
     monkeypatch.setattr(nh, "RUNTIME_DIR", tmp_path)
     monkeypatch.setattr(nh, "BRIDGE_CONFIG_PATH", tmp_path / "native_bridge.json")
-    monkeypatch.setattr(nh, "DLL_PATH", tmp_path / "mw_bridge.dll")
+    portable = tmp_path / "portable" / "native_bridge.json"
+    monkeypatch.setattr(nh, "portable_bridge_config_path", lambda: portable)
     c1 = nh.ensure_bridge_config()
     assert c1["token"] and c1["port"] == 7801
     c2 = nh.ensure_bridge_config()
     assert c2["token"] == c1["token"]  # token stable across calls
     assert (tmp_path / "native_bridge.json").exists()
-    assert (tmp_path / "native_bridge.json").read_text(encoding="utf-8") == (tmp_path / "mw_bridge.dll").parent.joinpath("native_bridge.json").read_text(encoding="utf-8")
+    # Portable mirror is written for the DLL fallback discovery (never into the package dir)
+    assert portable.exists()
+    assert portable.read_text(encoding="utf-8") == (tmp_path / "native_bridge.json").read_text(encoding="utf-8")
 
 
 def test_health_and_lua(fake_bridge):

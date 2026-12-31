@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "minworld-mcp"
-version = "0.1.0"
-description = "Standard MCP Server for MiniWorld UGC3.0 Lua bridge, 3D model automation and control"
+version = "0.2.0"
+description = "Standard MCP Server for MiniWorld UGC3.0 automation: 7800 official MCP, in-process Lua bridge (dev mode) and 3D model pipeline"
 requires-python = ">=3.10"
 dependencies = [
     "mcp>=1.12.0,<2",
@@ -13,8 +13,20 @@ dependencies = [
     "pywin32>=306; platform_system == 'Windows'",
 ]
 
+[project.optional-dependencies]
+lua-syntax = ["luaparser>=3.0.0"]
+dev = ["pytest>=8.0", "luaparser>=4.0", "lupa>=2.0"]
+
 [project.scripts]
 minworld-mcp = "minworld_mcp.server:main"
 
 [tool.setuptools]
 packages = ["minworld_mcp"]
+
+[tool.setuptools.package-data]
+minworld_mcp = [
+    "resources/*.lua",
+    "resources/*.json",
+    "native/*.dll",
+    "native/*.cpp",
+]

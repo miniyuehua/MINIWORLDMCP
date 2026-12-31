@@ -52,7 +52,7 @@ mcp = FastMCP(
         "【IO 主通道】优先走游戏内置官方 MCP（http://127.0.0.1:7800/mcp，118 个工具，纯 JSON、无截屏无 OCR）："
         "状态用 mw_7800_status；资源/脚本清单用 mw_7800_resources；预制体/节点/组件/属性用 mw_7800_prefabs / mw_7800_node / mw_7800_component / mw_7800_property_set；"
         "UI 工程用 mw_7800_ui；蓝图用 mw_7800_blueprints；写脚本用 mw_7800_script_set；未封装的原始工具用 mw_official_mcp_call。"
-        "【原生桥（Lua 读回）】开发者/编辑模式下可用 mw_native_status 查看；mw_native_inject 注入 native/mw_bridge.dll（需先运行 tools/start_native_bridge_admin.bat 一次）；"
+        "【原生桥（Lua 读回）】开发者/编辑模式下可用 mw_native_status 查看；mw_native_inject 注入随包 mw_bridge.dll（需先运行 tools/start_native_bridge_admin.bat 一次）；"
         "注入后 mw_lua_run / mw_native_lua 直接在游戏 LuaJIT 状态执行并返回结构化 JSON 结果（任意长度、毫秒级）；"
         "未注入时 mw_lua_run 回退为 7800 提交式，只返回提交确认。"
         "旧的文件桥（Lua 桥）在当前客户端版本沙盒无 IO、已离线，仅保留兼容。"
@@ -280,7 +280,7 @@ def mw_lua_run(code: str, uiid: str = official_bridge.RUNNER_UIID, confirm: bool
     """【Lua 执行】把一段 Lua 代码交给游戏执行并取回返回值。
 
     执行通道按优先级自动选择：
-    1) 原生桥（injected native/mw_bridge.dll，127.0.0.1 结构化端口）：直接在游戏自己的 LuaJIT 状态里运行，
+    1) 原生桥（injected mw_bridge.dll，127.0.0.1 结构化端口）：直接在游戏自己的 LuaJIT 状态里运行，
        **同步返回完整结果** {"ok":true,"count":n,"results":[...],"via":"native_bridge"}（任意长度、结构化 JSON、毫秒级）；
     2) 未注入时回退到 7800 提交式：create_script_component 原地重写脚本组件 mw_mcp_runner 触发 OnStart 执行，
        只返回提交确认（runtime_started 等），**不回读返回值**；需要读回请先调用 mw_native_inject。
@@ -925,7 +925,7 @@ def mw_native_status() -> Any:
 
 @mcp.tool(annotations=RW)
 def mw_native_inject(pid: int | None = None, trigger_state: bool = True) -> Any:
-    """把 native/mw_bridge.dll 注入 MiniGameApp.exe 并等待端口就绪（开发者/编辑模式使用）。
+    """把随包 mw_bridge.dll 注入 MiniGameApp.exe 并等待端口就绪（开发者/编辑模式使用）。
     前置条件：先运行 tools/start_native_bridge_admin.bat（一次 UAC）启动提权注入助手（mw_native_status 可见 helper.running=true）。
     注入后若 Lua 状态尚未捕获（lua_state=false），会通过 7800 触发一次脚本执行来捕获 lua_State*（trigger_state=true）。
     返回 {ok, injected_now, lua_state, pid, port, health}；DLL 只监听 127.0.0.1 且需要随机 Token。"""

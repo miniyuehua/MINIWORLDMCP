@@ -83,7 +83,7 @@ minworld_mcp/server.py  ── 61 个 MCP 工具（ToolAnnotations + 审计 + co
 
 ## 后续（同日新增）：原生桥补齐 Lua 运行时读回
 
-7800 的读回边界（只暴露编辑器数据模型）已由原生桥解决：`native/mw_bridge.dll` 通过「手动映射 + 劫持 UI 线程」进入游戏进程，
+7800 的读回边界（只暴露编辑器数据模型）已由原生桥解决：`minworld_mcp/native/mw_bridge.dll`（随包资源） 通过「手动映射 + 劫持 UI 线程」进入游戏进程，
 IAT hook 捕获 `lua_State*`，在 `127.0.0.1:7801` 上提供结构化 Lua 执行与完整结果回读。现在 `mw_lua_run` 优先走原生桥
 （同步返回 `{"ok":true,"count":n,"results":[...],"via":"native_bridge"}`），桥不在线时自动回退本文描述的 7800 提交式。
 详见 `docs/native_bridge.md`。

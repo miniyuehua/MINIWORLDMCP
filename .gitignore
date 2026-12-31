@@ -8,5 +8,5 @@ dist/
 build/
 *.egg-info/
 
-# per-install bridge config contains a random token
-native/native_bridge.json
+# per-install configs/tokens (runtime is ignored as a whole; keep package-native dir free of tokens)
+minworld_mcp/native/native_bridge.json

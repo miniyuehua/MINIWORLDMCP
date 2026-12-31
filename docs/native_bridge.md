@@ -11,16 +11,17 @@
 
 | 组件 | 位置 | 职责 |
 |---|---|---|
-| 原生桥 DLL | `native/mw_bridge.cpp` → `native/mw_bridge.dll` | IAT hook 捕获 `lua_State*`；子类化主窗口 WndProc + `WM_APP` 消息把 Lua 执行调回游戏 UI 线程；HTTP 服务只绑 `127.0.0.1:7801`，请求需 `X-MW-Token` |
-| 提权注入助手 | `minworld_mcp/native_helper.py`（由 `tools/start_native_bridge_admin.bat` 启动） | 管理员权限 TCP 服务（白名单操作）；执行三级注入链；自更新 `reload`；诊断 `modules/probe/hijack` |
+| 原生桥 DLL | `minworld_mcp/native/mw_bridge.cpp` → `minworld_mcp/native/mw_bridge.dll`（随包资源） | IAT hook 捕获 `lua_State*`；子类化主窗口 WndProc + `WM_APP` 消息把 Lua 执行调回游戏 UI 线程；HTTP 服务只绑 `127.0.0.1:7801`，请求需 `X-MW-Token`；导出 `MwBridgeHookProc` 与 `MwBridgeSetConfig` |
+| 提权注入助手 | `minworld_mcp/native_helper.py`（由 `tools/start_native_bridge_admin.bat` 启动；pip 安装后由 `launchers.py` 生成到 `<runtime>/tools`） | 管理员权限 TCP 服务（白名单操作）；执行三级注入链；通过 `MwBridgeSetConfig` 传入配置路径；自更新 `reload`；诊断 `modules/probe/hijack` |
 | 客户端 | `minworld_mcp/native_bridge.py` | 读 `runtime/native_bridge.json`（端口 + 随机 token），访问 `/health` `/state` `/modules` `POST /lua`；`mw_lua_run` 优先走这里 |
 | MCP 工具 | `minworld_mcp/server.py` | `mw_native_status` / `mw_native_inject` / `mw_native_modules` / `mw_native_lua` |
 
 DLL 构建（本机 `C:\msys64\ucrt64\bin\clang++.exe`，产物仅依赖系统 DLL）：
 
 ```bash
+# 在仓库根目录执行（产物随包分发，由 setuptools package-data 一并打包进 wheel）
 clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -static \
-  -o native/mw_bridge.dll native/mw_bridge.cpp -lws2_32 -luser32 -lpsapi
+  -o minworld_mcp/native/mw_bridge.dll minworld_mcp/native/mw_bridge.cpp -lws2_32 -luser32 -lpsapi
 ```
 
 ---
@@ -56,8 +57,12 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
    - 恢复 `rsp`、按逆序 `pop` 全部寄存器与标志，最后通过内联 `jmp qword [rip+0]` 跳回保存的原 `RIP`（不占用任何寄存器）。
 5. **入口返回**后 `DllMain` 已建好 `init_thread`（安装 IAT hook、子类化窗口、启动 HTTP 服务）；助手轮询 7801 确认就绪。
 
-> 手动映射的模块不在 PEB 加载器链表里，`GetModuleFileNameA(g_self)` 会失败。DLL 为此内置编译期兜底路径
-> `MW_CONFIG_FALLBACK = D:\Project\MIINIWORLD\MINIWORLDMCP\native\native_bridge.json`。
+> **配置路径可移植（无编译期绝对路径）**：手动映射的模块不在 PEB 加载器链表里，`GetModuleFileNameA(g_self)` 会失败。
+> 助手在 stub 调用入口点之前，先取 `MwBridgeSetConfig` 的导出 RVA 并调用它把 `<runtime>/native_bridge.json` 路径写入 DLL 的静态缓冲
+> （该导出不依赖 CRT，可在 `DllMainCRTStartup` 之前安全调用）。
+> DLL 侧配置发现顺序：显式注入路径 → `MW_BRIDGE_CONFIG` → DLL 同目录 → 宿主 EXE 目录（`native_bridge.json` / `native\native_bridge.json`）
+> → `%LOCALAPPDATA%\MiniWorldMCP\native_bridge.json` → `%TEMP%\MiniWorldMCP\native_bridge.json` → 当前目录。
+> 助手同时把配置镜像写到 `%LOCALAPPDATA%\MiniWorldMCP\native_bridge.json` 作为便携兜底；不再写入包目录（安装后可能只读）。
 > 助手在只做钩子注入时才 `LoadLibrary` 本 DLL（`is_game_process()` 检查目标进程名，非 `MiniGameApp.exe` 时 DllMain 休眠），
 > 因此原地重编译 DLL 前只需 `reload` 助手释放文件锁。
 
@@ -80,17 +85,17 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 
 - **助手**：`127.0.0.1` 随机端口 + 每次启动随机 192-bit Token（`runtime/native_helper.json` 限当前用户 ACL）；
   操作白名单 `ping / status / inject / shutdown / modules / reload / probe / hijack`；不接受任意命令。
-- **DLL 白名单**：`inject` 只允许固定路径 `native/mw_bridge.dll`（SHA-256 随结果返回）；目标进程名必须精确等于 `MiniGameApp.exe`。
+- **DLL 白名单**：`inject` 只允许固定的随包路径 `minworld_mcp/native/mw_bridge.dll`（SHA-256 随结果返回）；目标进程名必须精确等于 `MiniGameApp.exe`。
 - **自更新**：`reload` 由提权父进程以 `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP` 直接派生新助手（继承管理员令牌，无需再 UAC）。
 - **原生桥端口**：只绑回环、必须 Token；DLL 不做文件/网络外连，不读写磁盘（除配置/日志路径外）。
-- **UAC 流程**：用户双击 `tools/start_native_bridge_admin.bat` → 同意 UAC；之后本会话内无需再操作。
+- **UAC 流程**：用户双击 `tools/start_native_bridge_admin.bat`（按 `%~dp0` 定位，可随仓库放到任意路径/盘符）→ 同意 UAC；之后本会话内无需再操作。pip 安装场景由 `launchers.ensure_launcher_bat("native_helper")` 生成到 `<runtime>/tools/`。
 
 ---
 
 ## 5. 使用流程
 
 1. 启动游戏（开发者/编辑模式，打开地图进入编辑态），确认 `mw_7800_status` 可达。
-2. 双击 `tools/start_native_bridge_admin.bat`，UAC 点“是”（每会话一次；`mw_native_status().helper.running == true`）。
+2. 双击 `tools/start_native_bridge_admin.bat`（或 `mw_native_status()` 错误提示中给出的生成路径），UAC 点“是”（每会话一次；`mw_native_status().helper.running == true`）。
 3. 调用 `mw_native_inject()`（或 `mw_native_status()` 看 `ready`）：助手执行 ①②③④ 链并返回结果。
 4. `mw_native_status()` → `bridge.lua_state == true` 即就绪：
    - `mw_native_lua("return World ~= nil", confirm=True)`
@@ -101,7 +106,7 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 ```json
 // mw_native_inject 结果（节选）
 {"method": "ManualMap", "base": "0x7f0000", "relocated": true, "via": "thread_hijack",
- "tid": 32252, "orig_rip": "0x7ffcf04b79ac", "tls_callbacks": 1, "imports": 151,
+ "tid": 32252, "orig_rip": "0x7ffcf04b79ac", "tls_callbacks": 1, "imports": 152, "config_via_export": true,
  "bridge_reachable": true, "loaded": true}
 
 // mw_lua_run("return 1+1, 'hello', {a=2}", confirm=True)

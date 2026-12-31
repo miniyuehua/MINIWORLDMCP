@@ -81,6 +81,13 @@ static unsigned __int64 g_started_ms = 0;
 static char g_config_path[MAX_PATH] = {0};
 static char g_log_path[MAX_PATH] = {0};
 
+// Optional explicit config path supplied by the injector before the entry point runs.
+// Manual-mapped DLLs are absent from the PEB loader list, so GetModuleFileNameA(g_self) fails;
+// the injector calls this export (no CRT dependency, safe to run before DllMainCRTStartup).
+extern "C" __declspec(dllexport) void MwBridgeSetConfig(const char* path) {
+    if (path && *path) lstrcpynA(g_config_path, path, MAX_PATH);
+}
+
 static std::mutex g_log_mu;
 static void logf(const char* fmt, ...) {
     char line[1024];
@@ -682,22 +689,65 @@ static DWORD WINAPI server_thread(LPVOID) {
 }
 
 // ---------------------------------------------------------------- config / init
-#ifndef MW_CONFIG_FALLBACK
-#define MW_CONFIG_FALLBACK "D:\\Project\\MIINIWORLD\\MINIWORLDMCP\\native\\native_bridge.json"
-#endif
+static bool file_exists_ansi(const char* p) {
+    DWORD a = GetFileAttributesA(p);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
 
-static bool read_config() {
-    char cfg[MAX_PATH] = {0};
-    if (g_config_path[0]) lstrcpynA(cfg, g_config_path, MAX_PATH);
-    else {
-        char dll[MAX_PATH] = {0};
-        GetModuleFileNameA(g_self, dll, MAX_PATH);  // fails when manually mapped (not in loader list)
+// Portable discovery order (no machine-specific absolute paths baked into the binary):
+//   1. explicit path from injector (MwBridgeSetConfig) or MW_BRIDGE_CONFIG env
+//   2. next to the DLL (normal LoadLibrary load)
+//   3. next to the host EXE (<exe dir>\native_bridge.json, <exe dir>\native\native_bridge.json)
+//   4. %LOCALAPPDATA%\MiniWorldMCP\native_bridge.json, %TEMP%\MiniWorldMCP\native_bridge.json
+//   5. current working directory
+static bool discover_config(char* out, size_t out_sz) {
+    char cand[MAX_PATH] = {0};
+    if (g_config_path[0] && file_exists_ansi(g_config_path)) { lstrcpynA(out, g_config_path, (int)out_sz); return true; }
+    const char* env = getenv("MW_BRIDGE_CONFIG");
+    if (env && *env && file_exists_ansi(env)) { lstrcpynA(out, env, (int)out_sz); return true; }
+    char dll[MAX_PATH] = {0};
+    if (GetModuleFileNameA(g_self, dll, MAX_PATH)) {
         char* slash = strrchr(dll, '\\');
         if (slash) {
             *slash = 0;
-            snprintf(cfg, sizeof(cfg), "%s\\native_bridge.json", dll);
-        } else {
-            lstrcpynA(cfg, MW_CONFIG_FALLBACK, MAX_PATH);
+            snprintf(cand, sizeof(cand), "%s\\native_bridge.json", dll);
+            if (file_exists_ansi(cand)) { lstrcpynA(out, cand, (int)out_sz); return true; }
+        }
+    }
+    char exe[MAX_PATH] = {0};
+    if (GetModuleFileNameA(nullptr, exe, MAX_PATH)) {
+        char* slash = strrchr(exe, '\\');
+        if (slash) {
+            *slash = 0;
+            const char* rels[] = {"\\native_bridge.json", "\\native\\native_bridge.json"};
+            for (const char* rel : rels) {
+                snprintf(cand, sizeof(cand), "%s%s", exe, rel);
+                if (file_exists_ansi(cand)) { lstrcpynA(out, cand, (int)out_sz); return true; }
+            }
+        }
+    }
+    const char* local = getenv("LOCALAPPDATA");
+    if (local && *local) {
+        snprintf(cand, sizeof(cand), "%s\\MiniWorldMCP\\native_bridge.json", local);
+        if (file_exists_ansi(cand)) { lstrcpynA(out, cand, (int)out_sz); return true; }
+    }
+    const char* temp = getenv("TEMP");
+    if (temp && *temp) {
+        snprintf(cand, sizeof(cand), "%s\\MiniWorldMCP\\native_bridge.json", temp);
+        if (file_exists_ansi(cand)) { lstrcpynA(out, cand, (int)out_sz); return true; }
+    }
+    if (file_exists_ansi("native_bridge.json")) { lstrcpynA(out, "native_bridge.json", (int)out_sz); return true; }
+    return false;
+}
+
+static bool read_config() {
+    char cfg[MAX_PATH] = {0};
+    if (!discover_config(cfg, sizeof(cfg))) {
+        if (g_config_path[0]) lstrcpynA(cfg, g_config_path, MAX_PATH);
+        else {
+            const char* local = getenv("LOCALAPPDATA");
+            if (local && *local) snprintf(cfg, sizeof(cfg), "%s\\MiniWorldMCP\\native_bridge.json", local);
+            else lstrcpynA(cfg, "native_bridge.json", MAX_PATH);
         }
     }
     FILE* f = fopen(cfg, "rb");

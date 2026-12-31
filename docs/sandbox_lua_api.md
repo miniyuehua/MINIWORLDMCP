@@ -107,6 +107,6 @@ Python ← 截屏 × N → 裁剪聊天列 → RapidOCR → 取最后一批匹�
 | 让游戏执行一段 Lua 做动作 | `mw_lua_run(code, confirm=true)`：7800 提交并触发 `OnStart`，只返回确认（约 0.35s） |
 | 未封装的 7800 能力 | `mw_official_mcp_call(tool_name, arguments)` |
 
-> **更新（同日）**：上述读回边界已由原生桥突破 —— `native/mw_bridge.dll` 手动映射进 `MiniGameApp.exe` 并 IAT hook 捕获游戏的 `lua_State*`，
+> **更新（同日）**：上述读回边界已由原生桥突破 —— `minworld_mcp/native/mw_bridge.dll`（随包资源） 手动映射进 `MiniGameApp.exe` 并 IAT hook 捕获游戏的 `lua_State*`，
 > `mw_lua_run` 现在优先走原生桥（`127.0.0.1:7801`）同步读回完整 Lua 结果（`via: "native_bridge"`），桥不在线时才回退 7800 提交式。
 > 详见 `docs/native_bridge.md`。

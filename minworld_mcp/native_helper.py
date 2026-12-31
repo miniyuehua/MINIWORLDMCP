@@ -1,18 +1,18 @@
 """Elevated native bridge helper for MiniWorld MCP (developer / edit mode only).
 
 Why: the in-game Lua sandbox has no file/network IO, and the built-in 7800 MCP only exposes
-editor data models. A small x64 DLL (native/mw_bridge.dll) injected into MiniGameApp.exe opens
+editor data models. A small x64 DLL (bundled minworld_mcp/native/mw_bridge.dll) injected into MiniGameApp.exe opens
 a loopback-only structured port that reads Lua values directly from the game's LuaJIT state.
 
 Security design (mirrors input_helper.py):
 - Listens ONLY on 127.0.0.1 with a per-launch random 192-bit token stored in
   runtime/native_helper.json (user-only ACL).
 - Strict op whitelist: ping / status / inject / shutdown. Never runs shell commands.
-- inject() only loads the pinned DLL ``<repo>/native/mw_bridge.dll`` (SHA-256 reported) into a
+- inject() only loads the pinned bundled DLL ``minworld_mcp/native/mw_bridge.dll`` (SHA-256 reported) into a
   process whose image name is exactly ``MiniGameApp.exe``.
 - Auto-exits after idle timeout (default 4h) or max lifetime (default 8h).
 
-Launch (one UAC consent per session): tools/start_native_bridge_admin.bat
+Launch (one UAC consent per session): tools/start_native_bridge_admin.bat (or generated <runtime>/tools copy)
 """
 from __future__ import annotations
 
@@ -31,15 +31,15 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import REPO_ROOT, RUNTIME_DIR, ensure_runtime_dirs
+from .config import NATIVE_DIR, REPO_ROOT, RUNTIME_DIR, ensure_runtime_dirs
 
 HELPER_INFO_PATH = RUNTIME_DIR / "native_helper.json"
 BRIDGE_CONFIG_PATH = RUNTIME_DIR / "native_bridge.json"
-DLL_PATH = REPO_ROOT / "native" / "mw_bridge.dll"
+DLL_PATH = NATIVE_DIR / "mw_bridge.dll"
 TARGET_PROCESS = "MiniGameApp.exe"
 ALLOWED_OPS = {"ping", "status", "inject", "shutdown", "modules", "reload", "probe", "hijack"}
 DEFAULT_BRIDGE_PORT = 7801
-HELPER_VERSION = 4  # v4: + manual PE mapping fallback (works even when LoadLibraryW/LdrLoadDll are hooked)
+HELPER_VERSION = 5  # v5: portable bundled DLL path + explicit config path passed via MwBridgeSetConfig
 
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel32.OpenProcess.restype = wt.HANDLE
@@ -213,14 +213,22 @@ def ensure_bridge_config(port: int = DEFAULT_BRIDGE_PORT) -> dict[str, Any]:
     cfg.setdefault("port", port)
     cfg["port"] = int(cfg.get("port") or port)
     cfg["log"] = str(RUNTIME_DIR / "native_bridge.log")
-    # The DLL reads native_bridge.json next to itself; mirror it there.
-    for target in (BRIDGE_CONFIG_PATH, DLL_PATH.parent / "native_bridge.json"):
+    # Mirror to the per-user portable location the DLL also searches (the package dir may be read-only).
+    # The primary path is passed explicitly to the DLL via the MwBridgeSetConfig export.
+    for target in (BRIDGE_CONFIG_PATH, portable_bridge_config_path()):
         try:
+            target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
             _restrict_to_current_user(target)
         except Exception:
             pass
     return cfg
+
+
+def portable_bridge_config_path() -> Path:
+    local = os.environ.get("LOCALAPPDATA")
+    base = Path(local) if local else Path.home() / ".local" / "share"
+    return base / "MiniWorldMCP" / "native_bridge.json"
 
 
 def find_game_pids() -> list[int]:
@@ -438,6 +446,7 @@ def _inject_via_manual_map(target: int, dll: Path) -> dict[str, Any]:
     imp_rva, imp_size = struct.unpack_from("<II", data, dir_off + 1 * 8)
     rel_rva, rel_size = struct.unpack_from("<II", data, dir_off + 5 * 8)
     tls_rva, tls_size = struct.unpack_from("<II", data, dir_off + 9 * 8)
+    exp_rva, exp_size = struct.unpack_from("<II", data, dir_off + 0 * 8)
 
     sec_off = opt + opt_size
     secs: list[tuple[int, int, int, int, int]] = []
@@ -452,6 +461,26 @@ def _inject_via_manual_map(target: int, dll: Path) -> dict[str, Any]:
             if vaddr <= rva < vaddr + max(vsize, rsize):
                 return rptr + (rva - vaddr)
         raise HelperError("BAD_RVA", f"RVA {rva:#x} 不在任何节中")
+
+    # ---- export lookup: MwBridgeSetConfig lets the injector pass the portable config path
+    setcfg_rva = 0
+    if exp_rva:
+        try:
+            eo = r2o(exp_rva)
+            n_names = struct.unpack_from("<I", data, eo + 24)[0]
+            addr_funcs = r2o(struct.unpack_from("<I", data, eo + 28)[0])
+            addr_names = r2o(struct.unpack_from("<I", data, eo + 32)[0])
+            addr_ords = r2o(struct.unpack_from("<I", data, eo + 36)[0])
+            for i in range(min(n_names, 4096)):
+                nr = struct.unpack_from("<I", data, addr_names + i * 4)[0]
+                no = r2o(nr)
+                endn = data.index(b"\0", no)
+                if data[no:endn] == b"MwBridgeSetConfig":
+                    ordv = struct.unpack_from("<H", data, addr_ords + i * 2)[0]
+                    setcfg_rva = struct.unpack_from("<I", data, addr_funcs + ordv * 4)[0]
+                    break
+        except Exception:
+            setcfg_rva = 0
 
     img = bytearray(size_of_image)
     img[:size_of_headers] = data[:size_of_headers]
@@ -583,6 +612,13 @@ def _inject_via_manual_map(target: int, dll: Path) -> dict[str, Any]:
                 stub += b"\x48\x89\xE3"          # mov rbx, rsp
                 stub += b"\x48\x83\xE4\xF0"      # and rsp, -16
                 stub += b"\x48\x83\xEC\x20"      # sub rsp, 0x20 (shadow space)
+                cfg_rel = 0x600
+                cfg_blob = b""
+                if setcfg_rva:
+                    cfg_blob = (str(BRIDGE_CONFIG_PATH) + "\0").encode("mbcs", "replace")[:0x400]
+                    stub += b"\x48\xB9" + struct.pack("<Q", int(stub_mem) + cfg_rel)  # mov rcx, config path
+                    stub += b"\x48\xB8" + struct.pack("<Q", base_i + setcfg_rva)       # mov rax, MwBridgeSetConfig
+                    stub += b"\xFF\xD0"                                              # call rax
                 for t in tls_cbs + [base_i + entry_rva]:
                     stub += b"\x48\xB9" + struct.pack("<Q", base_i)  # mov rcx, base
                     stub += b"\xBA\x01\x00\x00\x00"                  # mov edx, 1
@@ -595,8 +631,13 @@ def _inject_via_manual_map(target: int, dll: Path) -> dict[str, Any]:
                 stub += b"\x9D"                                              # popfq
                 stub += b"\xFF\x25\x00\x00\x00\x00" + struct.pack("<Q", orig_rip)  # jmp qword [rip+0]
                 written = ctypes.c_size_t(0)
-                sbuf = ctypes.create_string_buffer(bytes(stub), len(stub))
-                if not kernel32.WriteProcessMemory(h, ctypes.c_void_p(int(stub_mem)), sbuf, len(stub), ctypes.byref(written)):
+                blob = bytearray(stub)
+                if cfg_blob:
+                    if len(blob) < cfg_rel + len(cfg_blob):
+                        blob.extend(b"\0" * (cfg_rel + len(cfg_blob) - len(blob)))
+                    blob[cfg_rel:cfg_rel + len(cfg_blob)] = cfg_blob
+                sbuf = ctypes.create_string_buffer(bytes(blob), len(blob))
+                if not kernel32.WriteProcessMemory(h, ctypes.c_void_p(int(stub_mem)), sbuf, len(blob), ctypes.byref(written)):
                     raise HelperError("WRITE_FAILED", f"stub WriteProcessMemory 失败 err={ctypes.get_last_error()}")
                 ctypes.memmove(ctx + CTX_RIP_OFF, struct.pack("<Q", int(stub_mem)), 8)
                 if not kernel32.SetThreadContext(ht, ctx):
@@ -616,7 +657,8 @@ def _inject_via_manual_map(target: int, dll: Path) -> dict[str, Any]:
 
     return {"method": "ManualMap", "base": hex(base_i), "relocated": delta != 0,
             "via": "thread_hijack", "tid": int(tid), "orig_rip": hex(orig_rip),
-            "tls_callbacks": len(tls_cbs), "imports": n_imports}
+            "tls_callbacks": len(tls_cbs), "imports": n_imports,
+            "config_via_export": bool(setcfg_rva), "config": str(BRIDGE_CONFIG_PATH)}
 
 
 def probe_remote_thread(pid: int | None = None) -> dict[str, Any]:
@@ -737,7 +779,7 @@ def probe_thread_hijack(pid: int | None = None) -> dict[str, Any]:
 
 def inject(pid: int | None = None, dll_path: Path | None = None) -> dict[str, Any]:
     if not _is_admin():
-        raise HelperError("NOT_ADMIN", "native_helper 需要管理员权限（请通过 tools/start_native_bridge_admin.bat 启动）")
+        raise HelperError("NOT_ADMIN", "native_helper 需要管理员权限（请以管理员身份运行提权助手启动脚本，或 python -m minworld_mcp.native_helper）")
     dll = Path(dll_path) if dll_path else DLL_PATH
     if dll.resolve() != DLL_PATH.resolve():
         raise HelperError("FORBIDDEN_DLL", f"白名单只允许注入 {DLL_PATH}")

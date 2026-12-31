@@ -1,8 +1,8 @@
-"""Client for the injected native bridge (native/mw_bridge.dll, 127.0.0.1:7801).
+"""Client for the injected native bridge (bundled minworld_mcp/native/mw_bridge.dll, 127.0.0.1:7801).
 
 Flow:
 1. native_helper.py (elevated, started once per session via tools/start_native_bridge_admin.bat)
-   injects native/mw_bridge.dll into MiniGameApp.exe.
+   injects the bundled mw_bridge.dll into MiniGameApp.exe.
 2. The DLL listens on 127.0.0.1:<port> with a random token and exposes:
      GET  /health   GET /modules   GET /state
      POST /lua      {"code": "return 1+1"}  -> {"ok": true, "count": 1, "results": [2]}
@@ -31,6 +31,15 @@ class NativeBridgeError(RuntimeError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
+
+
+def launcher_hint() -> str:
+    """Portable launcher path shown to the user (repo tools/ copy, else generated under runtime/tools)."""
+    try:
+        from .launchers import resolve_launcher_bat
+        return str(resolve_launcher_bat("native_helper"))
+    except Exception:
+        return "tools/start_native_bridge_admin.bat"
 
 
 def _bridge_config() -> dict[str, Any]:
@@ -66,7 +75,7 @@ def _pid_alive(pid: int) -> bool:
 def helper_rpc(req: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
     info = _helper_info()
     if not info or not _pid_alive(int(info.get("pid", 0))):
-        raise NativeBridgeError("HELPER_NOT_RUNNING", "原生注入助手未运行，请先运行 tools/start_native_bridge_admin.bat（一次 UAC）")
+        raise NativeBridgeError("HELPER_NOT_RUNNING", f"原生注入助手未运行，请先运行 {launcher_hint()}（一次 UAC）")
     payload = json.dumps({**req, "token": str(info.get("token", ""))}, ensure_ascii=False).encode("utf-8") + b"\n"
     with socket.create_connection(("127.0.0.1", int(info["port"])), timeout=timeout) as s:
         s.settimeout(timeout)
@@ -190,7 +199,7 @@ def ensure_injected(pid: int | None = None, trigger_state: bool = True, wait_s: 
             return {
                 "ok": False,
                 "error": {"code": "HELPER_NOT_RUNNING",
-                          "message": "原生注入助手未运行：请运行 tools/start_native_bridge_admin.bat（一次 UAC 同意）",
+                          "message": f"原生注入助手未运行：请运行 {launcher_hint()}（一次 UAC 同意）",
                           "outcome": "failed", "retryable": True},
             }
         try:

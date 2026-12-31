@@ -10,9 +10,9 @@ import win32gui
 
 from . import launcher, winops
 from .bridge import FileBridge
-from .config import REPO_ROOT, RUNTIME_DIR, get_config, get_lua_script
+from .config import RESOURCE_DIR, RUNTIME_DIR, get_config, get_lua_script
 
-DEFAULT_RECIPE_PATH = REPO_ROOT / "profiles" / "script_bootstrap.default.json"
+DEFAULT_RECIPE_PATH = RESOURCE_DIR / "script_bootstrap.default.json"
 RUNTIME_RECIPE_PATH = RUNTIME_DIR / "script_bootstrap.json"
 
 ALLOWED_RECIPE_OPS = {"click", "hotkey", "key", "paste_bridge", "save_editor", "sleep", "focus_game"}

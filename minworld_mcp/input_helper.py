@@ -367,36 +367,18 @@ def stop_helper(timeout: float = 5.0) -> dict[str, Any]:
 
 
 def manual_launcher_bat_path() -> Path:
-    return REPO_ROOT / "tools" / "start_input_helper_admin.bat"
+    from .launchers import resolve_launcher_bat
+    return resolve_launcher_bat("input_helper")
 
 
 def generate_manual_launcher_bat() -> str:
     """Generate a pure-ASCII batch script so the user can right-click -> Run as administrator outside AI sandbox.
 
     Never launched programmatically by MCP to bypass sandbox rules; purely for explicit user action.
+    The script lives under <runtime>/tools so it works from any checkout / install location.
     """
-    p = manual_launcher_bat_path()
-    p.parent.mkdir(parents=True, exist_ok=True)
-    py = sys_executable().replace("/", "\\")
-    cwd = str(REPO_ROOT)
-    lines = [
-        "@echo off",
-        "setlocal",
-        "REM MiniWorld MCP input helper - double-click to self-elevate via UAC, or right-click Run as administrator.",
-        "REM Only for explicit user execution; never launched by the MCP server itself.",
-        "net session >nul 2>&1",
-        "if errorlevel 1 (",
-        "  echo [MiniWorld MCP] Requesting administrator privileges via UAC...",
-        "  powershell -NoProfile -ExecutionPolicy Bypass -Command \"Start-Process -FilePath '%~f0' -Verb RunAs\"",
-        "  exit /b 0",
-        ")",
-        "cd /d \"" + cwd + "\"",
-        "echo [MiniWorld MCP] Starting whitelist input helper (127.0.0.1 only, closes on window close or Ctrl+C)...",
-        f"\"{py}\" -m minworld_mcp.input_helper --idle-timeout 14400 --max-seconds 28800",
-        "pause",
-    ]
-    p.write_text("\r\n".join(lines) + "\r\n", encoding="ascii")
-    return str(p)
+    from .launchers import ensure_launcher_bat
+    return str(ensure_launcher_bat("input_helper"))
 
 
 def sys_executable() -> str:
