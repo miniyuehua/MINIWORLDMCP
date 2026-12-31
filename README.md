@@ -45,7 +45,8 @@ D:\Project\MIINIWORLD\MINIWORLDMCP\
 │   └── resource_import.default.json       # 模型导入语义步骤模板
 ├── docs/
 │   ├── official_mcp_7800.md               # 7800 端口 118 个官方工具完整分组清单与参数
-│   └── sandbox_lua_api.md                 # UGC3.0 Lua 沙盒真机逆向记录与读回协议设计
+│   ├── sandbox_lua_api.md                 # UGC3.0 Lua 沙盒真机逆向记录与读回协议设计
+│   └── io_channel_feasibility.md          # mod 机制与高效 IO 通道可行性调研（实测）
 ├── tools/
 │   └── start_input_helper_admin.bat       # 供用户【右键以管理员身份运行】的白名单输入小助手启动脚本
 └── tests/                                 # 29 项自动化测试
