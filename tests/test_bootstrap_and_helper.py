@@ -212,3 +212,9 @@ def test_integrity_level_and_executables(tmp_path: Path):
     (tmp_path / "MicroMiniNew.exe").write_bytes(b"MZ")
     exes = launcher.resolve_executables(str(tmp_path))
     assert exes["micro_exists"] and not exes["game_exists"]
+
+
+def test_cursor_pos_v2_real_ctypes_call():
+    from minworld_mcp import winops
+    x, y = winops._cursor_pos_v2()
+    assert isinstance(x, int) and isinstance(y, int)

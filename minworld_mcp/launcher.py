@@ -204,7 +204,10 @@ def game_status() -> dict[str, Any]:
 def launch_game(install_dir: str | None = None, force: bool = False) -> dict[str, Any]:
     """Launch MiniWorld via MicroMiniNew.exe (handles login + spawns iworldpc with baseinfo)."""
     st = snapshot_game_processes()
-    if not force and (st[GAME_EXE.lower()] or st[INNER_LAUNCHER_EXE.lower()] or st[MICRO_LAUNCHER_EXE.lower()]):
+    # MicroMiniNew.exe often stays resident in background after the game closes; only the inner
+    # launcher or game body counts as "game already running". Re-launching MicroMiniNew when only
+    # the resident micro launcher remains was verified on this machine to spawn iworldpc + game in ~10s.
+    if not force and (st[GAME_EXE.lower()] or st[INNER_LAUNCHER_EXE.lower()]):
         return {"launched": False, "already_running": True, "processes": st}
     exes = resolve_executables(install_dir)
     launcher = exes.get("micro_launcher") if exes.get("micro_exists") else None

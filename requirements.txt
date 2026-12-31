@@ -1,3 +1,5 @@
 mcp>=1.12.0,<2
 Pillow>=10.0.0
 pywin32>=306; platform_system == "Windows"
+# 仅 mw_lua_run 的聊天读回 OCR 需要（懒加载；不装则其余 51 个工具照常可用）
+rapidocr-onnxruntime>=1.2.3

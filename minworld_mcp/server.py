@@ -22,7 +22,7 @@ from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from . import fgui_client, input_helper, launcher, official_mcp, script_bootstrap, winops
+from . import fgui_client, input_helper, launcher, lua_runner, official_mcp, script_bootstrap, winops
 from .bridge import BridgeError, BridgeOfflineError, BridgeTimeoutError, FileBridge
 from .config import RUNTIME_DIR, get_config, get_lua_script, update_config
 from .importer import load_profile, run_full_import, save_profile
@@ -268,6 +268,22 @@ def mw_lua_exec(code: str, timeout: float = 30.0, confirm: bool = False) -> Any:
             "error": _err("CONFIRM_REQUIRED", "mw_lua_exec 可在游戏内执行任意 Lua 代码，请确认代码安全后传 confirm=true 调用", retryable=False),
         })
     return _call_bridge("mw_lua_exec", "lua", {"code": code}, timeout=timeout)
+
+
+@mcp.tool(annotations=LUA_EXEC)
+def mw_lua_run(code: str, retries: int = 3, timeout: float = 20.0, confirm: bool = False) -> Any:
+    """【聊天读回桥 · 无需文件桥/管理员】在地图已打开且内置官方 MCP(7800) 可用时执行一段 Lua 并取回返回值。
+    原理：用官方 create_script_component 原地重写组件 mw_mcp_runner 的代码触发重跑 → 代码放进 pcall(function() <code> end) 执行
+    → 结果编码后经 Chat:SendSystemMsg 发出 → Python 截屏 + OCR 读回并校验。适用于沙盒无文件 IO 的当前客户端版本。
+    用 `return ...` 返回结果；单次最多回传约 16 个 ASCII 字符（超出截断）。高权限能力，需 confirm=true。
+    返回 {ok, result, error?, attempts, elapsed_ms, lines}；ok=false 且 error=LUA_ERROR 时 result 为 Lua 错误信息。
+    """
+    if not confirm:
+        return _respond("mw_lua_run", {
+            "ok": False, "success": False,
+            "error": _err("CONFIRM_REQUIRED", "mw_lua_run 可在游戏内执行任意 Lua 代码，请确认代码安全后传 confirm=true 调用", retryable=False),
+        })
+    return _safe_call("mw_lua_run", lua_runner.run_lua, code, retries=retries, timeout=timeout)
 
 
 @mcp.tool(annotations=RO)

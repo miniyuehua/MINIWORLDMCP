@@ -41,6 +41,7 @@ async def _run_client_test(tmp_dir: Path):
                 "mw_game_status", "mw_game_launch", "mw_input_helper", "mw_editor_live_view",
                 "mw_script_recipe", "mw_script_auto_install",
                 "mw_official_mcp_status", "mw_official_mcp_call", "mw_script_inject_official",
+                "mw_lua_run",
             }
             missing = expected - names
             assert not missing, f"missing MCP tools: {missing}"

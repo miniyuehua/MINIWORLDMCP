@@ -59,7 +59,7 @@ def thread_dpi_v2():
 def _cursor_pos_v2() -> tuple[int, int]:
     pt = (ctypes.c_long * 2)(0, 0)
     with thread_dpi_v2():
-        user32.GetCursorPos(ctypes.cast(pt, ctypes.c_void_p))
+        user32.GetCursorPos(ctypes.cast(pt, ctypes.POINTER(ctypes.c_long)))
     return int(pt[0]), int(pt[1])
 
 
