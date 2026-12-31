@@ -67,7 +67,14 @@ typedef struct lua_State lua_State;
 #define LUA_MULTRET (-1)
 #define LUA_REGISTRYINDEX (-10000)
 #define LUA_GLOBALSINDEX (-10002)
+#define LUA_MASKCALL_ 1
+#define LUA_MASKRET_ 2
+#define LUA_MASKLINE_ 4
 #define LUA_MASKCOUNT_ 8
+#define LUA_HOOKCALL_ 0
+#define LUA_HOOKRET_ 1
+#define LUA_HOOKLINE_ 2
+#define LUA_HOOKCOUNT_ 3
 
 typedef int (*fn_lua_pcall)(lua_State*, int, int, int);
 typedef int (*fn_luaL_loadstring)(lua_State*, const char*);
@@ -90,8 +97,11 @@ typedef void (*fn_lua_pushstring)(lua_State*, const char*);
 typedef void (*fn_lua_pushvalue)(lua_State*, int);
 typedef void (*fn_lua_createtable)(lua_State*, int, int);
 typedef void (*fn_lua_setmetatable)(lua_State*, int);
+typedef void (*fn_lua_hook)(lua_State*, void*);
 typedef void (*fn_lua_sethook)(lua_State*, void*, int, int);
 typedef void* (*fn_lua_gethook)(lua_State*);
+typedef int (*fn_lua_gethookmask)(lua_State*);
+typedef int (*fn_lua_gethookcount)(lua_State*);
 typedef int (*fn_lua_error)(lua_State*);
 typedef void (*fn_lua_remove)(lua_State*, int);
 typedef const void* (*fn_lua_topointer)(lua_State*, int);
@@ -123,6 +133,8 @@ static fn_lua_createtable p_lua_createtable = nullptr;
 static fn_lua_setmetatable p_lua_setmetatable = nullptr;
 static fn_lua_sethook p_lua_sethook = nullptr;
 static fn_lua_gethook p_lua_gethook = nullptr;
+static fn_lua_gethookmask p_lua_gethookmask = nullptr;
+static fn_lua_gethookcount p_lua_gethookcount = nullptr;
 static fn_lua_error p_lua_error = nullptr;
 static fn_lua_remove p_lua_remove = nullptr;
 static fn_lua_topointer p_lua_topointer = nullptr;
@@ -131,7 +143,7 @@ static fn_lua_rawset p_lua_rawset = nullptr;
 static fn_lua_settable p_lua_settable = nullptr;
 static fn_lua_rawgeti p_lua_rawgeti = nullptr;
 
-static const char* BRIDGE_VERSION = "2.1";
+static const char* BRIDGE_VERSION = "2.2";
 
 static HMODULE g_self = nullptr;
 static std::atomic<lua_State*> g_L{nullptr};
@@ -143,6 +155,16 @@ static unsigned __int64 g_started_ms = 0;
 static char g_config_path[MAX_PATH] = {0};
 static char g_log_path[MAX_PATH] = {0};
 static std::atomic<unsigned long long> g_lua_deadline_ms{0};
+// Hook chaining state: while a /lua execution installs the wall-clock guard, the game's own
+// hook (if any) is preserved and forwarded so the timeout wall no longer depends on gethook==nullptr.
+static std::atomic<void*> g_prev_hook{nullptr};
+static std::atomic<int> g_prev_mask{0};
+// Distinct lua_States seen by the IAT hooks (bounded to avoid capture-event storms when the game
+// switches between multiple Lua states on every lua_gettop call).
+#define MW_MAX_SEEN_STATES 8
+static std::atomic<lua_State*> g_seen_states[MW_MAX_SEEN_STATES];
+static std::atomic<int> g_seen_count{0};
+static std::atomic<unsigned long long> g_last_capture_event_ms{0};
 
 // Optional explicit config path supplied by the injector before the entry point runs.
 // Manual-mapped DLLs are absent from the PEB loader list, so GetModuleFileNameA(g_self) fails;
@@ -271,49 +293,56 @@ static std::string log_entry_json(const LogEntry& e) {
 }
 
 // ---------------------------------------------------------------- lua capture (IAT hooks)
+// The game alternates between several lua_States and calls lua_gettop very frequently. Updating
+// g_L on every switch is required for /lua to reach the currently active state, but emitting a
+// capture event / incrementing the distinct-state counter each time floods the event ring and disk
+// log (155k+ events / 25MB observed). Only newly seen lua_State pointers are counted, and capture
+// events are additionally throttled to at most one per second.
+static void note_capture(lua_State* L, const char* via) {
+    if (!L) return;
+    bool seen = false;
+    int n = g_seen_count.load();
+    if (n > MW_MAX_SEEN_STATES) n = MW_MAX_SEEN_STATES;
+    for (int i = 0; i < n; ++i) {
+        if (g_seen_states[i].load() == L) { seen = true; break; }
+    }
+    if (!seen) {
+        int idx = g_seen_count.fetch_add(1);
+        if (idx < MW_MAX_SEEN_STATES) {
+            g_seen_states[idx].store(L);
+            g_capture_count++;
+            unsigned long long now = GetTickCount64();
+            unsigned long long last = g_last_capture_event_ms.load();
+            if (now - last >= 1000 && g_last_capture_event_ms.compare_exchange_strong(last, now)) {
+                record_event(LVL_INFO, "capture", std::string("lua_State captured via ") + via, "");
+            }
+        }
+    }
+}
+
 extern "C" {
 static int __cdecl hook_lua_pcall(lua_State* L, int nargs, int nresults, int errfunc) {
-    if (L && g_L.load() != L) {
-        g_L.store(L);
-        g_capture_count++;
-        record_event(LVL_INFO, "capture", "lua_State captured via lua_pcall", "");
-    }
+    if (L && g_L.load() != L) { g_L.store(L); note_capture(L, "lua_pcall"); }
     g_lua_calls++;
     return p_lua_pcall(L, nargs, nresults, errfunc);
 }
 static int __cdecl hook_luaL_loadstring(lua_State* L, const char* s) {
-    if (L && g_L.load() != L) {
-        g_L.store(L);
-        g_capture_count++;
-        record_event(LVL_INFO, "capture", "lua_State captured via luaL_loadstring", "");
-    }
+    if (L && g_L.load() != L) { g_L.store(L); note_capture(L, "luaL_loadstring"); }
     g_lua_calls++;
     return p_luaL_loadstring(L, s);
 }
 static int __cdecl hook_luaL_loadbuffer(lua_State* L, const char* buff, size_t sz, const char* name) {
-    if (L && g_L.load() != L) {
-        g_L.store(L);
-        g_capture_count++;
-        record_event(LVL_INFO, "capture", "lua_State captured via luaL_loadbuffer", "");
-    }
+    if (L && g_L.load() != L) { g_L.store(L); note_capture(L, "luaL_loadbuffer"); }
     g_lua_calls++;
     return p_luaL_loadbuffer(L, buff, sz, name);
 }
 static int __cdecl hook_lua_resume(lua_State* L, lua_State* from, int nargs) {
-    if (L && g_L.load() != L) {
-        g_L.store(L);
-        g_capture_count++;
-        record_event(LVL_INFO, "capture", "lua_State captured via lua_resume", "");
-    }
+    if (L && g_L.load() != L) { g_L.store(L); note_capture(L, "lua_resume"); }
     g_lua_calls++;
     return p_lua_resume(L, from, nargs);
 }
 static int __cdecl hook_lua_gettop(lua_State* L) {
-    if (L && g_L.load() != L) {
-        g_L.store(L);
-        g_capture_count++;
-        record_event(LVL_INFO, "capture", "lua_State captured via lua_gettop", "");
-    }
+    if (L && g_L.load() != L) { g_L.store(L); note_capture(L, "lua_gettop"); }
     return p_lua_gettop(L);
 }
 }
@@ -383,6 +412,8 @@ static void install_hooks() {
         p_lua_setmetatable = (fn_lua_setmetatable)GetProcAddress(lua, "lua_setmetatable");
         p_lua_sethook = (fn_lua_sethook)GetProcAddress(lua, "lua_sethook");
         p_lua_gethook = (fn_lua_gethook)GetProcAddress(lua, "lua_gethook");
+        p_lua_gethookmask = (fn_lua_gethookmask)GetProcAddress(lua, "lua_gethookmask");
+        p_lua_gethookcount = (fn_lua_gethookcount)GetProcAddress(lua, "lua_gethookcount");
         p_lua_error = (fn_lua_error)GetProcAddress(lua, "lua_error");
         p_lua_remove = (fn_lua_remove)GetProcAddress(lua, "lua_remove");
         p_lua_topointer = (fn_lua_topointer)GetProcAddress(lua, "lua_topointer");
@@ -778,13 +809,34 @@ static bool push_session_env(lua_State* L, const std::string& name, std::string&
     return true;
 }
 
-static void __cdecl lua_timeout_hook(lua_State* L, void* /*ar*/) {
+static bool hook_event_matches(int mask, int event) {
+    switch (event) {
+        case LUA_HOOKCALL_: return (mask & LUA_MASKCALL_) != 0;
+        case LUA_HOOKRET_: return (mask & LUA_MASKRET_) != 0;
+        case LUA_HOOKLINE_: return (mask & LUA_MASKLINE_) != 0;
+        case LUA_HOOKCOUNT_: return (mask & LUA_MASKCOUNT_) != 0;
+        default: return (mask & (LUA_MASKCALL_ | LUA_MASKRET_)) != 0;  // tailcall/tailret
+    }
+}
+
+// Wall-clock guard chained with the game's existing debug hook (if any): forwards the original
+// hook for its own events and only raises a Lua error once the deadline has passed.
+static void __cdecl lua_timeout_hook(lua_State* L, void* ar) {
     unsigned long long dl = g_lua_deadline_ms.load();
     if (dl && GetTickCount64() > dl) {
         g_lua_deadline_ms.store(0);
         if (p_lua_pushstring && p_lua_error) {
             p_lua_pushstring(L, "mw_bridge: lua execution timeout");
             p_lua_error(L);
+        }
+        return;
+    }
+    void* prev = g_prev_hook.load();
+    int mask = g_prev_mask.load();
+    if (prev && ar) {
+        int event = *(const int*)ar;  // lua_Debug.event is the first field in Lua 5.1 / LuaJIT
+        if (hook_event_matches(mask, event)) {
+            ((fn_lua_hook)prev)(L, ar);
         }
     }
 }
@@ -836,15 +888,35 @@ static ExecOutcome run_lua_ex(lua_State* L, const std::string& code, const std::
         p_lua_setfenv(L, -2);  // pops env, sets chunk environment
     }
     bool hook_set = false;
-    if (timeout_ms > 0 && p_lua_sethook && p_lua_gethook && p_lua_gethook(L) == nullptr) {
+    void* prev_hook = nullptr;
+    int prev_mask = 0, prev_count = 0;
+    bool can_chain = false;
+    if (timeout_ms > 0 && p_lua_sethook && p_lua_gethook) {
+        prev_hook = p_lua_gethook(L);
+        can_chain = prev_hook && p_lua_gethookmask && p_lua_gethookcount;
+        if (can_chain) {
+            prev_mask = p_lua_gethookmask(L);
+            prev_count = p_lua_gethookcount(L);
+        }
+        int mask = LUA_MASKCOUNT_;
+        int count = 20000;
+        if (can_chain) {
+            mask |= prev_mask;
+            if ((prev_mask & LUA_MASKCOUNT_) && prev_count > 0 && prev_count < count) count = prev_count;
+        }
+        g_prev_hook.store(can_chain ? prev_hook : nullptr);
+        g_prev_mask.store(can_chain ? prev_mask : 0);
         g_lua_deadline_ms.store(GetTickCount64() + (unsigned long long)timeout_ms);
-        p_lua_sethook(L, (void*)&lua_timeout_hook, LUA_MASKCOUNT_, 20000);
+        p_lua_sethook(L, (void*)&lua_timeout_hook, mask, count);
         hook_set = true;
     }
     st = p_lua_pcall(L, 0, LUA_MULTRET, 0);
     if (hook_set) {
-        p_lua_sethook(L, nullptr, 0, 0);
+        p_lua_sethook(L, can_chain ? prev_hook : nullptr, can_chain ? prev_mask : 0,
+                      can_chain ? prev_count : 0);
         g_lua_deadline_ms.store(0);
+        g_prev_hook.store(nullptr);
+        g_prev_mask.store(0);
     }
     if (st != 0) {
         size_t len = 0;

@@ -551,3 +551,26 @@ def test_start_auto_watch_respects_disable(monkeypatch):
     assert nb.start_auto_watch() is False
     monkeypatch.delenv("MW_AUTO_INJECT", raising=False)
     assert nb.auto_enabled() is True
+
+
+def test_native_or_bridge_has_no_dead_file_bridge_fallback(monkeypatch):
+    from minworld_mcp import server
+
+    fallback_calls = []
+
+    def fail_dispatch(*a, **kw):
+        raise native_ops.NativeBridgeUnavailable("bridge down")
+
+    def fail_call_bridge(*a, **kw):
+        fallback_calls.append(a)
+        raise AssertionError("must not fall back to the offline file bridge")
+
+    monkeypatch.setattr(native_ops, "dispatch", fail_dispatch)
+    monkeypatch.setattr(server, "_call_bridge", fail_call_bridge)
+    for action in ("ping", "player_pos", "teleport", "spawn_prefab", "notify", "set_model", "item_add_part"):
+        res = server._native_or_bridge("mw_ping", action, {})
+        d = res.structuredContent or {}
+        assert d.get("offline") is True
+        assert d.get("error", {}).get("code") == "NATIVE_BRIDGE_UNAVAILABLE"
+        assert "mw_bridge_get_script" not in str(d)
+    assert not fallback_calls

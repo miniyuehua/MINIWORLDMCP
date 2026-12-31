@@ -188,7 +188,8 @@ def _call_bridge(tool_name: str, action: str, params: dict[str, Any] | None = No
     except BridgeOfflineError as e:
         data = {
             "ok": False, "success": False, "offline": True,
-            "error": _err("BRIDGE_OFFLINE", f"{e} 若尚未安装 Lua 桥，请先调用 mw_bridge_get_script 把脚本放进世界节点脚本。", retryable=False),
+            "error": _err("BRIDGE_OFFLINE", f"{e} UGC3.0 沙盒无文件 IO，文件桥离线；请改用原生桥（mw_native_status / mw_native_inject）。"
+                                         "仅旧版非 UGC3.0 地图才可通过 mw_bridge_get_script 安装文件桥脚本。", retryable=False),
         }
         return _respond(tool_name, data, is_error=False, started=started)
     except BridgeTimeoutError as e:
@@ -207,12 +208,24 @@ def _call_bridge(tool_name: str, action: str, params: dict[str, Any] | None = No
 
 def _native_or_bridge(tool_name: str, action: str, params: dict[str, Any] | None = None, timeout_ms: int = 5000,
                       timeout: float | None = None) -> CallToolResult:
-    """Run a gameplay op through the injected native bridge first; fall back to the legacy file bridge offline."""
+    """Run a gameplay op through the injected native bridge only (no dead file-bridge fallback).
+
+    UGC3.0 sandbox scripts have no file IO, so the legacy file bridge is permanently offline there;
+    falling back to it only produces misleading guidance and doubles diagnosis cost.
+    """
     started = time.monotonic()
     try:
         res = native_ops.dispatch(action, params or {}, timeout_ms=timeout_ms)
-    except native_ops.NativeBridgeUnavailable:
-        return _call_bridge(tool_name, action, params, timeout=timeout)
+    except native_ops.NativeBridgeUnavailable as e:
+        data = {
+            "ok": False, "success": False, "offline": True,
+            "error": _err("NATIVE_BRIDGE_UNAVAILABLE",
+                          f"该玩法操作依赖注入的原生桥（127.0.0.1:7801）：{e}；"
+                          "请先以管理员身份运行 tools/start_native_bridge_admin.bat 并启动游戏，"
+                          "再用 mw_native_status / mw_native_inject 恢复。UGC3.0 沙盒无文件 IO，文件桥离线，已不再回退。",
+                          retryable=False),
+        }
+        return _respond(tool_name, data, started=started)
     data, _ = _normalize_biz_result(res)
     data.setdefault("via", "native_bridge")
     return _respond(tool_name, data, started=started)
@@ -258,7 +271,10 @@ def mw_bridge_status() -> Any:
 
 @mcp.tool(annotations=RO)
 def mw_bridge_get_script(auto_copy: bool = True, include_code: bool = False) -> Any:
-    """生成已配置桥目录与令牌的 Lua 桥脚本（含 FGUI 内部点击与三套坐标转换），默认复制到剪贴板。"""
+    """生成旧版文件桥 Lua 脚本（含 FGUI 内部点击与三套坐标转换），默认复制到剪贴板。
+
+    注意：UGC3.0 沙盒无文件 IO，此脚本在 UGC3.0 地图下离线；请改用原生注入桥（mw_native_status / mw_native_inject）。仅旧版非 UGC3.0 地图适用。
+    """
     script = get_lua_script()
     out_path = RUNTIME_DIR / "mw_bridge_rendered.lua"
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -273,8 +289,9 @@ def mw_bridge_get_script(auto_copy: bool = True, include_code: bool = False) -> 
     res: dict[str, Any] = {
         "ok": True, "script_path": str(out_path), "bridge_dir": str(_bridge().bridge_dir).replace("\\", "/"),
         "clipboard_copied": copied, "clipboard_error": err, "lines": script.count("\n") + 1,
+        "ugc3_warning": "UGC3.0 沙盒无文件 IO，文件桥离线；UGC3.0 地图请用原生注入桥：先以管理员运行 tools/start_native_bridge_admin.bat，再用 mw_native_status / mw_native_inject。以下命令仅适用于旧版非 UGC3.0 地图。",
         "bootstrap_steps": [
-            "1. 打开一张【创作工具 3.0（UGC3.0）】地图。",
+            "（仅旧版非 UGC3.0 地图）1. 打开一张经典创作地图。",
             "2. 点击右上角脚本图标创建【世界节点脚本】，删除模板代码，Ctrl+V 粘贴剪贴板脚本。",
             "3. 保存并运行/进入地图（脚本会在世界启动时自动运行）。",
             "4. 看到聊天框提示 [MiniWorld MCP] 桥接已启动 后，调用 mw_ping 验证在线；调用 mw_fgui_probe 确认 FGUI 内部点击能力。",
@@ -287,7 +304,7 @@ def mw_bridge_get_script(auto_copy: bool = True, include_code: bool = False) -> 
 
 @mcp.tool(annotations=RO)
 def mw_ping() -> Any:
-    """测试游戏内 Lua 通道连通性：原生桥在线时返回 pong/host_uin（via=native_bridge）；离线时回退旧 Lua 文件桥并返回 offline=true 的结构化指引。"""
+    """测试游戏内 Lua 通道连通性：原生桥在线时返回 pong/host_uin（via=native_bridge）；离线时返回 offline=true 与 NATIVE_BRIDGE_UNAVAILABLE 结构化指引（不再回退 UGC3.0 下离线的文件桥）。"""
     return _native_or_bridge("mw_ping", "ping", {}, timeout=10)
 
 

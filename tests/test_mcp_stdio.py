@@ -78,7 +78,8 @@ async def _run_client_test(tmp_dir: Path):
             r2 = await session.call_tool("mw_ping", {})
             assert not r2.isError
             txt2 = r2.content[0].text
-            assert "offline" in txt2 and "mw_bridge_get_script" in txt2
+            assert "offline" in txt2 and "NATIVE_BRIDGE_UNAVAILABLE" in txt2
+            assert "mw_bridge_get_script" not in txt2
 
             # 2b. 高权限 Lua 执行默认 confirm 守卫：业务拒绝 isError=False
             r2b = await session.call_tool("mw_lua_exec", {"code": "return 1"})
