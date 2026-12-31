@@ -341,6 +341,10 @@ RTTI 层（§3.11）解决了「类 → vtable RVA」；对象层解决「这个
   A/B 定位于编译参数），已回退原参数并改用 RPM 自防护读；
 - 参数：`read`（hex 预览字节数，默认 64 上限 512）、`max`（实例数上限，默认 20 上限 200）、
   `scan_mb`（扫描量上限，默认 4096MB）；返回 `scan_capped/truncated/scanned_mb/elapsed_ms`；
+- **v2.6.1 自匹配伪影修复**：进程内自扫时请求线程栈上的 `targets[]`（栈区也是 RW 提交内存）
+  与 4MB `chunk` 缓冲（持有被扫内存的拷贝）都会自匹配，产生随请求漂移的假实例
+  （真机症状：三个类扫描命中同一地址、同地址跨类呈现不同 vtable 值）；
+  修复为排除请求线程栈区与 chunk 缓冲地址范围后，伪影归零、双 pass 完全稳定；
 - feature 组 `objects` 可经 `/config` 启停；扫描全程持锁范围最小化（RTTI 索引解析后即释放锁再扫描）。
 
 ### 槽语义静态分析同步产出（tools/vtable_disasm.py，ScriptBridge 家族）
@@ -359,3 +363,25 @@ RTTI 层（§3.11）解决了「类 → vtable RVA」；对象层解决「这个
 
 - MCP 工具 `mw_native_objects`（工具总数 77→78，v0.8.0 / DLL v2.6）；
 - 验证路径：`/objects?name=ScriptBridgeBlock` 找到实例 → 读 +0x160/+0x30 字段 → 与 Lua 侧状态对照。
+
+### 真机实测结论（2027-01-01，v2.6.1，地图 31024076992189 编辑态）
+
+- **vtable 算术交叉验证**：ScriptBridge/ScriptBridgeBlock 运行时 vtable 指针之差
+  精确等于静态 RVA 差 0x510，推得运行时模块基址 0x7FFCDB4D0000 —— RTTI→运行时地址链路闭环。
+- **真实例（修复后稳定）**：ScriptBridge @ 0x137CE09D0（+0x10 内联 std::string "/templ..."、
+  +0x30/+0x38 双指针同指 self+0xC0 内嵌子对象、+0x160=7）；MainWorldProxy @ 0x137B3F730
+  （+0x30 → 0xC3... 动态槽表区）；**ScriptBridgeBlock 编辑态 0 存活实例**（此前 3 个"实例"全是伪影）。
+- **静态分析修正**：SB slot24"转发 this+0x18"不成立——+0x18 实为数据（0xE2FDD2E0）非指针；
+  内嵌对象在 +0x30（self+0xC0 处）。后续探针以 +0x30 为内嵌对象基点。
+- 性能：2433MB 扫描冷态 ~2.5s、热态 ~0.9s。
+
+### 真机实测结论（2027-01-01，v2.6.1，地图 31024076992189 编辑态）
+
+- **vtable 算术交叉验证**：ScriptBridge/ScriptBridgeBlock 运行时 vtable 指针之差
+  精确等于静态 RVA 差 0x510，推得运行时模块基址 0x7FFCDB4D0000 —— RTTI→运行时地址链路闭环。
+- **真实例（修复后稳定）**：ScriptBridge @ 0x137CE09D0（+0x10 内联 std::string "/templ..."、
+  +0x30/+0x38 双指针同指 self+0xC0 内嵌子对象、+0x160=7）；MainWorldProxy @ 0x137B3F730
+  （+0x30 → 0xC3... 动态槽表区）；**ScriptBridgeBlock 编辑态 0 存活实例**（此前 3 个"实例"全是伪影）。
+- **静态分析修正**：SB slot24"转发 this+0x18"不成立——+0x18 实为数据（0xE2FDD2E0）非指针；
+  内嵌对象在 +0x30（self+0xC0 处）。后续探针以 +0x30 为内嵌对象基点。
+- 性能：2433MB 扫描冷态 ~2.5s、热态 ~0.9s。

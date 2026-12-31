@@ -146,7 +146,7 @@ static fn_lua_rawset p_lua_rawset = nullptr;
 static fn_lua_settable p_lua_settable = nullptr;
 static fn_lua_rawgeti p_lua_rawgeti = nullptr;
 
-static const char* BRIDGE_VERSION = "2.6";
+static const char* BRIDGE_VERSION = "2.6.1";
 
 static HMODULE g_self = nullptr;
 static std::atomic<lua_State*> g_L{nullptr};
@@ -2280,6 +2280,19 @@ static std::string objects_json(const std::string& name, int read_bytes, int max
     GetSystemInfo(&si);
     HANDLE proc = GetCurrentProcess();
     std::vector<unsigned char> chunk(4u * 1024u * 1024u);  // 4 MB reusable scan buffer
+    // Self-exclusion ranges: this request thread's stack (holds targets[]/tmp[],
+    // both of which contain runtime vtable values that would self-match) and the
+    // chunk buffer (holds copies of scanned game memory, same problem).
+    uintptr_t stack_lo = 0, stack_hi = 0;
+    {
+        MEMORY_BASIC_INFORMATION smb;
+        if (VirtualQuery((LPCVOID)&targets, &smb, sizeof(smb))) {
+            stack_lo = (uintptr_t)smb.BaseAddress;
+            stack_hi = stack_lo + smb.RegionSize;
+        }
+    }
+    const uintptr_t chunk_lo = (uintptr_t)chunk.data();
+    const uintptr_t chunk_hi = chunk_lo + chunk.size();
     std::string inst_json;
     int found_total = 0;
     bool truncated = false;
@@ -2307,7 +2320,11 @@ static std::string objects_json(const std::string& name, int read_bytes, int max
                     unsigned long long v = ((const unsigned long long*)chunk.data())[i];
                     for (int k = 0; k < nvals; ++k) {
                         if (v == targets[k]) {
-                            if (nh < 64) hits[nh++] = (unsigned long long)(uintptr_t)(rbase + i * 8);
+                            uintptr_t ha = (uintptr_t)(rbase + i * 8);
+                            // skip self-matches: our own stack and scan buffer
+                            if ((ha >= stack_lo && ha < stack_hi) || (ha >= chunk_lo && ha < chunk_hi))
+                                break;
+                            if (nh < 64) hits[nh++] = (unsigned long long)ha;
                             break;
                         }
                     }
