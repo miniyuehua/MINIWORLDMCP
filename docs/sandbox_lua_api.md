@@ -3,6 +3,10 @@
 > 环境：PC 客户端 1.62.0（`MiniGameApp.exe`，管理员 High IL），地图 `w31024076992189`，脚本以
 > `create_script_component(run_env="run_and_edit")` 挂到世界节点执行。
 > 结论全部来自真机运行结果（通过 `Chat:SendSystemMsg` 把探测结果发回屏幕读取）。
+>
+> **2026-12-31 更新**：基于 `Chat:SendSystemMsg` + 截屏 OCR 的「聊天读回桥」已**退役并删除**（`lua_eval.py` / `lua_runner.py` / `test_lua_eval.py` 与 `rapidocr-onnxruntime` 依赖已移除）。
+> 现在 IO 主通道是游戏内置 `http://127.0.0.1:7800/mcp` 的结构化 JSON 调用（见 `docs/7800_io_bridge.md`）；
+> `mw_lua_run` 只做「7800 写脚本并触发执行」的提交，不再回读任何值。
 
 ## 1. 沙盒里真正可用的东西
 
@@ -23,7 +27,10 @@
 ### `Data` 对象
 
 - `Data.Table` 有 15 个表格方法：`GetRowIndex, GetRowIndexs, GetColIndex, GetTableColKeys, UpdateAllValue, Clear, InsertValue, GetValue, SetValue, GetAllValue, GetCols, GetRows, RemoveRow, InsertValueByRow, GetValuesByCol`。
-- 实测 `Data:SetValue("k1","HELLO3")` 在 `run_and_edit` 下返回 `false`，`Data:GetValue("k1")` 返回 `nil`，**当前模式下不可用于持久化**。
+- 官方 API 是三参数 `Data:SetValue(varId, playerId, value)`（全局变量传 `nil`），`Data.GetValue(varId, playerId)`；此前少传参数导致误判。
+- 用 7800 `create_table_var(id="mw_io_probe", row_count=2, columns=[{name:"v",type:4}])` 建表变量后，补齐三参数仍失败：
+  `Data.Table:SetValue("mw_io_probe", nil, 1, "v", "HELLO")` → `false`（换 scope=0/1/2、列名/列号都一样）；`Data.Table:GetRows` 可读回行数、`Data.Table:GetValue` 返回 nil。
+  **结论不变：编辑态 `run_and_edit` 下变量写入不可用**，且 `varlib.vardata` 为加密 blob，不能作为回读通道。
 
 ## 2. 被沙盒剥掉的能力（全部实测为 nil / 不可用）
 
@@ -81,3 +88,21 @@ Python ← 截屏 × N → 裁剪聊天列 → RapidOCR → 取最后一批匹�
 | 官方 MCP 118 工具 | Python ↔ 编辑器/资源 | ✅ 稳定 | 控制面主力，见 `official_mcp_7800.md` |
 | 提权输入小助手 + 键鼠 | Python → 游戏 | ✅ | 需要用户手动以管理员启动一次；见 README |
 | `Data:SetValue` 持久化 | Lua → 磁盘 | ❌（当前模式返回 false） | 且存储文件未找到可读落盘 |
+
+
+## 6. 已退役：聊天读回桥（2026-12-31 移除）
+
+第 4 节的 `Q<run><块字母>:...` 协议、`mw_lua_run` 的截屏 + OCR 读回实现已整体删除，原因与替代方案：
+
+- 7800 的 118 个工具全部面向编辑器数据模型，**没有读取 Lua 运行时状态/返回值的接口**（`resources/list`、`prompts/list` 也不存在）；
+- 逐条验证过的候选回读介质（`Data` 变量、`varlib.vardata`、`roles/*.p`、`wglobal.fb`、`*.uprefab`、其它端口、Lua 网络/文件全局）全部不可用或为加密二进制，详见 `docs/7800_io_bridge.md` §3；
+- 聊天通道本身的上限（~16 ASCII 字符、约 6 行、8~10 秒消失、过滤星号、OCR 误差）使它在工程上不划算。
+
+替代：
+
+| 需求 | 现在怎么做 |
+|---|---|
+| 读地图/资源/预制体/节点组件/UI/蓝图状态 | `mw_7800_status` / `mw_7800_resources` / `mw_7800_prefabs` / `mw_7800_ui` / `mw_7800_blueprints`（纯 JSON，秒级） |
+| 写脚本/改配置/摆蓝图/建节点组件 | `mw_7800_script_set` / `mw_7800_node` / `mw_7800_component` / `mw_7800_property_set` / `mw_7800_blueprints` |
+| 让游戏执行一段 Lua 做动作 | `mw_lua_run(code, confirm=true)`：7800 提交并触发 `OnStart`，只返回确认（约 0.35s） |
+| 未封装的 7800 能力 | `mw_official_mcp_call(tool_name, arguments)` |

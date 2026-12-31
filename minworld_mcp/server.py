@@ -22,7 +22,7 @@ from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from . import fgui_client, input_helper, launcher, lua_runner, official_mcp, script_bootstrap, winops
+from . import fgui_client, input_helper, launcher, official_bridge, official_mcp, script_bootstrap, winops
 from .bridge import BridgeError, BridgeOfflineError, BridgeTimeoutError, FileBridge
 from .config import RUNTIME_DIR, get_config, get_lua_script, update_config
 from .importer import load_profile, run_full_import, save_profile
@@ -48,7 +48,12 @@ LUA_EXEC = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentH
 mcp = FastMCP(
     "MiniWorld MCP",
     instructions=(
-        "迷你世界 3D 模型与场景自动化标准 MCP。底层通过游戏内 Lua 桥调用官方接口。"
+        "迷你世界 3D 模型与场景自动化标准 MCP。"
+        "【IO 主通道】优先走游戏内置官方 MCP（http://127.0.0.1:7800/mcp，118 个工具，纯 JSON、无截屏无 OCR）："
+        "状态用 mw_7800_status；资源/脚本清单用 mw_7800_resources；预制体/节点/组件/属性用 mw_7800_prefabs / mw_7800_node / mw_7800_component / mw_7800_property_set；"
+        "UI 工程用 mw_7800_ui；蓝图用 mw_7800_blueprints；写脚本用 mw_7800_script_set；未封装的原始工具用 mw_official_mcp_call。"
+        "mw_lua_run / mw_7800_script_set 只做 7800 提交执行，不回读 Lua 运行时返回值（7800 读不到运行时状态）；"
+        "旧的文件桥（Lua 桥）在当前客户端版本沙盒无 IO、已离线，仅保留兼容。"
         "【坐标体系约定】四套显式坐标空间，绝不混用："
         "1) fgui：FGUI 引擎根逻辑坐标（GRoot 宽高空间，不受 DPI 与窗口分辨率影响），优先用 mw_fgui_find(text=...) 按按钮文字定位，"
         "再用 mw_fgui_act(op='click', ref=...) 在 Lua 内部 simulateClick（绕过 Windows UIPI 管理员权限限制，绝不盲点坐标）；"
@@ -59,10 +64,8 @@ mcp = FastMCP(
         "用 mw_world_coords 换算与相对朝向偏移，用 mw_axis_marker 放置红X绿Y蓝Z三色轴标定模型尺寸/原点。"
         "【结果契约】结构化数据在 structuredContent；业务失败 isError=false 且 success=false，查看 error.code 修正参数；"
         "超时（error.code=TIMEOUT）代表 outcome=unknown、retryable=false，调用方重试非幂等操作前必须先查询状态，避免重复生成。"
-        "【首次引导】优先调用 mw_script_auto_install 一键全自动拉起游戏并用屏幕坐标粘贴/保存/运行 Lua 桥（若游戏以管理员运行，会弹一次 UAC 请用户授权输入小助手后本次会话复用）；"
-        "也可调用 mw_bridge_get_script 把 Lua 脚本放进剪贴板人工粘贴一次。配方坐标用 mw_script_recipe 查看与标定。"
         "【模型导入】mw_model_prepare_package 离线打包 -> mw_model_import_auto 全自动导入（优先 FGUI 语义点击）-> "
-        "mw_model_set / mw_model_attach 挂载验证。做编辑器资产/预制体扩展可用 mw_official_tool 调用内置 luascript.ugc.mcp.tools.*。"
+        "mw_model_set / mw_model_attach 挂载验证。"
     ),
 )
 
@@ -271,19 +274,19 @@ def mw_lua_exec(code: str, timeout: float = 30.0, confirm: bool = False) -> Any:
 
 
 @mcp.tool(annotations=LUA_EXEC)
-def mw_lua_run(code: str, retries: int = 3, timeout: float = 20.0, confirm: bool = False) -> Any:
-    """【聊天读回桥 · 无需文件桥/管理员】在地图已打开且内置官方 MCP(7800) 可用时执行一段 Lua 并取回返回值。
-    原理：用官方 create_script_component 原地重写组件 mw_mcp_runner 的代码触发重跑 → 代码放进 pcall(function() <code> end) 执行
-    → 结果编码后经 Chat:SendSystemMsg 发出 → Python 截屏 + OCR 读回并校验。适用于沙盒无文件 IO 的当前客户端版本。
-    用 `return ...` 返回结果；单次最多回传约 16 个 ASCII 字符（超出截断）。高权限能力，需 confirm=true。
-    返回 {ok, result, error?, attempts, elapsed_ms, lines}；ok=false 且 error=LUA_ERROR 时 result 为 Lua 错误信息。
+def mw_lua_run(code: str, uiid: str = official_bridge.RUNNER_UIID, confirm: bool = False) -> Any:
+    """【7800 提交式 Lua 执行 · 无截屏/无 OCR】用内置官方 MCP(7800) 的 create_script_component
+    原地重写脚本组件（默认 uiid=mw_mcp_runner）并触发编辑态执行；code 为 Lua 片段，会包进 pcall(function() ... end) 在 OnStart 中运行。
+    只返回 7800 的提交确认（runtime_started / world_saved / attached_to_world），**不回读脚本返回值**：
+    7800 读不到 Lua 运行时状态；要读取地图/资源/预制体/UI 等状态请直接用 mw_7800_* 工具。
+    高权限能力，需 confirm=true。返回 {ok, uiid, execution:"submitted_via_7800", readback:"none", ...}。
     """
     if not confirm:
         return _respond("mw_lua_run", {
             "ok": False, "success": False,
             "error": _err("CONFIRM_REQUIRED", "mw_lua_run 可在游戏内执行任意 Lua 代码，请确认代码安全后传 confirm=true 调用", retryable=False),
         })
-    return _safe_call("mw_lua_run", lua_runner.run_lua, code, retries=retries, timeout=timeout)
+    return _safe_call("mw_lua_run", official_bridge.lua_run, code, uiid=uiid)
 
 
 @mcp.tool(annotations=RO)
@@ -798,6 +801,105 @@ def mw_script_auto_install(launch_game_if_missing: bool = True, allow_uac: bool 
     is_err = (not ok) and (res.get("error") or {}).get("code") in ("TIMEOUT",)
     res.setdefault("success", ok)
     return _respond("mw_script_auto_install", res, is_error=is_err, images=images or None, started=started)
+
+
+# ============================================================================
+# 7.6 7800 高层 IO 编排（纯 JSON、无截屏、无 OCR）
+# ============================================================================
+@mcp.tool(annotations=RO)
+def mw_7800_status() -> Any:
+    """查询内置官方 MCP(7800) 的健康状态：是否可达、uin、预制体管理器登录态、已挂载 libs、可用工具数、自动推断的 owid。
+    这是所有 mw_7800_* 工具的前置体检；返回 reachable=false 说明客户端未进地图或无 7800 服务。"""
+    return _safe_call("mw_7800_status", official_bridge.status)
+
+
+@mcp.tool(annotations=RO)
+def mw_7800_resources(action: str = "list", name: str = "", name_contains: str = "",
+                      asset_kind: str = "", uuid: str = "", include_file: bool = False,
+                      limit: int = 30) -> Any:
+    """用 7800 结构化查询地图/资源库资源（替代 Lua 探测）。
+    action=list: 列出资源（可按 name / name_contains / asset_kind 过滤，返回 id/name/assetType/分类）；
+    action=get: 单个资源详情（uuid 必填，include_file=true 时带 fileData）；
+    action=scripts: 只列 SCRIPT 脚本组件。"""
+    return _safe_call("mw_7800_resources", official_bridge.resources,
+                      action=action, name=name, name_contains=name_contains,
+                      asset_kind=asset_kind, uuid=uuid, include_file=include_file, limit=limit)
+
+
+@mcp.tool(annotations=RO)
+def mw_7800_prefabs(action: str = "list", uuid: str = "", prefab_uuid: str = "", node_uuid: str = "",
+                    component_name: str = "", owid: int | None = None) -> Any:
+    """用 7800 读取预制体数据模型（自动 init_session 登录预制体管理器）。
+    action=list: 列出地图默认库预制体；action=tree: get_prefab_tree(uuid) 完整序列化树；
+    action=nodes: list_nodes(prefab_uuid)；action=node: get_node(prefab_uuid, node_uuid)；
+    action=components: list_node_components(prefab_uuid, node_uuid)；
+    action=schema: get_component_schema_for_node(prefab_uuid, node_uuid, component_name)。"""
+    return _safe_call("mw_7800_prefabs", official_bridge.prefabs, action=action, uuid=uuid,
+                      prefab_uuid=prefab_uuid, node_uuid=node_uuid, component_name=component_name, owid=owid)
+
+
+@mcp.tool(annotations=RW)
+def mw_7800_node(action: str, prefab_uuid: str = "", node_uuid: str = "", node_type: str = "",
+                 name: str = "", parent_uuid: str = "", active: bool | None = None,
+                 confirm: bool = False, owid: int | None = None) -> Any:
+    """用 7800 编辑预制体节点：action=add（node_type/name/parent_uuid 可选）、action=set_props（改 name/active）、
+    action=remove（删除节点子树，必须 confirm=true）。"""
+    return _safe_call("mw_7800_node", official_bridge.node_edit, action=action, prefab_uuid=prefab_uuid,
+                      node_uuid=node_uuid, node_type=node_type, name=name, parent_uuid=parent_uuid,
+                      active=active, confirm=confirm, owid=owid)
+
+
+@mcp.tool(annotations=RW)
+def mw_7800_component(action: str, prefab_uuid: str = "", node_uuid: str = "",
+                      component_name: str = "", confirm: bool = False, owid: int | None = None) -> Any:
+    """用 7800 编辑节点组件：action=add 添加组件；action=remove 移除组件（必须 confirm=true）。"""
+    return _safe_call("mw_7800_component", official_bridge.component_edit, action=action,
+                      prefab_uuid=prefab_uuid, node_uuid=node_uuid, component_name=component_name,
+                      confirm=confirm, owid=owid)
+
+
+@mcp.tool(annotations=RW)
+def mw_7800_property_set(prefab_uuid: str, node_uuid: str, component_name: str,
+                         property_name: str, value: Any, owid: int | None = None) -> Any:
+    """用 7800 设置组件属性（set_property）。值的格式取决于 SceneData 类型：可用 list_scene_data_types / mw_7800_prefabs(action=schema) 了解。"""
+    return _safe_call("mw_7800_property_set", official_bridge.property_set, prefab_uuid=prefab_uuid,
+                      node_uuid=node_uuid, component_name=component_name, property_name=property_name,
+                      value=value, owid=owid)
+
+
+@mcp.tool(annotations=RW)
+def mw_7800_ui(action: str, uiid: str = "", node_id: str = "", ui_type: str = "", name: str = "",
+               parent_id: str = "", attrs: dict[str, Any] | None = None, props: dict[str, Any] | None = None,
+               prop: str = "", value: Any = None, confirm: bool = False, keep_open: bool = False) -> Any:
+    """用 7800 操作 UI 工程：action=tree/node/add/set_props/set_prop/remove(需 confirm)/save/create。"""
+    return _safe_call("mw_7800_ui", official_bridge.ui, action=action, uiid=uiid, node_id=node_id,
+                      ui_type=ui_type, name=name, parent_id=parent_id, attrs=attrs, props=props,
+                      prop=prop, value=value, confirm=confirm, keep_open=keep_open)
+
+
+@mcp.tool(annotations=RW)
+def mw_7800_blueprints(action: str = "list", key: str = "", name: str = "", name_contains: str = "",
+                       x: int | None = None, y: int | None = None, z: int | None = None,
+                       rotate: int | None = None, replace_all: bool = False,
+                       params: dict[str, Any] | None = None) -> Any:
+    """用 7800 查询/摆放蓝图：action=list 按 key/name/name_contains 过滤；
+    action=place 在 x/y/z 坐标摆放（可传 rotate、replace_all 或 params 透传 place_blueprint 参数）。"""
+    return _safe_call("mw_7800_blueprints", official_bridge.blueprint, action=action, key=key, name=name,
+                      name_contains=name_contains, x=x, y=y, z=z, rotate=rotate,
+                      replace_all=replace_all, params=params)
+
+
+@mcp.tool(annotations=IDEM)
+def mw_7800_script_set(code: str, name: str = official_bridge.RUNNER_NAME, uiid: str = "",
+                       attach_to_world: bool = True, run_in_editor: bool = True,
+                       run_env: str = "run_and_edit", open_editor: bool = False,
+                       display_name: str = "", component_scope: str = "world") -> Any:
+    """用 7800 的 create_script_component 写入/原地更新脚本组件（同 uiid 复用即原地更新并触发重启，缺省按 name 查找同名脚本复用）。
+    先做本地 Lua 语法校验；返回 7800 的确认结构（runtime_started / world_saved 等），不含运行结果。"""
+    return _safe_call("mw_7800_script_set", official_bridge.script_upsert, code=code, name=name, uiid=uiid,
+                      attach_to_world=attach_to_world, run_in_editor=run_in_editor,
+                      run_env=run_env, open_editor=open_editor, display_name=display_name,
+                      component_scope=component_scope)
 
 
 # ============================================================================

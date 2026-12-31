@@ -2,14 +2,15 @@
 
 这是一个**标准 Model Context Protocol（MCP）服务端**，可直接插入 WorkBuddy、Claude Desktop、Cursor 等任意兼容 MCP 的 AI 外壳（支持 `stdio` 与 `streamable-http`）。
 
-本工程以 **Lua 脚本为底层执行核心**，同时打通**游戏客户端内置的官方 HTTP MCP 服务器**（`http://127.0.0.1:7800/mcp`，`uprefab-mcp`），实现：
+本工程以**游戏客户端内置的官方 HTTP MCP 服务器**（`http://127.0.0.1:7800/mcp`，`uprefab-mcp`，118 个工具）为**主 IO 通道**（纯 JSON over HTTP，结构化读写，无截屏、无 OCR、无需管理员），并保留 Lua 脚本桥与输入小助手作为兼容/兜底，实现：
 
 - **AI 自动拉起游戏与自动安装 Lua 桥（三条路径）**：
   1. **内置官方 MCP 无头注入（首选，免鼠标、免管理员）**：直接调用游戏自带的 `create_script_component`，把渲染后的 `bridge.lua` 源码写入地图资源、挂载世界节点并保存；同一 `uiid` 原地热更新，绝不重复创建组件；
   2. **屏幕坐标点击配方注入**：按真实标定的客户区像素/比例坐标自动点击代码区 → `Ctrl+A` → 粘贴剪贴板中的桥代码 → 保存 → 点运行按钮 → 轮询桥上线，支持坐标配方在线标定；
   3. **剪贴板一键复制人工粘贴**兜底。
 - **游戏内置 118 个官方工具代理**：预制体/模型预制体/物品/方块/材质/特效/脚本/UI 工程/AI 行为树/技能时间轴创建、组件与属性修改、资源精确查询、蓝图摆放、验收测试与缩略图截图——纯 HTTP 调用，不依赖 Lua 桥在线，也不需要管理员权限（完整清单见 [`docs/official_mcp_7800.md`](docs/official_mcp_7800.md)）；
-- **聊天读回桥（实验性）**：`mw_lua_run` 用官方 MCP 改写固定组件 `mw_mcp_runner` 触发重跑，结果经 `Chat:SendSystemMsg` 扰码分块发出，Python 截屏 OCR 校验解码——在没有文件 IO 的当前沙盒里也能执行一次性 Lua 并取回返回值（上限约 16 个 ASCII 字符，低频、非 100% 成功，详见 [`docs/sandbox_lua_api.md`](docs/sandbox_lua_api.md)）；
+- **7800 高层 IO 编排（`mw_7800_*` 9 个工具）**：把 118 个官方工具收束成稳定语义接口——状态/资源/预制体/节点/组件/属性/UI 工程/蓝图/脚本写入，全部纯 JSON 结构化调用，一次调用约 0.1~2 秒；参考 MiniMCP 的「进程内 HTTP 桥 + 少量稳定工具」设计（见 [`docs/7800_io_bridge.md`](docs/7800_io_bridge.md)）；
+- **Lua 提交式执行（`mw_lua_run`）**：写脚本仍走 7800 `create_script_component`（固定 `uiid=mw_mcp_runner` 原地触发 `OnStart`），**只返回提交确认**；旧的「聊天窗口 `Chat:SendSystemMsg` → 截屏 → OCR」读回桥已退役删除（7800 读不到 Lua 运行时状态，详见 [`docs/sandbox_lua_api.md`](docs/sandbox_lua_api.md)）；
 - **引擎内 FGUI 界面驱动（Lua 桥在线后）**：按按钮文字语义查找控件、引擎底层 `simulateClick` 内部点击（绕过 Windows UIPI 且不移动鼠标）、输入框写入与事件派发；
 - **真实 3D 模型导入与挂载**：外部 `.glb` / `.obj` / `.fbx` 转换打包、导入编排、候选资源 ID 捕获与 `Actor:ChangeCustomModel` 自动验证、骨骼挂点拼装、动画播放、道具子部件；
 - **四套显式坐标体系**：`fgui` 引擎逻辑坐标 ↔ `client_px` Win32 客户区物理像素 ↔ `screen_px` 屏幕物理像素 ↔ `world/block` 三维世界与方块格坐标精确互转，三维投影与红绿蓝三色轴标定。
@@ -27,11 +28,10 @@ D:\Project\MIINIWORLD\MINIWORLDMCP\
 ├── server.py                              # MCP 启动入口（stdio 默认 / streamable-http）
 ├── lua/bridge.lua                         # 游戏内 Lua 桥（FGUI 驱动、坐标转换、引擎截图、分帧方块、模型验证）
 ├── minworld_mcp/
-│   ├── server.py                          # FastMCP 定义：52 个工具 + ToolAnnotations + 审计 + HTTP 鉴权
+│   ├── server.py                          # FastMCP 定义：61 个工具 + ToolAnnotations + 审计 + HTTP 鉴权
 │   ├── bridge.py                          # 文件桥：beacon 自定位、心跳联动、deadline_ms、原子写与重试
 │   ├── official_mcp.py                    # 游戏内置官方 HTTP MCP（:7800/mcp）客户端与无头脚本注入
-│   ├── lua_eval.py                        # 聊天读回协议：扰码/字母表编码、模板生成、OCR 行解析、校验解码、语法验证
-│   ├── lua_runner.py                      # mw_lua_run 高层执行器：改写组件 → 轮询截屏 OCR → 新 run/salt 重试
+│   ├── official_bridge.py                 # 7800 高层 IO 编排：状态/资源/预制体/节点组件/属性/UI/蓝图/脚本（无截屏无 OCR）
 │   ├── launcher.py                        # 微端/内层启动器查找、进程完整性级别(IL)检查、自动拉起、多策略窗口恢复
 │   ├── script_bootstrap.py                # 坐标配方引擎 + 全自动引导编排（幂等先查桥、无头优先、坐标兜底）
 │   ├── input_helper.py                    # 白名单提权输入小助手（127.0.0.1 TCP + Token）与手动 .bat 生成器
@@ -46,10 +46,11 @@ D:\Project\MIINIWORLD\MINIWORLDMCP\
 ├── docs/
 │   ├── official_mcp_7800.md               # 7800 端口 118 个官方工具完整分组清单与参数
 │   ├── sandbox_lua_api.md                 # UGC3.0 Lua 沙盒真机逆向记录与读回协议设计
-│   └── io_channel_feasibility.md          # mod 机制与高效 IO 通道可行性调研（实测）
+│   ├── io_channel_feasibility.md          # mod 机制与高效 IO 通道可行性调研（实测）
+│   └── 7800_io_bridge.md                  # 7800 高层 IO 架构、与 MiniMCP 的对比、运行时读回边界
 ├── tools/
 │   └── start_input_helper_admin.bat       # 供用户【右键以管理员身份运行】的白名单输入小助手启动脚本
-└── tests/                                 # 29 项自动化测试
+└── tests/                                 # 39 项自动化测试
 ```
 
 `runtime/` 存放桥文件、截图、脚本组件 ID 缓存、标定配置与 `logs/audit.jsonl`（已被 `.gitignore` 忽略，不入库）。
@@ -58,7 +59,7 @@ D:\Project\MIINIWORLD\MINIWORLDMCP\
 
 ## 2. 环境准备与插入 AI 外壳
 
-仓库内 `.venv` 已装好依赖（Python 3.13，`mcp>=1.12.0,<2`，实测 `1.30.0`；`mw_lua_run` 的 OCR 读回依赖 `rapidocr-onnxruntime>=1.2.3`）。新机器部署：
+仓库内 `.venv` 已装好依赖（Python 3.13，`mcp>=1.12.0,<2`，实测 `1.30.0`；`luaparser` 仅用于写脚本前的本地 Lua 语法校验，可选）。新机器部署：
 
 ```bash
 cd /d D:\Project\MIINIWORLD\MINIWORLDMCP
@@ -165,32 +166,39 @@ HTTP 服务自带 **Bearer Token 鉴权 + Host 头白名单**。
 ### 3.4 方式三：手动粘贴一次（最经典兜底）
 调用 `mw_bridge_get_script`（自动复制到剪贴板并写入 `runtime/mw_bridge_rendered.lua`），粘贴到地图世界节点 Lua 脚本并保存运行。通信具备 beacon 自定位、心跳掉线快速失败、`deadline_ms` 过期指令丢弃。
 
-### 3.5 方式四（实验性）：`mw_lua_run` 聊天读回桥
+### 3.5 7800 高层 IO：`mw_7800_*` 与提交式 `mw_lua_run`（取代聊天读回桥）
 
-在沙盒无文件 IO 的前提下，`mw_lua_run(code, retries=3, timeout=20.0, confirm=True)` 用已打开的 `:7800/mcp` 完成一次「执行 → 取回」：
+**聊天窗口读回桥已退役**（2026-12-31）：旧的 `Chat:SendSystemMsg` → 截屏 → RapidOCR 链路存在 16 字节上限、过滤星号、OCR 误读、3~20 秒延迟与一定失败率，且代码与依赖（`rapidocr-onnxruntime`、`lua_eval.py`、`lua_runner.py`、`test_lua_eval.py`）已一并移除。现在所有 IO 都走 `http://127.0.0.1:7800/mcp` 的结构化 JSON：
 
-1. 把 `code` 内联进 `pcall(function() <code> end)` 模板（不能依赖 `loadstring`），用固定 `uiid=mw_mcp_runner` 调 `create_script_component` 原地覆盖并保存，游戏重启该组件即触发 `OnStart`；
-2. 结果 `OK\t<文本>` 或 `ERR\t<错误>` 经盐值字节扰码、16 字母无数字字母表编码，每块 4 字节数据 + 1 字节校验 + 1 字节总长度头，最多 5 块，经 `Chat:SendSystemMsg` 发出（每块形如 `Q<run><块字母>:xx yy zz ww vv`）；
-3. Python 每 ~0.45s 截屏一次，裁剪聊天列做 RapidOCR，只认本次随机 `run` 字母的块，校验长度与校验字节；缺块/截断/OCR 错字则换新 `run` 与盐值重试。
+| 工具 | 底层 7800 工具 | 用途 |
+|---|---|---|
+| `mw_7800_status` | `ping` / `mcp_status` | 可达性、uin、预制体管理器登录态、libs、工具数、自动推断 owid |
+| `mw_7800_resources` | `list_map_resources` / `get_resource_info` | action=list/get/scripts；查脚本、模型、材质等资源 |
+| `mw_7800_prefabs` | `init_session` + `list_prefabs` / `get_prefab_tree` / `list_nodes` / `get_node` / `list_node_components` / `get_component_schema_for_node` | 预制体与节点/组件读取 |
+| `mw_7800_node` | `add_node` / `set_node_props` / `remove_node` | 节点增改删（remove 需 `confirm=true`） |
+| `mw_7800_component` | `add_component` / `remove_component` | 组件增删（remove 需 `confirm=true`） |
+| `mw_7800_property_set` | `set_property` | 设置组件属性 |
+| `mw_7800_ui` | `get_ui_tree` / `add_ui_node` / `set_ui_node_props` / `set_ui_component_property` / `remove_ui_node` / `save_ui_project` / `create_ui_project` | UI 工程读写 |
+| `mw_7800_blueprints` | `list_blueprints` / `place_blueprint` | 蓝图查询与摆放 |
+| `mw_7800_script_set` | `create_script_component` | 写入/原地更新脚本组件（先做本地 Lua 语法校验） |
 
-```python
-mw_lua_run("return 6*7", confirm=True)                       # → {"ok": True, "result": "42", ...}
-mw_lua_run("return type(Player)", confirm=True)              # → "table"
-mw_lua_run("return tostring(World):sub(1,12)", confirm=True) # → "table: 0x032"
-mw_lua_run('error("boom")', confirm=True)                    # → ok=False, error="LUA_ERROR", result 含 ":21: boom"
+**提交式 Lua 执行**：`mw_lua_run(code, uiid="mw_mcp_runner", confirm=True)` 把 `code` 包进组件模板的 `pcall(function() ... end)`，经 7800 原地重写 `mw_mcp_runner` 触发 `OnStart`，只返回 7800 的提交确认：
+
+```json
+{"ok": true, "uiid": "mw_mcp_runner", "runtime_started": true, "world_saved": true,
+ "attached_to_world": true, "elapsed_ms": 63, "execution": "submitted_via_7800", "readback": "none"}
 ```
 
-已知边界（均为真机实测，详见 `docs/sandbox_lua_api.md`）：
-- **返回值上限约 16 个 ASCII 字符**：聊天列只显示 ~6 行，5 块 × 4 字节里还要扣掉盐值、长度头、状态前缀；超长会截断并使本次传输明确失败，不会静默返回空串。
-- **消息约 8~10 秒消失**，连续数字/部分字母串会被聊天过滤替换为 `**`，OCR 也会偶发误读，所以成功率并非 100%，单次通常需 1~4 次尝试、3~20 秒。
-- 每次提交都会重启 `mw_mcp_runner` 组件；**不适合高频、长时或需要状态保持的 RPC**，定位为低频调试/探测通道。稳定控制面仍是 118 个官方工具 + 输入小助手。
-- 执行任意 Lua 属高权限操作，必须显式 `confirm=True`，否则返回 `CONFIRM_REQUIRED`。
+- 真机实测一次提交约 **0.35 秒**（旧聊天读回为 3~20 秒且会失败）；语法错误在本地就被 `LUA_SYNTAX` 拦下，不会写进游戏。
+- **不回读返回值**：7800 只暴露编辑器数据模型（资源/预制体/UI/蓝图…），没有读取 Lua 运行时状态的接口；需要游戏内状态时用 `mw_7800_*` 的结构化读取，而不是让 Lua 打印。
+- 仍需 `confirm=true`（高权限操作），否则返回 `CONFIRM_REQUIRED`。
+- 预制体类工具首次调用会自动 `init_session(owid)`；`owid` 可用配置 `official_owid` 指定，默认取数据目录下最近修改的 `w<数字>` 地图目录。
 
 ---
 
 ## 4. 游戏内置官方 118 个工具代理（无需 Lua 桥在线）
 
-工具：
+高层封装见 §3.5 的 `mw_7800_*` 9 个工具；原始入口：
 - `mw_official_mcp_status()`：查询 `:7800/mcp` 可达性、`mcp_status`（登录 uin、预制体库登录状态）与工具数量（实测 `tools_count=118`）。
 - `mw_official_mcp_call(tool_name, arguments, confirm=False)`：代理任意官方工具（地址可用 `mw_update_config({"official_mcp_url": ...})` 或环境变量 `MW_OFFICIAL_MCP_URL` 修改）。
 
@@ -236,20 +244,21 @@ Lua 桥内部也有一个 `mw_official_tool` 工具：那是在 Lua 运行时内
 
 ## 7. 结果契约、权限与安全规则
 
-- 全部 **52 个工具**声明 `ToolAnnotations`；权威数据在 `structuredContent`，超长文本自动转摘要。
+- 全部 **61 个工具**声明 `ToolAnnotations`；权威数据在 `structuredContent`，超长文本自动转摘要。
 - 业务失败 `isError=false` + `error{code,message,outcome,retryable}`；`TIMEOUT` 为 `isError=true, outcome="unknown", retryable=false`。
-- `confirm=true` 守卫：`mw_lua_exec`、`mw_lua_run`、`mw_model_recover`、FGUI 敏感按钮、内置 MCP 删除类工具。
+- `confirm=true` 守卫：`mw_lua_exec`、`mw_lua_run`、`mw_7800_node(action=remove)`、`mw_7800_component(action=remove)`、`mw_7800_ui(action=remove)`、`mw_model_recover`、FGUI 敏感按钮、内置 MCP 删除类工具。
 - `mw_update_config` 白名单键新增：`script_recipe_path`、`input_helper_idle_timeout`、`official_mcp_url`（其余原有键不变）；环境变量新增 `MW_OFFICIAL_MCP_URL`。
 - 审计日志：`runtime/logs/audit.jsonl`（`audit_log=false` 可关）。
 - 游戏内嵌编辑器实时背景图：`mw_editor_live_view` 读取 `<游戏数据目录>/data/ugc/ScriptEditor/WebViewBG.png`（即使主窗口最小化也能查看脚本编辑器背景帧，附 `age_seconds` 新鲜度）。
 
 ---
 
-## 8. 全部 52 个 MCP 工具分类速查
+## 8. 全部 61 个 MCP 工具分类速查
 
 - **桥接与环境（7）**：`mw_bridge_status`、`mw_bridge_get_script`、`mw_ping`、`mw_lua_exec`、`mw_lua_run`、`mw_probe_environment`、`mw_probe_lua_import_bindings`
 - **游戏拉起与 Lua 桥自动安装（8）**：`mw_game_status`、`mw_game_launch`、`mw_input_helper`、`mw_editor_live_view`、`mw_script_recipe`、`mw_script_auto_install`、`mw_script_inject_official`、`mw_official_mcp_status`
 - **内置官方 118 工具代理（1）**：`mw_official_mcp_call`
+- **7800 高层 IO 编排（9）**：`mw_7800_status`、`mw_7800_resources`、`mw_7800_prefabs`、`mw_7800_node`、`mw_7800_component`、`mw_7800_property_set`、`mw_7800_ui`、`mw_7800_blueprints`、`mw_7800_script_set`
 - **FGUI 引擎内 UI（5）**：`mw_fgui_probe`、`mw_fgui_snapshot`、`mw_fgui_find`、`mw_fgui_hit`、`mw_fgui_act`
 - **视觉与坐标转换（4）**：`mw_ui_screenshot`、`mw_ui_shot`、`mw_ui_coord_convert`、`mw_world_to_screen`
 - **三维坐标与建造（7）**：`mw_player_get_pos`、`mw_player_teleport`、`mw_spawn_prefab`、`mw_block_place_blocks`、`mw_job_status`、`mw_world_coords`、`mw_axis_marker`
@@ -257,7 +266,7 @@ Lua 桥内部也有一个 `mw_official_tool` 工具：那是在 Lua 运行时内
 - **外部模型导入与 Lua 官方模块（5）**：`mw_model_prepare_package`、`mw_model_import_auto`、`mw_model_discover_candidates`、`mw_save_import_profile`、`mw_official_tool`
 - **Win32 交互与配置（8）**：`mw_ui_click`、`mw_ui_hotkey`、`mw_ui_type_text`、`mw_ui_fill_file_dialog`、`mw_ui_list_windows`、`mw_notify`、`mw_get_config`、`mw_update_config`
 
-（合计：7 + 8 + 1 + 5 + 4 + 7 + 7 + 5 + 8 = **52**。）
+（合计：7 + 8 + 1 + 9 + 5 + 4 + 7 + 7 + 5 + 8 = **61**。）
 
 ---
 
@@ -268,10 +277,10 @@ cd /d D:\Project\MIINIWORLD\MINIWORLDMCP
 .venv\Scripts\python.exe -m pytest tests -p no:faulthandler -v
 ```
 
-当前 **29 项测试全部通过**：
+当前 **39 项测试全部通过**：
 - Lua 5.1 / LuaJIT 2.1 双 VM 运行 `bridge.lua`（基础指令、分帧方块、沙盒路径重定向 beacon 自定位、FGUI 内部点击与 `STALE_REF`、坐标换算闭环、三维投影与轴标定、指令过期丢弃）；
-- 真实 MCP stdio 跨目录握手、52 个工具注解校验、`dry_run` 规划验证；
-- 聊天读回协议（`tests/test_lua_eval.py`，5 项，用 `lupa.lua51` 实跑模板）：编码/解码闭环、Lua 错误回传、不误读旧消息、中间块缺失检出、超长截断必须判失败、`luaparser` 语法校验；
+- 真实 MCP stdio 跨目录握手、61 个工具注解校验、`dry_run` 规划验证；
+- 7800 高层 IO 编排（`tests/test_official_bridge.py`，15 项，假客户端离线验证）：状态与离线错误映射、工具错误分类、资源列表/脚本过滤、`init_session` 自动登录与 owid 推断、节点/组件/属性/变换、UI、蓝图、脚本写入时的语法校验与 `uiid` 复用、`lua_run` 仅提交不回读；
 - 坐标配方比例换算/参数校验/隔离读写、引导幂等性（已在线不触碰鼠标与进程）、优先官方无头注入分支；
 - 输入小助手真实本地 TCP 服务通信、错误 Token 拒绝、非白名单操作拒绝、干净关闭；
 - 内置官方 MCP 客户端封装、`uiid` 原地复用与 `confirm` 守卫、HTTP Bearer 鉴权与原生文件对话框测试。
