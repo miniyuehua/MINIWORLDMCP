@@ -144,7 +144,7 @@ static fn_lua_rawset p_lua_rawset = nullptr;
 static fn_lua_settable p_lua_settable = nullptr;
 static fn_lua_rawgeti p_lua_rawgeti = nullptr;
 
-static const char* BRIDGE_VERSION = "2.3";
+static const char* BRIDGE_VERSION = "2.4";
 
 static HMODULE g_self = nullptr;
 static std::atomic<lua_State*> g_L{nullptr};
@@ -707,6 +707,88 @@ static bool parse_json(const std::string& body, JVal& out) {
     return jp.p == body.size();
 }
 
+// ---------------------------------------------------------------------------
+// Runtime feature flags (v2.4): every controllable endpoint group can be toggled
+// live via GET/POST /config and survives bridge reloads through a sidecar file
+// (native_bridge_features.json next to the resolved main config).
+// /health, /state and /capabilities are diagnostics and always stay enabled.
+static std::mutex g_feat_mu;
+static std::map<std::string, bool> g_features = {
+    {"lua", true}, {"batch", true}, {"wait", true}, {"watch", true}, {"stream", true},
+    {"logs", true}, {"api", true}, {"modules", true}, {"session", true}, {"config", true},
+};
+static char g_features_path[MAX_PATH] = {0};  // sidecar persist file (derived from config dir)
+
+static bool feat_enabled(const std::string& name) {
+    std::lock_guard<std::mutex> lk(g_feat_mu);
+    auto it = g_features.find(name);
+    return it == g_features.end() ? true : it->second;
+}
+
+static void feat_set(const std::string& name, bool on) {
+    std::lock_guard<std::mutex> lk(g_feat_mu);
+    g_features[name] = on;
+}
+
+// Caller must hold g_feat_mu. APPENDS {"lua":true,...} to out (sorted by map order, stable).
+static void features_json_locked(std::string& out) {
+    out += "{";
+    bool first = true;
+    for (const auto& kv : g_features) {
+        if (!first) out += ",";
+        first = false;
+        out += "\"" + kv.first + "\":" + (kv.second ? "true" : "false");
+    }
+    out += "}";
+}
+
+static std::string feature_guard_json(const std::string& name) {
+    return "{\"ok\":false,\"error\":\"feature_disabled\",\"feature\":\"" + name +
+           "\",\"hint\":\"POST /config {\\\"features\\\":{\\\"" + name + "\\\":true}} to re-enable\",\"version\":\"" +
+           BRIDGE_VERSION + "\"}";
+}
+
+// Config-dir paths may arrive as UTF-8 (via MwBridgeSetConfig from the injector) or as ANSI/GBK
+// (via Win32 discovery). Convert to valid UTF-8 for JSON responses (CP_UTF8 first with strict
+// validation, then system ANSI codepage).
+static std::string path_json_utf8(const char* p) {
+    if (!p || !*p) return "\"\"";
+    wchar_t w[MAX_PATH * 2] = {0};
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p, -1, w, MAX_PATH * 2);
+    if (n <= 0) n = MultiByteToWideChar(CP_ACP, 0, p, -1, w, MAX_PATH * 2);
+    if (n <= 0) return "\"" + json_escape(std::string(p)) + "\"";
+    char u[MAX_PATH * 4] = {0};
+    int m = WideCharToMultiByte(CP_UTF8, 0, w, -1, u, sizeof(u), nullptr, nullptr);
+    if (m <= 0) return "\"" + json_escape(std::string(p)) + "\"";
+    return "\"" + json_escape(std::string(u)) + "\"";
+}
+
+static void persist_features_locked() {
+    if (!g_features_path[0]) return;
+    std::string body = std::string("{\"ok\":true,\"version\":\"") + BRIDGE_VERSION + "\",\"features\":";
+    features_json_locked(body);
+    body += "}";
+    FILE* f = open_file_any(g_features_path, L"wb", "wb");
+    if (!f) { record_event(LVL_WARN, "config", std::string("persist features failed: ") + g_features_path); return; }
+    fwrite(body.data(), 1, body.size(), f);
+    fclose(f);
+}
+
+static void apply_features_json(const std::string& data) {
+    JVal j;
+    if (!parse_json(data, j) || j.type != JVal::OBJ) return;
+    const JVal* feats = j.get("features");
+    if (!feats || feats->type != JVal::OBJ) return;
+    std::lock_guard<std::mutex> lk(g_feat_mu);
+    for (const auto& kv : feats->obj) {
+        bool on;
+        if (kv.second.type == JVal::BOOL) on = kv.second.b;
+        else if (kv.second.type == JVal::NUM) on = kv.second.num != 0;
+        else continue;
+        g_features[kv.first] = on;
+    }
+}
+
 // ---------------------------------------------------------------- lua value -> json
 static void json_value(lua_State* L, int idx, std::string& out, int depth) {
     int t = p_lua_type(L, idx);
@@ -897,11 +979,33 @@ static void __cdecl lua_timeout_hook(lua_State* L, void* ar) {
     }
 }
 
+// Extract the line number from Lua error messages. LuaJIT renders the "=mw_bridge" chunkname
+// short ("mw_bridge:2: msg"); Lua 5.1 keeps the full form ("[string \"=mw_bridge\"]:2: msg").
+static int parse_error_line(const std::string& msg) {
+    size_t p = std::string::npos;
+    size_t a1 = msg.find("\"]:");
+    if (a1 != std::string::npos) p = a1 + 3;
+    else {
+        size_t a2 = msg.find("mw_bridge:");
+        if (a2 != std::string::npos) p = a2 + 10;
+    }
+    if (p == std::string::npos || p >= msg.size()) return 0;
+    int val = 0, n = 0;
+    while (p < msg.size() && msg[p] >= '0' && msg[p] <= '9') { val = val * 10 + (msg[p] - '0'); ++p; ++n; }
+    return n ? val : 0;
+}
+
 struct ExecOutcome {
     std::string json;
     bool ok = false;
     bool truthy = false;  // first return value is truthy (used by /wait)
     std::string summary;
+    // High-density metadata (v2.4): surfaced by /lua and /batch when detail=full.
+    int count = -1;             // number of returned values
+    bool hooked = false;        // wall-clock timeout guard was armed
+    long long lua_mem_kb = -1;  // collectgarbage("count") after execution
+    int error_line = 0;         // parsed from "[string \"=mw_bridge\"]:N:" messages
+    std::string session;        // session name used for this execution
 };
 
 static ExecOutcome run_lua_ex(lua_State* L, const std::string& code, const std::string& session, int timeout_ms) {
@@ -929,6 +1033,8 @@ static ExecOutcome run_lua_ex(lua_State* L, const std::string& code, const std::
         p_lua_settop(L, top);
         oc.json = make_error_json("load", msg);
         oc.summary = trunc_str("load: " + msg, 220);
+        oc.session = session;
+        oc.error_line = parse_error_line(msg);
         g_lua_errors++;
         return oc;
     }
@@ -938,11 +1044,13 @@ static ExecOutcome run_lua_ex(lua_State* L, const std::string& code, const std::
             p_lua_settop(L, top);
             oc.json = make_error_json("session", serr);
             oc.summary = trunc_str("session: " + serr, 220);
+            oc.session = session;
             g_lua_errors++;
             return oc;
         }
         p_lua_setfenv(L, -2);  // pops env, sets chunk environment
     }
+    oc.session = session;
     bool hook_set = false;
     void* prev_hook = nullptr;
     int prev_mask = 0, prev_count = 0;
@@ -966,6 +1074,7 @@ static ExecOutcome run_lua_ex(lua_State* L, const std::string& code, const std::
         p_lua_sethook(L, (void*)&lua_timeout_hook, mask, count);
         hook_set = true;
     }
+    oc.hooked = hook_set && timeout_ms > 0;
     st = p_lua_pcall(L, 0, LUA_MULTRET, 0);
     if (hook_set) {
         p_lua_sethook(L, can_chain ? prev_hook : nullptr, can_chain ? prev_mask : 0,
@@ -982,12 +1091,14 @@ static ExecOutcome run_lua_ex(lua_State* L, const std::string& code, const std::
         bool timed_out = msg.find("mw_bridge: lua execution timeout") != std::string::npos;
         oc.json = make_error_json(timed_out ? "timeout" : "runtime", msg);
         oc.summary = trunc_str((timed_out ? "timeout: " : "runtime: ") + msg, 220);
+        oc.error_line = parse_error_line(msg);
         g_lua_errors++;
         return oc;
     }
     int nres = p_lua_gettop(L) - top;
     if (nres < 0) nres = 0;
     oc.truthy = nres > 0 && p_lua_toboolean(L, top + 1) != 0;
+    oc.count = nres;
     char hdr[96];
     snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"count\":%d,\"results\":[", nres);
     std::string out = hdr;
@@ -997,6 +1108,15 @@ static ExecOutcome run_lua_ex(lua_State* L, const std::string& code, const std::
     }
     out += "]}";
     p_lua_settop(L, top);
+    // Best-effort Lua memory probe for detail=full (failures are silent).
+    if (p_lua_getfield && p_lua_pushstring && p_lua_pcall && p_lua_tonumber && p_lua_type) {
+        int top2 = p_lua_gettop(L);
+        p_lua_getfield(L, LUA_GLOBALSINDEX, "collectgarbage");
+        p_lua_pushstring(L, "count");
+        if (p_lua_pcall(L, 1, 1, 0) == 0 && p_lua_type(L, -1) == LUA_TNUMBER)
+            oc.lua_mem_kb = (long long)p_lua_tonumber(L, -1);
+        p_lua_settop(L, top2);
+    }
     oc.ok = true;
     oc.json = out;
     char sb[48];
@@ -1753,7 +1873,13 @@ static std::string capabilities_json() {
     s += reflect ? "true" : "false";
     s += ",\"logs\":true,\"lua_timeout\":";
     s += timeout_guard ? "true" : "false";
-    s += ",\"stream\":true,\"watch\":true,\"wait\":true,\"stdio\":false}";
+    s += ",\"stream\":true,\"watch\":true,\"wait\":true,\"stdio\":false,\"config\":true";
+    s += ",\"runtime\":";
+    {
+        std::lock_guard<std::mutex> lk(g_feat_mu);
+        features_json_locked(s);
+    }
+    s += "}";
     s += ",\"limits\":{\"log_events\":" + std::to_string((int)MAX_EVENT_RING);
     s += ",\"batch_items\":32,\"lua_timeout_ms_max\":120000,\"lua_result_depth\":4,\"lua_result_items_per_table\":80";
     s += ",\"watches\":32,\"watch_interval_ms_min\":50,\"watch_timeout_ms_max\":5000";
@@ -1763,6 +1889,8 @@ static std::string capabilities_json() {
     s += "{\"method\":\"GET\",\"path\":\"/state\",\"desc\":\"lua_State capture status\"},";
     s += "{\"method\":\"GET\",\"path\":\"/modules\",\"desc\":\"loaded modules of the game process\"},";
     s += "{\"method\":\"GET\",\"path\":\"/capabilities\",\"desc\":\"this self-description\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/config\",\"desc\":\"runtime feature switches (read live map)\"},";
+    s += "{\"method\":\"POST\",\"path\":\"/config\",\"desc\":\"toggle endpoint groups: {features:{lua:false,...}, persist?}\"},";
     s += "{\"method\":\"GET\",\"path\":\"/logs\",\"desc\":\"query operation log ring: since, limit, level, event\"},";
     s += "{\"method\":\"GET\",\"path\":\"/stream\",\"desc\":\"long-poll event stream: since, wait_ms, limit, types, level\"},";
     s += "{\"method\":\"GET\",\"path\":\"/watch\",\"desc\":\"list state probes and their current snapshots\"},";
@@ -1924,11 +2052,28 @@ static void handle_lua(const std::string& body, std::string& out, int& status) {
     }
     std::string session = j.s("session");
     int timeout_ms = clamp_int(j.i("timeout_ms", 5000), 200, 120000);
+    std::string detail = j.s("detail");
     unsigned long long t0 = GetTickCount64();
     ExecOutcome oc = exec_lua(code, session, timeout_ms);
     double el = (double)(GetTickCount64() - t0);
     record_event(oc.ok ? LVL_INFO : LVL_ERROR, "lua", oc.summary, code_digest(code), el);
     out = oc.json;
+    // Append metadata (safe string surgery: ok and error responses are flat objects).
+    if (out.size() >= 2 && out.back() == '}') {
+        out.pop_back();
+        char ex[256];
+        if (detail == "full") {
+            snprintf(ex, sizeof(ex), ",\"elapsed_ms\":%.1f,\"timeout_ms\":%d,\"hook\":%s,\"lua_mem_kb\":%lld",
+                     el, timeout_ms, oc.hooked ? "true" : "false", oc.lua_mem_kb);
+            out += ex;
+            if (!oc.session.empty()) out += ",\"session\":\"" + json_escape(oc.session) + "\"";
+            if (!oc.ok && oc.error_line > 0) out += ",\"error_line\":" + std::to_string(oc.error_line);
+        } else {
+            snprintf(ex, sizeof(ex), ",\"elapsed_ms\":%.1f", el);
+            out += ex;
+        }
+        out += "}";
+    }
 }
 
 static void handle_batch(const std::string& body, std::string& out, int& status) {
@@ -1980,17 +2125,19 @@ static void handle_batch(const std::string& body, std::string& out, int& status)
         out = make_error_json("request", "no runnable items");
         return;
     }
-    std::string res = exec_on_ui([list](lua_State* L) -> std::string {
+    unsigned long long t0 = GetTickCount64();
+    std::string res = exec_on_ui([list, t0](lua_State* L) -> std::string {
         if (!L) return make_error_json("state", "no lua state captured yet");
         std::string body_out = ",\"count\":" + std::to_string(list.size()) + ",\"results\":[";
         bool all_ok = true;
+        int ok_n = 0;
         for (size_t i = 0; i < list.size(); ++i) {
             unsigned long long t0 = GetTickCount64();
             ExecOutcome oc = run_lua_ex(L, list[i].code, list[i].session, list[i].timeout_ms);
             double el = (double)(GetTickCount64() - t0);
             record_event(oc.ok ? LVL_INFO : LVL_ERROR, "lua", oc.summary + " (batch)",
                          (list[i].label.empty() ? "" : ("[" + list[i].label + "] ")) + code_digest(list[i].code), el);
-            if (!oc.ok) all_ok = false;
+            if (!oc.ok) all_ok = false; else ++ok_n;
             if (i) body_out += ",";
             body_out += "{";
             if (!list[i].label.empty()) body_out += "\"label\":\"" + json_escape(list[i].label) + "\",";
@@ -2003,7 +2150,10 @@ static void handle_batch(const std::string& body, std::string& out, int& status)
             body_out += "}";
         }
         body_out += "]";
-        return std::string("{\"ok\":") + (all_ok ? "true" : "false") + body_out + "}";
+        char totals[128];
+        snprintf(totals, sizeof(totals), ",\"ok_count\":%d,\"error_count\":%d,\"elapsed_ms\":%.1f",
+                 ok_n, (int)list.size() - ok_n, (double)(GetTickCount64() - t0));
+        return std::string("{\"ok\":") + (all_ok ? "true" : "false") + body_out + totals + "}";
     }, default_timeout * (int)list.size() + 3000);
     out = res;
 }
@@ -2060,6 +2210,53 @@ static void handle_session_reset(const std::string& body, std::string& out, int&
         return std::string("{\"ok\":true,\"cleared\":") + (cleared ? "true" : "false") + "}";
     }, 3000);
     out = res;
+}
+
+// ---------------------------------------------------------------------------
+// /config (v2.4): runtime feature switches. GET returns the live map; POST
+// {"features":{...},"persist":true} applies and persists to the sidecar file
+// so the flags survive game/bridge restarts.
+static void handle_config(const std::string& method, const std::string& body, std::string& out, int& status) {
+    if (method == "POST") {
+        JVal j;
+        if (!parse_json(body, j) || j.type != JVal::OBJ) {
+            status = 400;
+            out = make_error_json("request", "invalid json body");
+            return;
+        }
+        const JVal* feats = j.get("features");
+        if (!feats || feats->type != JVal::OBJ || feats->obj.empty()) {
+            status = 400;
+            out = make_error_json("request", "missing features object");
+            return;
+        }
+        std::string applied;
+        {
+            std::lock_guard<std::mutex> lk(g_feat_mu);
+            for (const auto& kv : feats->obj) {
+                bool on;
+                if (kv.second.type == JVal::BOOL) on = kv.second.b;
+                else if (kv.second.type == JVal::NUM) on = kv.second.num != 0;
+                else continue;
+                if (g_features.find(kv.first) == g_features.end()) continue;  // unknown -> ignore
+                g_features[kv.first] = on;
+                if (!applied.empty()) applied += ",";
+                applied += "\"" + kv.first + "\":" + (on ? "true" : "false");
+            }
+            persist_features_locked();
+        }
+        record_event(LVL_INFO, "config", "features updated via POST /config: {" + applied + "}");
+    }
+    std::string feats;
+    {
+        std::lock_guard<std::mutex> lk(g_feat_mu);
+        features_json_locked(feats);
+    }
+    out = std::string("{\"ok\":true,\"version\":\"") + BRIDGE_VERSION + "\",\"features\":";
+    out += feats;
+    out += ",\"persist_file\":" + path_json_utf8(g_features_path);
+    out += ",\"always_on\":[\"/health\",\"/state\",\"/capabilities\"]";
+    out += "}";
 }
 
 static void handle_log_post(const std::string& body, std::string& out, int& status) {
@@ -2185,6 +2382,23 @@ static void handle_client(SOCKET s) {
     }
     g_req_count++;
 
+    // v2.4 runtime feature guard: controllable endpoint groups can be toggled via /config.
+    std::string feat_req;
+    if (path == "/lua") feat_req = "lua";
+    else if (path == "/batch") feat_req = "batch";
+    else if (path == "/wait") feat_req = "wait";
+    else if (path == "/watch" || path == "/unwatch") feat_req = "watch";
+    else if (path == "/stream") feat_req = "stream";
+    else if (path == "/logs" || path == "/logs/clear" || path == "/log") feat_req = "logs";
+    else if (path == "/api") feat_req = "api";
+    else if (path == "/modules") feat_req = "modules";
+    else if (path == "/session/reset") feat_req = "session";
+    else if (path == "/config") feat_req = "config";
+    if (!feat_req.empty() && !feat_enabled(feat_req)) {
+        send_json(s, feature_guard_json(feat_req), 403);
+        return;
+    }
+
     std::string out;
     int status = 200;
     if (method == "GET" && path == "/health") {
@@ -2225,6 +2439,8 @@ static void handle_client(SOCKET s) {
         }
         out = "{\"ok\":true}";
         record_event(LVL_INFO, "logs", "log ring cleared by client");
+    } else if (path == "/config") {
+        handle_config(method, body, out, status);
     } else {
         status = 404;
         out = "{\"ok\":false,\"error\":\"not found\"}";
@@ -2363,6 +2579,26 @@ static bool read_config() {
     }
     if (json_string_field(data, "log", lpth) && !lpth.empty()) {
         lstrcpynA(g_log_path, lpth.c_str(), MAX_PATH);
+    }
+    // Sidecar feature flags (v2.4): <dir of main config>/native_bridge_features.json.
+    // Loaded at startup so toggled features survive game/bridge restarts; path is kept
+    // even when the file does not exist yet so POST /config can persist later.
+    {
+        char dir[MAX_PATH] = {0};
+        lstrcpynA(dir, cfg, MAX_PATH);
+        char* slash = strrchr(dir, '\\');
+        if (slash) { *slash = 0; snprintf(g_features_path, sizeof(g_features_path), "%s\\native_bridge_features.json", dir); }
+        else lstrcpynA(g_features_path, "native_bridge_features.json", MAX_PATH);
+        FILE* ff = open_file_any(g_features_path, L"rb", "rb");
+        if (ff) {
+            std::string fdata;
+            fseek(ff, 0, SEEK_END);
+            long fsz = ftell(ff);
+            fseek(ff, 0, SEEK_SET);
+            if (fsz > 0 && fsz < 65536) { fdata.resize((size_t)fsz); fread(&fdata[0], 1, (size_t)fsz, ff); }
+            fclose(ff);
+            apply_features_json(fdata);
+        }
     }
     return true;
 }

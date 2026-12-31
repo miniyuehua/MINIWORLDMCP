@@ -10,10 +10,11 @@ Flow:
      GET  /watch  / POST /watch  / POST /unwatch state probes (subscribe to Lua state snapshots)
      POST /wait    {"code": "return cond", "timeout_ms": 8000}  block until Lua condition is truthy
      GET  /api?path=&prefix=&depth=&limit=       reflect Lua globals/tables (API discovery)
-     POST /lua     {"code": "...", "session": "repl", "timeout_ms": 5000}
+     POST /lua     {"code": "...", "session": "repl", "timeout_ms": 5000, "detail": "full"}
      POST /batch   {"items": [{"code": "..."}, ...]}
      POST /session/reset {"session": "..."} | {"all": true}
      POST /log     {"level": "info", "event": "note", "msg": "..."}
+     GET/POST /config   runtime feature switches (toggle endpoint groups, persisted to sidecar)
 3. Lua runs on the game's UI thread (WndProc subclass + WM_APP message jobs), using the game's
    own LuaJIT state captured by IAT hooks on lua51.dll imports. A count hook enforces a wall-clock
    deadline, and named sessions are isolated registry-backed environments (never written into _G).
@@ -279,16 +280,21 @@ def api(path: str = "_G", prefix: str = "", depth: int = 1, limit: int = 200, ti
                  params={"path": path, "prefix": prefix, "depth": int(depth), "limit": int(limit)})
 
 
-def lua(code: str, timeout_ms: int = 5000, session: str | None = None) -> dict[str, Any]:
+def lua(code: str, timeout_ms: int = 5000, session: str | None = None,
+        detail: str | None = None) -> dict[str, Any]:
     """Evaluate Lua in the game's own LuaJIT state; returns {"ok":..., "count":..., "results":[...]}.
 
     session: optional named environment (isolated table with __index=_G, kept in the Lua registry).
+    detail: "full" adds elapsed_ms/timeout_ms/hook/lua_mem_kb (+session, error_line) to the response;
+            compact (default) adds elapsed_ms only.
     """
     if not isinstance(code, str) or not code.strip():
         return {"ok": False, "stage": "request", "error": "code 不能为空"}
     body: dict[str, Any] = {"code": code, "timeout_ms": int(timeout_ms)}
     if session:
         body["session"] = session
+    if detail:
+        body["detail"] = str(detail)
     try:
         res = _http("POST", "/lua", body, timeout=max(3.0, timeout_ms / 1000.0 + 3.0))
     except NativeBridgeError as e:
@@ -320,6 +326,31 @@ def reset_session(session: str = "", all_sessions: bool = False) -> dict[str, An
     """Drop one session environment or all of them."""
     body: dict[str, Any] = {"all": True} if all_sessions else {"session": session}
     return _http("POST", "/session/reset", body, timeout=5.0)
+
+
+# ---------------------------------------------------------------------------- feature switches (v2.4)
+KNOWN_FEATURES = ("lua", "batch", "wait", "watch", "stream", "logs", "api", "modules", "session", "config")
+
+
+def bridge_config(timeout: float = 4.0) -> dict[str, Any]:
+    """Read the bridge's runtime feature map (which endpoint groups are enabled) plus persist path."""
+    return _http("GET", "/config", timeout=timeout)
+
+
+def bridge_config_set(features: dict[str, bool], persist: bool = True, timeout: float = 5.0) -> dict[str, Any]:
+    """Toggle endpoint groups at runtime.
+
+    features: {"lua": False, ...} (subset of KNOWN_FEATURES; /health /state /capabilities are
+    always on). persist=True writes the map to the bridge's sidecar file so it survives
+    game/bridge restarts. Returns the updated /config document.
+    """
+    if not isinstance(features, dict) or not features:
+        raise NativeBridgeError("BAD_REQUEST", "features 必须是非空 dict，例如 {\"lua\": False}")
+    unknown = [k for k in features if k not in KNOWN_FEATURES]
+    if unknown:
+        raise NativeBridgeError("BAD_REQUEST", f"未知功能名: {unknown}；可选: {list(KNOWN_FEATURES)}")
+    return _http("POST", "/config", {"features": {str(k): bool(v) for k, v in features.items()},
+                                     "persist": bool(persist)}, timeout=timeout)
 
 
 def log_event(msg: str, level: str = "info", event: str = "note", detail: str = "") -> dict[str, Any]:
@@ -518,6 +549,14 @@ def status() -> dict[str, Any]:
                           "port": _bridge_config().get("port")},
         "ready": bool(bridge.get("reachable")),
     }
+    if bridge.get("reachable"):
+        try:
+            cfg = bridge_config(timeout=1.5)
+            if cfg.get("ok"):
+                out["runtime_features"] = cfg.get("features")
+                out["features_persist_file"] = cfg.get("persist_file")
+        except Exception:  # noqa: BLE001
+            pass  # older DLL without /config
     if bridge.get("reachable") and not caps:
         out["note"] = ("桥在线但未响应 /capabilities：游戏进程里加载的是旧版 DLL。"
                        "重启游戏后（后台自动注入或 mw_native_inject）即可用上当前版本。")
@@ -592,7 +631,7 @@ def ensure_injected(pid: int | None = None, trigger_state: bool = True, wait_s: 
     }
 
 
-def try_lua(code: str, timeout_ms: int = 5000) -> dict[str, Any] | None:
+def try_lua(code: str, timeout_ms: int = 5000, detail: str | None = None) -> dict[str, Any] | None:
     """For mw_lua_run: use the native bridge when it is up (auto-injecting if the helper is alive),
     else return None so the caller falls back to the 7800 submit path."""
     h = health(timeout=1.0)
@@ -600,7 +639,7 @@ def try_lua(code: str, timeout_ms: int = 5000) -> dict[str, Any] | None:
         auto = auto_inject(reason="mw_lua_run")
         if not auto.get("ok"):
             return None
-    res = lua(code, timeout_ms=timeout_ms)
+    res = lua(code, timeout_ms=timeout_ms, detail=detail)
     if res.get("stage") in ("transport", "state"):
         # Lost the bridge or the Lua state between the probe and the call -> caller falls back.
         return None

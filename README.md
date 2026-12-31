@@ -2,14 +2,16 @@
 
 这是一个**标准 Model Context Protocol（MCP）服务端**，可直接插入 WorkBuddy、Claude Desktop、Cursor 等任意兼容 MCP 的 AI 外壳（支持 `stdio` 与 `streamable-http`）。
 
-当前版本 **0.5.0** 以进程内原生桥（随包 `minworld_mcp/native/mw_bridge.dll` **v2.3**，`127.0.0.1:7801` + 隔离会话助手库 `native_stdlib.lua` **1.4.1**）为**主通道**，提供同步 Lua、日志环、状态流、无 UI 开图、方块读写闭环、原生 FGUI 驱动与三维/坐标工具；游戏客户端内置官方 HTTP MCP（`http://127.0.0.1:7800/mcp`，`uprefab-mcp`，118 个工具）作为**编辑器数据模型补充通道**。
+当前版本 **0.6.0** 以进程内原生桥（随包 `minworld_mcp/native/mw_bridge.dll` **v2.4**，`127.0.0.1:7801` + 隔离会话助手库 `native_stdlib.lua` **1.4.1**）为**主通道**，提供同步 Lua、日志环、状态流、无 UI 开图、方块读写闭环、原生 FGUI 驱动与三维/坐标工具；游戏客户端内置官方 HTTP MCP（`http://127.0.0.1:7800/mcp`，`uprefab-mcp`，118 个工具）作为**编辑器数据模型补充通道**。
 
 > **已彻底移除 UGC3.0 下的死路代码**：真机沙盒脚本环境无文件 IO（`io.open`、`loadstring` 等被掏空），旧「文件桥 + 脚本粘贴/配方注入」永远无法上线。本项目已删除 `bridge.py`、`script_bootstrap.py`、`resources/bridge.lua`、`script_bootstrap.default.json` 及 6 个纯文件桥工具（`mw_bridge_status`、`mw_bridge_get_script`、`mw_editor_live_view`、`mw_script_recipe`、`mw_script_auto_install`、`mw_script_inject_official`）。玩法工具**只走原生桥**，离线统一返回结构化 `NATIVE_BRIDGE_UNAVAILABLE`（含提权助手启动指引），绝不引导用户粘贴脚本，也不再回退文件桥。
 
 核心能力：
 
-- **原生桥 v2.3 + stdlib 1.4.1（不依赖 7800）**：
+- **原生桥 v2.4 + stdlib 1.4.1（不依赖 7800）**：
   - 同步 Lua（`mw_lua_run` / `mw_lua_exec` 同步读回多返回值与结构化 JSON）、命名 REPL（`mw_native_session`）、批处理（`mw_native_batch`）、Lua 表反射（`mw_native_api`）；
+  - **端口功能自由控制（v2.4）**：`mw_native_config` 运行时启停端点功能组（`lua/batch/wait/watch/stream/logs/api/modules/session`），禁用端点返回 403 `feature_disabled`，开关持久化到侧车文件跨重启保持（`/health /state /capabilities` 诊断端点常开）；
+  - **高信息密度返回（v2.4）**：`mw_lua_run(detail="full")` 额外返回 `timeout_ms`、`hook`（超时护栏状态）、`lua_mem_kb`（执行后 Lua 内存）、`session` 与错误 `error_line`；`/batch` 返回 `ok_count/error_count/elapsed_ms` 汇总；
   - **状态流**：内置 `game` 探针 + 自定义探针（`mw_native_watch`）、事件长轮询（`mw_native_stream`）、条件等待（`mw_native_wait`）；
   - **无 UI 开图**：`mw_local_maps` 列本地地图、`mw_open_map(worldid, confirm=true)` 调用 `WorldArchiveMgr:requestEnterWorld` 直接进入编辑态；
   - **方块读写闭环**：`mw_block_place_blocks`（`place/replace` + 逐格回读 `verified/mismatch/recolored`）、`mw_block_get`、`mw_block_remove_blocks`（`confirm=true` + 回读为空气）；
@@ -32,7 +34,7 @@
 ├── pyproject.toml / setup.py              # 打包配置；setup.py 固定 wheel 标签为 py3-none-win_amd64
 ├── minworld_mcp/
 │   ├── __main__.py                        # python -m minworld_mcp 入口
-│   ├── server.py                          # FastMCP 定义：75 个工具 + ToolAnnotations + 审计 + HTTP 鉴权
+│   ├── server.py                          # FastMCP 定义：76 个工具 + ToolAnnotations + 审计 + HTTP 鉴权
 │   ├── config.py                          # 可移植路径解析（MW_RUNTIME_DIR / MW_MCP_ROOT 优先）+ 配置白名单校验
 │   ├── launchers.py                       # 生成自提权 .bat 与 <stem>.env.cmd（跨 UAC 保留 MW_RUNTIME_DIR / PYTHONPATH）
 │   ├── official_mcp.py                    # 7800 官方 HTTP MCP 客户端与代理 confirm 守卫
@@ -49,11 +51,11 @@
 │   │   ├── native_stdlib.lua              # 隔离会话 __MW 助手库 v1.4.1（主状态服务/方块/FGUI/坐标/轴标定）
 │   │   └── resource_import.default.json   # 模型导入语义步骤模板
 │   └── native/
-│       ├── mw_bridge.cpp                  # 原生桥 DLL 源码 v2.3
+│       ├── mw_bridge.cpp                  # 原生桥 DLL 源码 v2.4
 │       └── mw_bridge.dll                  # 编译产物（x64 静态链接，仅依赖系统 DLL）
 ├── tools/                                 # 仓库内静态启动脚本（推荐用运行时生成副本以跨 UAC 保留环境）
 ├── docs/
-└── tests/                                 # 80 项自动化测试（conftest.py 全局隔离真实游戏桥/助手）
+└── tests/                                 # 84 项自动化测试（conftest.py 全局隔离真实游戏桥/助手）
 ```
 
 ### 运行时目录与跨 `MW_RUNTIME_DIR` 便携镜像
@@ -94,7 +96,7 @@ python -m pip wheel --no-deps -w dist .
 pip install minworld_mcp-0.5.0-py3-none-win_amd64.whl
 ```
 
-- **wheel 标签说明**：包内含 Windows x64 DLL 与 ctypes Win32 层，不能打 `py3-none-any`（会被误装到 Linux/macOS）；同时 Python 代码本身与 ABI 无关，也不能打锁死单一 Python 版本的 `cp313-cp313-win_amd64`。`setup.py` 自定义 `bdist_wheel.get_tag()` 固定输出 **`py3-none-win_amd64`**，且保持平铺包目录布局（不使用 `.data/purelib` 间接目录），已实测 `pip install --target` 安装后在中文非仓库 cwd 直接导入 DLL 与 `native_stdlib.lua` 并启动 75 个 MCP 工具。
+- **wheel 标签说明**：包内含 Windows x64 DLL 与 ctypes Win32 层，不能打 `py3-none-any`（会被误装到 Linux/macOS）；同时 Python 代码本身与 ABI 无关，也不能打锁死单一 Python 版本的 `cp313-cp313-win_amd64`。`setup.py` 自定义 `bdist_wheel.get_tag()` 固定输出 **`py3-none-win_amd64`**，且保持平铺包目录布局（不使用 `.data/purelib` 间接目录），已实测 `pip install --target` 安装后在中文非仓库 cwd 直接导入 DLL 与 `native_stdlib.lua` 并启动 76 个 MCP 工具。
 
 ### stdio（推荐）
 
@@ -177,9 +179,9 @@ HTTP 服务自带 **Bearer Token 鉴权 + Host 头白名单**；绑定非回环�
 | `mw_7800_blueprints` | 蓝图查询与摆放 |
 | `mw_7800_script_set` | 脚本组件写入/原地更新（本地先做 Lua 语法校验） |
 
-当原生桥离线时，`mw_lua_run(code, confirm=true, timeout_ms=...)` 回退 7800 `create_script_component` 原地重写 `mw_mcp_runner` 触发 `OnStart`：只返回 `submitted_via_7800` 提交确认，**不回读返回值**。
+当原生桥离线时，`mw_lua_run(code, confirm=true, timeout_ms=...)` 回退 7800 `create_script_component` 原地重写 `mw_mcp_runner` 触发 `OnStart`：只返回 `submitted_via_7800` 提交确认，**不回读返回值**。7801 是主通道；设置环境变量 `MW_7800_FALLBACK=0` 可彻底禁用 7800 回退（单通道部署，离线时直接返回结构化 `NATIVE_BRIDGE_UNAVAILABLE`）。
 
-### 3.5 原生桥 v2.3 与 stdlib 1.4.1（主通道）
+### 3.5 原生桥 v2.4 与 stdlib 1.4.1（主通道）
 
 - **注入链**：`LoadLibraryW`（ACE 拦截 `0xFFFFFFFF`）→ `LdrLoadDll`（伪造占位 `0xDEADC0DE`）→ `SetWindowsHookEx`（未真正加载）→ **手动映射 + 线程劫持（可用）**。入口前通过导出 `MwBridgeSetConfig` 传入 `native_bridge.json` 路径。
 - **v2.2 → v2.3 加固与修复**：
@@ -187,6 +189,11 @@ HTTP 服务自带 **Bearer Token 鉴权 + Host 头白名单**；绑定非回环�
   - **非法 JSON 修复**：`math.huge` / `-math.huge` / `NaN` 在 JSON 序列化中原先输出非法 `inf`/`-inf`/`nan` 且强转 `long long` 触发未定义行为；v2.3 用 `std::isfinite` 分别输出字符串 `"inf"` / `"-inf"` 与 `null`。
   - **配置与日志路径转义/CJK 修复**：DLL 的 JSON 字符串字段解析现在正确还原 `\\`、`\"`、`\n` 等转义（原先把 `\\` 当普通字符导致路径双反斜杠打不开）；文件打开使用 `_wfopen`（先 UTF-8 `MultiByteToWideChar` 再 CP_ACP），支持中文路径与中文日志文件名，日志句柄按路径缓存并保持每行 `fflush`。
   - capture 日志去重（≤8 状态指针）与 ≤1 条/秒节流保持有效。
+- **v2.3 → v2.4：运行时功能开关与高信息密度返回**：
+  - **功能开关**：`GET/POST /config` 读写端点功能组开关表（`lua/batch/wait/watch/stream/logs/api/modules/session/config`）；被禁用的端点返回 HTTP 403 `{"ok":false,"error":"feature_disabled","feature":"...","hint":...}`；`/health /state /capabilities` 诊断端点永远可用。开关通过 POST（`persist=true` 默认）写入主配置同目录的侧车文件 `native_bridge_features.json`，DLL 重载/游戏重启后自动恢复；侧车路径按 UTF-8→宽字符规则打开（支持中文目录）。
+  - **高信息密度**：`/lua` 响应统一追加 `elapsed_ms`；`detail:"full"` 追加 `timeout_ms`、`hook`（超时护栏是否武装）、`lua_mem_kb`（执行后 `collectgarbage("count")`）、`session` 与运行/加载错误的 `error_line`（从 `[string "=mw_bridge"]:N:` / LuaJIT 短格式 `mw_bridge:N:` 解析）；`/batch` 追加 `ok_count`、`error_count` 与整批 `elapsed_ms`。MCP 层 `mw_lua_run(detail="full")` 透传。
+  - **7800 回退开关**：`MW_7800_FALLBACK=0` 禁用 `mw_lua_run` 的 7800 提交式回退，强化 7801 单通道部署。
+  - **独立宿主验证**：链接真实 `lua51.dll` 的宿主进程注入 v2.4 共 21 项断言全部 PASS（默认开关表、中文目录侧车持久化与跨重启恢复、403 守卫与重新启用、detail=full 元信息与 `lua_mem_kb`、`error_line=2` 解析、`/batch` 汇总、capabilities 运行时开关与 `/config` 端点声明）。
 - **主 Lua 状态真实绑定（stdlib 1.4.1 的关键事实）**：
   - `_G` 中 `Block / Player / Actor / Chat / Item / Mod / GameObject` 均为 `nil`；官方服务必须从 `package.loaded["luascript.ugc.framework.services.<Name>"]` 获取并**冒号调用**（`fn(self, ...)`）。`stdlib` 的 `ugc_service()` 统一处理。
   - `Player` 服务有 `GetHostUin()`（返回宿主 UIN），**没有** `GetPosition`；位置由 `Actor` 服务 `GetPosition(uin)` 读取，其返回值是**多返回值数字 `(x, y, z)`** 而非 table（`pos_xyz` 兼容两种形式）。
@@ -235,7 +242,7 @@ HTTP 服务自带 **Bearer Token 鉴权 + Host 头白名单**；绑定非回环�
 
 ## 7. 结果契约、权限与配置白名单
 
-- 全部 **75 个工具**声明 `ToolAnnotations`；权威数据在 `structuredContent`。
+- 全部 **76 个工具**声明 `ToolAnnotations`；权威数据在 `structuredContent`。
 - 业务失败 `isError=false` + `error{code,message,outcome,retryable}`；`TIMEOUT` 为 `isError=true, outcome="unknown", retryable=false`。
 - 纯原生玩法/FGUI 工具只走 `_native_op`（原生桥），离线返回 `NATIVE_BRIDGE_UNAVAILABLE`，无文件桥回退。`mw_lua_run` 是唯一保留 7800 提交式回退的执行工具（返回体明确标注 `execution="submitted_via_7800"`）。
 - `confirm=true` 守卫：`mw_lua_exec`、`mw_lua_run`、`mw_native_lua`、`mw_native_session`、`mw_native_batch`、`mw_native_wait`、`mw_native_watch(action=add)`、`mw_open_map`、`mw_block_remove_blocks`、`mw_7800_*` 删除类、`mw_model_recover`、FGUI 敏感操作与 `mw_official_mcp_call` 删除类。
@@ -244,12 +251,12 @@ HTTP 服务自带 **Bearer Token 鉴权 + Host 头白名单**；绑定非回环�
 
 ---
 
-## 8. 全部 75 个 MCP 工具分类速查
+## 8. 全部 76 个 MCP 工具分类速查
 
 - **桥接与 Lua 环境（5）**：`mw_ping`、`mw_lua_exec`、`mw_lua_run`、`mw_probe_environment`、`mw_probe_lua_import_bindings`
 - **游戏拉起与输入小助手（3）**：`mw_game_status`、`mw_game_launch`、`mw_input_helper`
 - **官方 7800 代理与高层 IO（11）**：`mw_official_mcp_status`、`mw_official_mcp_call`、`mw_7800_status`、`mw_7800_resources`、`mw_7800_prefabs`、`mw_7800_node`、`mw_7800_component`、`mw_7800_property_set`、`mw_7800_ui`、`mw_7800_blueprints`、`mw_7800_script_set`
-- **原生注入桥 · 状态流 · 地图（18）**：`mw_native_status`、`mw_native_inject`、`mw_native_modules`、`mw_native_lua`、`mw_native_capabilities`、`mw_native_session`、`mw_native_batch`、`mw_native_logs`、`mw_native_clear_logs`、`mw_native_log_event`、`mw_native_api`、`mw_native_stream`、`mw_native_watch`、`mw_native_wait`、`mw_local_maps`、`mw_open_map`、`mw_game_state`、`mw_mcp_audit_log`
+- **原生注入桥 · 状态流 · 功能开关 · 地图（19）**：`mw_native_status`、`mw_native_inject`、`mw_native_modules`、`mw_native_lua`、`mw_native_capabilities`、`mw_native_config`、`mw_native_session`、`mw_native_batch`、`mw_native_logs`、`mw_native_clear_logs`、`mw_native_log_event`、`mw_native_api`、`mw_native_stream`、`mw_native_watch`、`mw_native_wait`、`mw_local_maps`、`mw_open_map`、`mw_game_state`、`mw_mcp_audit_log`
 - **FGUI 引擎内 UI（5）**：`mw_fgui_probe`、`mw_fgui_snapshot`、`mw_fgui_find`、`mw_fgui_hit`、`mw_fgui_act`
 - **视觉与坐标转换（4）**：`mw_ui_screenshot`、`mw_ui_shot`、`mw_ui_coord_convert`、`mw_world_to_screen`
 - **三维、方块与建造（10）**：`mw_player_get_pos`、`mw_player_teleport`、`mw_spawn_prefab`、`mw_block_place_blocks`、`mw_block_get`、`mw_block_remove_blocks`、`mw_job_status`、`mw_world_coords`、`mw_axis_marker`、`mw_notify`
@@ -257,7 +264,7 @@ HTTP 服务自带 **Bearer Token 鉴权 + Host 头白名单**；绑定非回环�
 - **外部模型导入与 Lua 官方模块（5）**：`mw_model_prepare_package`、`mw_model_import_auto`、`mw_model_discover_candidates`、`mw_save_import_profile`、`mw_official_tool`
 - **Win32 交互与配置（7）**：`mw_ui_click`、`mw_ui_hotkey`、`mw_ui_type_text`、`mw_ui_fill_file_dialog`、`mw_ui_list_windows`、`mw_get_config`、`mw_update_config`
 
-（合计：5 + 3 + 11 + 18 + 5 + 4 + 10 + 7 + 5 + 7 = **75**。）
+（合计：5 + 3 + 11 + 19 + 5 + 4 + 10 + 7 + 5 + 7 = **76**。）
 
 ---
 
@@ -268,10 +275,10 @@ cd <repo>
 .venv\Scripts\python.exe -m pytest -q
 ```
 
-当前 **80 项测试全部通过**（`pyproject.toml` 已限定 `testpaths = ["tests"]`，不会误收集 `runtime/` 下的临时真机脚本）：
+当前 **84 项测试全部通过**（`pyproject.toml` 已限定 `testpaths = ["tests"]`，不会误收集 `runtime/` 下的临时真机脚本）：
 - `tests/conftest.py` 全局自动隔离：为每个测试显式设置 `MW_RUNTIME_DIR` 并把桥/助手配置指向不存在的临时路径，确保单测永远不会误连本机真实游戏或提权助手。
 - **stdlib 1.4.1 双 VM 测试**（`test_coordinates_fgui.py`）：在 lupa `lua51` 与 `luajit21` 中按主 Lua 状态真实形态 mock（全局 `Block/Player/Actor=nil`、`package.loaded` 服务模块冒号调用、`Actor:GetPosition` 多返回数字、`GRoot` table 的 `getInstance`、方法型 `numChildren`、0 基 `getChildAt`、单 table 参数 `localToGlobal`），覆盖 FGUI 探测/查找/hit/simulateClick/敏感词守卫/`STALE_REF`、非 1:1 尺寸坐标往返、`player_pos`、方块带色量化读写删、相对朝向换算、轴标定放置清除与 `official_tool` 白名单。
-- **MCP stdio 端到端**（`test_mcp_stdio.py`）：非仓库 cwd 拉起真实子进程完成握手，精确断言 75 个工具全集（且 6 个已删文件桥工具不在其中）及全部 `ToolAnnotations`；离线 `mw_ping` 返回 `NATIVE_BRIDGE_UNAVAILABLE` 且不引导粘脚本、confirm 守卫、离线 FGUI 探测、模型打包与审计日志。
-- **原生桥与隔离单元测试**（`test_native_bridge.py`）：伪 HTTP 桥鉴权、状态流/探针/等待、stdlib 自动重部署、方块分块与 `requested_total/truncated` 截断标志、`_native_op` 无文件桥回退、`mw_ping` 与 `mw_lua_run` 的 `timeout_ms` 参数透传、`MW_RUNTIME_DIR` 镜像隔离、`OpenProcess` error 5 存活判定。
-- **可移植性与打包验证**（`test_portability.py`）：死文件已删除断言、源码无机器路径扫描（含本机用户目录）、启动器 `env.cmd` 跨 UAC 双次 `call`、从干净副本构建 `py3-none-win_amd64` wheel 并校验 zip 内容与平铺布局、`pip install --target` 后在中文非仓库 cwd 导入随包 DLL/stdlib 并加载 75 工具。
-- 另有链接真实 `lua51.dll` 的独立测试宿主验证 v2.3 的 12 项断言（已有 hook 下的链式超时、协程死循环超时、游戏 hook 转发与恢复、`inf/-inf/NaN` 合法 JSON、中文含空格目录及反斜杠转义的配置与日志路径写入、capture 节流、stdlib 加载执行）；真机 PID 2912 已加载 v2.3 + stdlib 1.4.1 完成 FGUI 登录点击、`mw_open_map`、方块放置/读回/删除闭环、`ui_find(cls="Button")`、轴标定放置清除与 `official_tool` 回归。
+- **MCP stdio 端到端**（`test_mcp_stdio.py`）：非仓库 cwd 拉起真实子进程完成握手，精确断言 76 个工具全集（且 6 个已删文件桥工具不在其中）及全部 `ToolAnnotations`；离线 `mw_ping` 返回 `NATIVE_BRIDGE_UNAVAILABLE` 且不引导粘脚本、confirm 守卫、离线 FGUI 探测、模型打包与审计日志。
+- **原生桥与隔离单元测试**（`test_native_bridge.py`）：伪 HTTP 桥鉴权、状态流/探针/等待、stdlib 自动重部署、方块分块与 `requested_total/truncated` 截断标志、`_native_op` 无文件桥回退、`mw_ping` 与 `mw_lua_run` 的 `timeout_ms` 参数透传、`MW_RUNTIME_DIR` 镜像隔离、`OpenProcess` error 5 存活判定；v2.4 新增 `mw_native_config` 功能开关 get/set/403 守卫、未知功能名客户端拒绝、`detail="full"` 透传与 `MW_7800_FALLBACK=0` 回退禁用、`mw_native_config` 离线结构化返回。
+- 另有链接真实 `lua51.dll` 的独立测试宿主验证 v2.4 的 21 项断言（功能开关表、中文目录侧车持久化与跨重启恢复、403 守卫、`detail="full"` 高密度元信息、`error_line` 解析、`/batch` 汇总、capabilities 声明）；此前 v2.3 的 12 项断言（链式超时、协程死循环、`inf/-inf/NaN` JSON、CJK 路径）与真机 PID 2912 回归（FGUI 登录点击、`mw_open_map`、方块读写删闭环、轴标定）已全部通过。
+- **可移植性与打包验证**（`test_portability.py`）：死文件已删除断言、源码无机器路径扫描（含本机用户目录）、启动器 `env.cmd` 跨 UAC 双次 `call`、从干净副本构建 `py3-none-win_amd64` wheel 并校验 zip 内容与平铺布局、`pip install --target` 后在中文非仓库 cwd 导入随包 DLL/stdlib 并加载 76 工具。

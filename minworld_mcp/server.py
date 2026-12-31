@@ -207,20 +207,27 @@ def mw_ping() -> Any:
 
 
 @mcp.tool(annotations=LUA_EXEC)
-def mw_lua_exec(code: str, timeout: float = 30.0, confirm: bool = False) -> Any:
+def mw_lua_exec(code: str, timeout: float = 30.0, confirm: bool = False, detail: str = "compact") -> Any:
     """在游戏 Lua 状态执行任意 Lua 代码并返回 return 值（原生桥优先，未注入时回退 7800 提交式）。高权限能力，需 confirm=true。"""
-    return mw_lua_run(code=code, confirm=confirm, timeout_ms=int(max(1.0, timeout) * 1000))
+    return mw_lua_run(code=code, confirm=confirm, timeout_ms=int(max(1.0, timeout) * 1000), detail=detail)
+
+
+def _allow_7800_fallback() -> bool:
+    """7801 原生桥是主通道；7800 提交式回退可用 MW_7800_FALLBACK=0 关闭（强化 7801 单通道部署）。"""
+    return str(os.environ.get("MW_7800_FALLBACK", "1")).strip().lower() not in ("0", "false", "no", "off")
 
 
 @mcp.tool(annotations=LUA_EXEC)
-def mw_lua_run(code: str, uiid: str = official_bridge.RUNNER_UIID, confirm: bool = False, timeout_ms: int = 5000) -> Any:
+def mw_lua_run(code: str, uiid: str = official_bridge.RUNNER_UIID, confirm: bool = False,
+               timeout_ms: int = 5000, detail: str = "compact") -> Any:
     """【Lua 执行 · 主通道】把一段 Lua 代码交给游戏执行并取回返回值。
 
     执行通道按优先级自动选择：
-    1) 原生桥（injected mw_bridge.dll，127.0.0.1 结构化端口，**不依赖 7800**）：直接在游戏自己的 LuaJIT 状态里运行，
-       **同步返回完整结果** {"ok":true,"count":n,"results":[...],"via":"native_bridge"}（任意长度、结构化 JSON、毫秒级）；
-    2) 未注入时回退到 7800 提交式：create_script_component 原地重写脚本组件 mw_mcp_runner 触发 OnStart 执行，
-       只返回提交确认（runtime_started 等），**不回读返回值**。
+    1) 原生桥（injected mw_bridge.dll，127.0.0.1:7801 结构化端口，**不依赖 7800**）：直接在游戏自己的 LuaJIT 状态里运行，
+       **同步返回完整结果** {"ok":true,"count":n,"results":[...],"elapsed_ms":...,"via":"native_bridge"}（任意长度、结构化 JSON、毫秒级）。
+       detail="full" 追加高密度元信息：timeout_ms、hook（超时护栏是否武装）、lua_mem_kb（执行后 Lua 内存）、session、错误 error_line。
+    2) 未注入时回退到 7800 提交式（可用环境变量 MW_7800_FALLBACK=0 关闭）：create_script_component 原地重写脚本组件
+       mw_mcp_runner 触发 OnStart 执行，只返回提交确认（runtime_started 等），**不回读返回值**。
     若提权助手在线，本工具在首次调用时也会自动注入原生桥（无需手动 mw_native_inject）。
     code 为 Lua 片段（可多返回值，用 `return ...`）。高权限能力，必须 confirm=true。
     """
@@ -230,10 +237,18 @@ def mw_lua_run(code: str, uiid: str = official_bridge.RUNNER_UIID, confirm: bool
             "error": _err("CONFIRM_REQUIRED", "mw_lua_run 可在游戏内执行任意 Lua 代码，请确认代码安全后传 confirm=true 调用", retryable=False),
         })
     started = time.monotonic()
-    native = native_bridge.try_lua(code, timeout_ms=max(100, int(timeout_ms)))
+    native = native_bridge.try_lua(code, timeout_ms=max(100, int(timeout_ms)),
+                                   detail="full" if str(detail).lower() == "full" else None)
     if native is not None:
         native["success"] = bool(native.get("ok"))
         return _respond("mw_lua_run", native, started=started)
+    if not _allow_7800_fallback():
+        return _respond("mw_lua_run", {
+            "ok": False, "success": False,
+            "error": _err("NATIVE_BRIDGE_UNAVAILABLE",
+                          "原生桥不可达且 MW_7800_FALLBACK=0（已禁用 7800 回退）。"
+                          f"请确认提权助手在线（运行 {native_bridge.launcher_hint()}）后重试，桥会自动注入。", retryable=True),
+        }, started=started)
     return _safe_call("mw_lua_run", official_bridge.lua_run, code, uiid=uiid)
 
 
@@ -887,6 +902,37 @@ def mw_native_capabilities() -> Any:
     """原生桥自描述：版本、协议、已启用特性（sessions / batch / api_reflect / logs / lua_timeout）、端点清单与限制。
     用于确认当前注入的 DLL 是否支持日志、会话、批处理与超时保护。"""
     return _safe_call("mw_native_capabilities", native_bridge.capabilities)
+
+
+@mcp.tool(annotations=RW)
+def mw_native_config(action: str = "get", features: dict[str, bool] | None = None, persist: bool = True) -> Any:
+    """【原生桥功能开关 · 端口功能自由控制】查看或动态启停 7801 原生桥的端点功能组，运行时即时生效。
+
+    action="get"：返回当前功能开关表 {lua,batch,wait,watch,stream,logs,api,modules,session,config}、
+    持久化文件路径与常开诊断端点清单（/health /state /capabilities 永远可用）。
+    action="set"：features 传 {"lua":false} 等布尔映射（可用名同上），立即生效；persist=true（默认）写入
+    桥配置目录的 native_bridge_features.json 侧车文件，游戏/桥重启后仍保持。
+    被禁用的端点返回 HTTP 403 {"error":"feature_disabled","feature":"..."}，并附重新启用提示；
+    典型用途：只读巡检时关闭 lua/batch 执行面（最小攻击面），或临时停用 watch/stream 释放 UI 线程。
+    未知功能名会被拒绝；旧版 DLL（无 /config）返回明确错误。"""
+    started = time.monotonic()
+    try:
+        if str(action).lower() == "set":
+            res = native_bridge.bridge_config_set(features or {}, persist=persist)
+        else:
+            res = native_bridge.bridge_config()
+        res["success"] = bool(res.get("ok"))
+        return _respond("mw_native_config", res, started=started)
+    except native_bridge.NativeBridgeError as e:
+        offline = str(e.code) in ("NO_BRIDGE_CONFIG", "BRIDGE_UNREACHABLE")
+        msg = str(e) if not offline else (
+            f"该操作需要注入式原生桥（127.0.0.1:7801）：{e}；"
+            f"请先以管理员身份运行 {native_bridge.launcher_hint()} 并启动游戏，助手在线时会自动注入。")
+        data = {"ok": False, "success": False,
+                "error": _err(e.code, msg, retryable=offline or str(e.code) == "BAD_REQUEST")}
+        if offline:
+            data["offline"] = True
+        return _respond("mw_native_config", data, started=started)
 
 
 @mcp.tool(annotations=LUA_EXEC)

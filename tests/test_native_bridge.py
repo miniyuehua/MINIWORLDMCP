@@ -22,6 +22,38 @@ class _FakeBridge(BaseHTTPRequestHandler):
     def log_message(self, *args):  # noqa: D401
         return
 
+    @staticmethod
+    def _required_feature(path: str) -> str | None:
+        if path in ("/lua",):
+            return "lua"
+        if path in ("/batch",):
+            return "batch"
+        if path in ("/wait",):
+            return "wait"
+        if path in ("/watch", "/unwatch"):
+            return "watch"
+        if path in ("/stream",):
+            return "stream"
+        if path in ("/logs", "/logs/clear", "/log"):
+            return "logs"
+        if path in ("/api",):
+            return "api"
+        if path in ("/modules",):
+            return "modules"
+        if path in ("/session/reset",):
+            return "session"
+        if path in ("/config",):
+            return "config"
+        return None
+
+    def _guard(self, path: str) -> bool:
+        feat = self._required_feature(path)
+        if feat and not type(self).state.get("features", {}).get(feat, True):
+            self._send(403, {"ok": False, "error": "feature_disabled", "feature": feat,
+                             "hint": "POST /config to re-enable", "version": "2.4"})
+            return True
+        return False
+
     def _send(self, code, payload):
         data = json.dumps(payload).encode()
         self.send_response(code)
@@ -35,6 +67,8 @@ class _FakeBridge(BaseHTTPRequestHandler):
             self._send(401, {"ok": False, "error": "unauthorized"})
             return
         u = urlparse(self.path)
+        if self._guard(u.path):
+            return
         if u.path == "/health":
             self._send(200, {"ok": True, "pid": 123, "port": self.server.server_address[1],
                              "lua_state": self.state["lua_state"],
@@ -81,6 +115,11 @@ class _FakeBridge(BaseHTTPRequestHandler):
                                        {"path": "string", "type": "table"}]})
         elif u.path == "/modules":
             self._send(200, {"ok": True, "modules": [{"name": "lua51.dll", "base": "0x1", "size": 10}]})
+        elif u.path == "/config":
+            self._send(200, {"ok": True, "version": "2.4",
+                             "features": dict(self.state.get("features", {})),
+                             "persist_file": "native_bridge_features.json",
+                             "always_on": ["/health", "/state", "/capabilities"]})
         else:
             self._send(404, {"ok": False, "error": "not found"})
 
@@ -90,10 +129,26 @@ class _FakeBridge(BaseHTTPRequestHandler):
             return
         n = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(n).decode("utf-8"))
-        type(self).seen.append({"path": self.path, **body})
         path = urlparse(self.path).path
+        if self._guard(path):
+            return
+        type(self).seen.append({"path": self.path, **body})
         code = body.get("code", "")
-        if path == "/log":
+        if path == "/config":
+            feats = body.get("features")
+            if not isinstance(feats, dict) or not feats:
+                self._send(400, {"ok": False, "stage": "request", "error": "missing features object"})
+                return
+            st = type(self).state
+            st.setdefault("features", {})
+            for k, v in feats.items():
+                if k in nb.KNOWN_FEATURES:
+                    st["features"][k] = bool(v)
+            st.setdefault("config_posts", []).append(dict(feats))
+            self._send(200, {"ok": True, "version": "2.4", "features": dict(st["features"]),
+                             "persist_file": "native_bridge_features.json",
+                             "always_on": ["/health", "/state", "/capabilities"]})
+        elif path == "/log":
             self._send(200, {"ok": True, "seq": 7})
         elif path == "/logs/clear":
             self._send(200, {"ok": True})
@@ -190,7 +245,8 @@ def fake_bridge(tmp_path, monkeypatch):
     monkeypatch.setenv("MW_RUNTIME_DIR", str(tmp_path / "rt_iso"))
     srv = HTTPServer(("127.0.0.1", 0), _FakeBridge)
     _FakeBridge.seen = []
-    _FakeBridge.state.update({"reachable": True, "lua_state": True, "stdlib": True})
+    _FakeBridge.state.update({"reachable": True, "lua_state": True, "stdlib": True, "features": {},
+                              "config_posts": []})
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     cfg = {"port": srv.server_address[1], "token": _FakeBridge.token}
@@ -590,11 +646,13 @@ def test_server_mw_ping_and_lua_run_timeout_wiring(monkeypatch):
     assert seen == [("mw_ping", "ping", 10000)]
 
     lua_calls = []
-    monkeypatch.setattr(nb, "try_lua", lambda code, timeout_ms=5000: (
-        lua_calls.append((code, timeout_ms)), {"ok": True, "results": [1], "via": "native_bridge"})[1])
+    monkeypatch.setattr(nb, "try_lua", lambda code, timeout_ms=5000, detail=None: (
+        lua_calls.append((code, timeout_ms, detail)), {"ok": True, "results": [1], "via": "native_bridge"})[1])
     r = server.mw_lua_run("return 1", confirm=True, timeout_ms=4321)
-    assert lua_calls == [("return 1", 4321)]
+    assert lua_calls == [("return 1", 4321, None)]
     assert r.structuredContent["via"] == "native_bridge"
+    r2 = server.mw_lua_run("return 2", confirm=True, detail="full")
+    assert lua_calls[-1] == ("return 2", 5000, "full")
 
 
 def test_portable_mirror_isolation_and_pid_access_denied(tmp_path, monkeypatch):
@@ -639,3 +697,119 @@ def test_place_and_remove_box_truncation_flags(monkeypatch):
     assert rm["ok"] and rm["total"] == 10 and rm["requested_total"] == 125 and rm["truncated"] is True
     pr2 = native_ops.place_blocks(box={"x1": 1, "y1": 1, "z1": 1, "x2": 2, "y2": 2, "z2": 2})
     assert pr2["requested_total"] == 8 and pr2["truncated"] is False
+
+
+def test_feature_switches_get_set_and_guard(fake_bridge):
+    # GET /config: live map + always-on diagnostics
+    cfg = nb.bridge_config()
+    assert cfg["ok"] is True and "features" in cfg and cfg.get("always_on") == ["/health", "/state", "/capabilities"]
+    # disable the lua group -> /lua is guarded with feature_disabled (HTTP 403)
+    res = nb.bridge_config_set({"lua": False})
+    assert res["ok"] is True and res["features"]["lua"] is False
+    out = nb.lua("return 1")
+    assert out["ok"] is False and "feature_disabled" in str(out.get("error")) and out["stage"] == "transport"
+    # other groups are unaffected (health stays reachable, /config itself works)
+    assert nb.health()["reachable"] is True
+    assert nb.bridge_config()["features"]["lua"] is False
+    # re-enable -> lua works again
+    res2 = nb.bridge_config_set({"lua": True})
+    assert res2["features"]["lua"] is True
+    assert nb.lua("return 1")["ok"] is True
+    # unknown feature name is rejected client-side without touching the bridge
+    with pytest.raises(nb.NativeBridgeError) as ei:
+        nb.bridge_config_set({"nope": False})
+    assert ei.value.code == "BAD_REQUEST"
+    assert _FakeBridge.state["config_posts"][-1] == {"lua": True}  # invalid call never posted
+
+
+def test_lua_detail_param_passthrough(fake_bridge):
+    nb.lua("return 1", detail="full")
+    assert _FakeBridge.seen[-1].get("detail") == "full"
+    nb.lua("return 1")
+    assert "detail" not in _FakeBridge.seen[-1]
+
+
+def test_mw_lua_run_fallback_disabled_env(fake_bridge, monkeypatch):
+    import os
+    from minworld_mcp import server
+    monkeypatch.setenv("MW_7800_FALLBACK", "0")
+    assert server._allow_7800_fallback() is False
+    # bridge rejects /lua (feature off) -> no 7800 fallback, structured native-unavailable error
+    nb.bridge_config_set({"lua": False})
+    r = server.mw_lua_run("return 1", confirm=True)
+    data = r.structuredContent
+    assert data["ok"] is False and data["error"]["code"] == "NATIVE_BRIDGE_UNAVAILABLE"
+    assert data["error"]["retryable"] is True
+    monkeypatch.setenv("MW_7800_FALLBACK", "1")
+    assert server._allow_7800_fallback() is True
+
+
+def test_mw_native_config_tool_offline(tmp_path, monkeypatch):
+    from minworld_mcp import server
+    monkeypatch.setenv("MW_RUNTIME_DIR", str(tmp_path / "cfg_iso"))
+    monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(nb, "_portable_bridge_config_path", lambda: tmp_path / "no_mirror.json")
+    nb._STATE_OK_CACHE["cfg"] = None
+    r = server.mw_native_config(action="get")
+    data = r.structuredContent
+    assert data["ok"] is False and data["offline"] is True
+    assert data["error"]["code"] == "NO_BRIDGE_CONFIG" and data["error"]["retryable"] is True
+    nb._STATE_OK_CACHE["cfg"] = None
+
+
+def test_feature_switches_get_set_and_guard(fake_bridge):
+    # GET /config: live map + always-on diagnostics
+    cfg = nb.bridge_config()
+    assert cfg["ok"] is True and "features" in cfg and cfg.get("always_on") == ["/health", "/state", "/capabilities"]
+    # disable the lua group -> /lua is guarded with feature_disabled (HTTP 403)
+    res = nb.bridge_config_set({"lua": False})
+    assert res["ok"] is True and res["features"]["lua"] is False
+    out = nb.lua("return 1")
+    assert out["ok"] is False and "feature_disabled" in str(out.get("error")) and out["stage"] == "transport"
+    # other groups are unaffected (health stays reachable, /config itself works)
+    assert nb.health()["reachable"] is True
+    assert nb.bridge_config()["features"]["lua"] is False
+    # re-enable -> lua works again
+    res2 = nb.bridge_config_set({"lua": True})
+    assert res2["features"]["lua"] is True
+    assert nb.lua("return 1")["ok"] is True
+    # unknown feature name is rejected client-side without touching the bridge
+    with pytest.raises(nb.NativeBridgeError) as ei:
+        nb.bridge_config_set({"nope": False})
+    assert ei.value.code == "BAD_REQUEST"
+    assert _FakeBridge.state["config_posts"][-1] == {"lua": True}  # invalid call never posted
+
+
+def test_lua_detail_param_passthrough(fake_bridge):
+    nb.lua("return 1", detail="full")
+    assert _FakeBridge.seen[-1].get("detail") == "full"
+    nb.lua("return 1")
+    assert "detail" not in _FakeBridge.seen[-1]
+
+
+def test_mw_lua_run_fallback_disabled_env(fake_bridge, monkeypatch):
+    import os
+    from minworld_mcp import server
+    monkeypatch.setenv("MW_7800_FALLBACK", "0")
+    assert server._allow_7800_fallback() is False
+    # bridge rejects /lua (feature off) -> no 7800 fallback, structured native-unavailable error
+    nb.bridge_config_set({"lua": False})
+    r = server.mw_lua_run("return 1", confirm=True)
+    data = r.structuredContent
+    assert data["ok"] is False and data["error"]["code"] == "NATIVE_BRIDGE_UNAVAILABLE"
+    assert data["error"]["retryable"] is True
+    monkeypatch.setenv("MW_7800_FALLBACK", "1")
+    assert server._allow_7800_fallback() is True
+
+
+def test_mw_native_config_tool_offline(tmp_path, monkeypatch):
+    from minworld_mcp import server
+    monkeypatch.setenv("MW_RUNTIME_DIR", str(tmp_path / "cfg_iso"))
+    monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(nb, "_portable_bridge_config_path", lambda: tmp_path / "no_mirror.json")
+    nb._STATE_OK_CACHE["cfg"] = None
+    r = server.mw_native_config(action="get")
+    data = r.structuredContent
+    assert data["ok"] is False and data["offline"] is True
+    assert data["error"]["code"] == "NO_BRIDGE_CONFIG" and data["error"]["retryable"] is True
+    nb._STATE_OK_CACHE["cfg"] = None

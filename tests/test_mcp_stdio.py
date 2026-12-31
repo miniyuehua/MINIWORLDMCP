@@ -22,7 +22,7 @@ EXPECTED_TOOLS = {
     "mw_lua_exec", "mw_lua_run", "mw_mcp_audit_log", "mw_model_attach", "mw_model_discover_candidates",
     "mw_model_import_auto", "mw_model_play_anim", "mw_model_prepare_package", "mw_model_recover",
     "mw_model_remove_part", "mw_model_set", "mw_native_api", "mw_native_batch", "mw_native_capabilities",
-    "mw_native_clear_logs", "mw_native_inject", "mw_native_log_event", "mw_native_logs", "mw_native_lua",
+    "mw_native_config", "mw_native_clear_logs", "mw_native_inject", "mw_native_log_event", "mw_native_logs", "mw_native_lua",
     "mw_native_modules", "mw_native_session", "mw_native_status", "mw_native_stream", "mw_native_wait",
     "mw_native_watch", "mw_notify", "mw_official_mcp_call", "mw_official_mcp_status", "mw_official_tool",
     "mw_open_map", "mw_ping", "mw_player_get_pos", "mw_player_teleport", "mw_probe_environment",
@@ -54,7 +54,7 @@ async def _run_client_test(tmp_dir: Path):
 
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
-            assert len(names) == 75
+            assert len(names) == 76
             assert names == EXPECTED_TOOLS, f"tool set mismatch: extra={names - EXPECTED_TOOLS}, missing={EXPECTED_TOOLS - names}"
             assert not (names & REMOVED_FILE_BRIDGE_TOOLS)
             # 校验所有工具都声明了 MCP 行为注解
@@ -84,6 +84,13 @@ async def _run_client_test(tmp_dir: Path):
             # 2c. 移除死路后的离线 FGUI 探测：同样结构化 offline 返回而非异常崩溃
             r2c = await session.call_tool("mw_fgui_probe", {})
             assert not r2c.isError and r2c.structuredContent.get("offline") is True
+
+            # 2d. 功能开关：离线 get 结构化返回；set 传未知功能名被立即拒绝（不触桥）
+            r2d = await session.call_tool("mw_native_config", {"action": "get"})
+            assert not r2d.isError
+            assert r2d.structuredContent.get("offline") is True and "127.0.0.1:7801" in r2d.content[0].text
+            r2e = await session.call_tool("mw_native_config", {"action": "set", "features": {"nope": False}})
+            assert not r2e.isError and r2e.structuredContent["error"]["code"] == "BAD_REQUEST"
 
             # 3. 列出桌面窗口工具可用
             r4 = await session.call_tool("mw_ui_list_windows", {})
