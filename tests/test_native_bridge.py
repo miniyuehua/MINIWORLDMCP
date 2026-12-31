@@ -135,9 +135,35 @@ class _FakeBridge(BaseHTTPRequestHandler):
             elif "__MW.dispatch" in code:
                 if not type(self).state["stdlib"]:
                     self._send(200, {"ok": True, "count": 1, "results": ["__MW_LIB_MISSING__"]})
-                elif "place_batch" in code:
+                elif "block_get" in code:
                     self._send(200, {"ok": True, "count": 1,
-                                     "results": [{"success": True, "done": code.count('["x"]='), "failed": 0}]})
+                                     "results": [{"success": True, "x": 1, "y": 60, "z": 2,
+                                                  "blockid": 0, "dir": 0, "data": 0}]})
+                elif "block_remove" in code:
+                    n = code.count('["x"]=')
+                    if type(self).state.get("remove_error"):
+                        self._send(200, {"ok": True, "count": 1,
+                                         "results": [{"success": False, "error": "UGC Block service not found"}]})
+                    else:
+                        self._send(200, {"ok": True, "count": 1,
+                                         "results": [{"success": True, "done": n, "failed": 0,
+                                                      "verified": n, "mismatch": 0, "recolored": 0}]})
+                elif "place_batch" in code:
+                    n = code.count('["x"]=')
+                    mis = int(type(self).state.get("place_mismatch") or 0)
+                    if type(self).state.get("place_error"):
+                        self._send(200, {"ok": True, "count": 1,
+                                         "results": [{"success": False, "error": "UGC Block service not found"}]})
+                    elif mis:
+                        got = [{"x": i, "y": 0, "z": 0, "want": 605, "got": 610} for i in range(min(mis, 8))]
+                        self._send(200, {"ok": True, "count": 1,
+                                         "results": [{"success": False, "done": n, "failed": 0,
+                                                      "verified": n - mis, "mismatch": mis, "recolored": 0,
+                                                      "mismatches": got}]})
+                    else:
+                        self._send(200, {"ok": True, "count": 1,
+                                         "results": [{"success": True, "done": n, "failed": 0,
+                                                      "verified": n, "mismatch": 0, "recolored": n}]})
                 elif "list_maps" in code:
                     self._send(200, {"ok": True, "count": 1,
                                      "results": [{"success": True, "count": 1, "cur_world": 0,
@@ -384,6 +410,44 @@ def test_place_blocks_chunks_and_job_status(fake_bridge):
     st = native_ops.job_status(res["job_id"])
     assert st["ok"] and st["found"] is True and st["finished"] is True and st["done"] == 45
     assert native_ops.job_status("nope")["found"] is False
+
+
+def test_block_get_remove_and_verified_place(fake_bridge):
+    native_ops.ensure_stdlib()
+    g = native_ops.block_get(1, 60, 2)
+    assert g["ok"] is True and g["blockid"] == 0 and g["dir"] == 0 and g["via"] == "native_bridge"
+    rm = native_ops.block_remove(blocks=[{"x": 1, "y": 60, "z": 2}, {"x": 2, "y": 60, "z": 2}])
+    assert rm["ok"] and rm["done"] == 2 and rm["verified"] == 2 and rm["mismatch"] == 0
+    assert native_ops.block_remove(blocks=[])["ok"] is False
+    res = native_ops.place_blocks(blocks=[{"x": 1, "y": 60, "z": 2}], mode="replace", verify=True)
+    assert res["ok"] and res["verified"] == 1 and res["mismatch"] == 0
+
+
+def test_place_mismatch_is_not_counted_as_op_failure(fake_bridge):
+    native_ops.ensure_stdlib()
+    try:
+        _FakeBridge.state["place_mismatch"] = 2
+        res = native_ops.place_blocks(blocks=[{"x": i, "y": 0, "z": 0} for i in range(4)], verify=True)
+        assert res["ok"] is False and res["success"] is False
+        assert res["done"] == 4 and res["failed"] == 0
+        assert res["verified"] == 2 and res["mismatch"] == 2
+        assert res["mismatches"] and res["mismatches"][0]["got"] == 610
+        _FakeBridge.state.pop("place_mismatch", None)
+
+        _FakeBridge.state["place_error"] = True
+        err = native_ops.place_blocks(blocks=[{"x": 0, "y": 0, "z": 0}])
+        assert err["ok"] is False and err["failed"] == 1 and err["done"] == 0
+        assert "Block service" in (err["first_error"] or "")
+        _FakeBridge.state.pop("place_error", None)
+
+        _FakeBridge.state["remove_error"] = True
+        rerr = native_ops.block_remove(blocks=[{"x": 0, "y": 0, "z": 0}])
+        assert rerr["ok"] is False and rerr["failed"] == 1
+        assert "Block service" in (rerr["first_error"] or "")
+        _FakeBridge.state.pop("remove_error", None)
+    finally:
+        for k in ("place_mismatch", "place_error", "remove_error"):
+            _FakeBridge.state.pop(k, None)
 
 
 def test_native_ops_missing_bridge_is_unavailable(tmp_path, monkeypatch):

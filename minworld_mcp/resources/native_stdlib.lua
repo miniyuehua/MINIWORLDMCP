@@ -9,7 +9,7 @@
 
 __MW = {}
 local M = __MW
-M.version = "1.1"
+M.version = "1.3"
 M.ops = {}
 local ops = M.ops
 
@@ -130,28 +130,130 @@ function ops.notify(p)
     return { success = ok, msg = msg }
 end
 
-function ops.place_batch(p)
-    local blocks = p.blocks
+-- ---------------------------------------------------------------------------
+-- blocks (Official UGC3.0 framework service; block coordinates are integers:
+--   x = east(+)/west(-), y = up(+), z = south(+)/north(-); FaceDir: 0 west, 1 east,
+--   2 south, 3 north, 4 down, 5 up; color = 0xRRGGBB for color blocks, -1 = default)
+-- The engine Lua state exposes the UGC framework modules through package.loaded;
+-- the global `Block` table only exists inside the sandbox script environment.
+-- ---------------------------------------------------------------------------
+local function block_service()
+    local pl = package and package.loaded
+    if type(pl) == "table" then
+        local m = pl["luascript.ugc.framework.services.Block"]
+        if type(m) == "table" and type(m.PlaceBlock) == "function" then return m end
+    end
+    if type(Block) == "table" and type(Block.PlaceBlock) == "function" then return Block end
+    return nil
+end
+
+local function block_xyz(b)
+    return math.floor(tonumber(b.x) or 0), math.floor(tonumber(b.y) or 0), math.floor(tonumber(b.z) or 0)
+end
+
+local function block_id(v)
+    local n = tonumber(v)
+    if n then return n end
+    return v
+end
+
+function ops.block_get(p)
+    local svc = block_service()
+    if not svc then return { success = false, error = "UGC Block service not found (luascript.ugc.framework.services.Block)" } end
+    local x, y, z = block_xyz(p)
+    local ok, id = pcall(function() return svc:GetBlockID(x, y, z) end)
+    if not ok then return { success = false, error = tostring(id) } end
+    local out = { success = true, x = x, y = y, z = z, blockid = id }
+    local okd, dir = pcall(function() return svc:GetBlockDir(x, y, z) end)
+    if okd and dir ~= nil then out.dir = dir end
+    local okdata, data = pcall(function() return svc:GetBlockData(x, y, z) end)
+    if okdata and data ~= nil then out.data = data end
+    return out
+end
+
+local function block_apply(blocks, defs, mode, do_verify, world_id, drop)
+    local svc = block_service()
+    if not svc then return { success = false, error = "UGC Block service not found (luascript.ugc.framework.services.Block)" } end
     if type(blocks) ~= "table" then return { success = false, error = "blocks must be a list" } end
-    local defBlock = p.blockid or 605
-    local defFace = p.face or 0
-    local defColor = p.color or -1
-    local worldId = p.world_id
-    local done, failed, first_error = 0, 0, nil
+    local done, failed, verified, mismatch, recolored = 0, 0, 0, 0, 0
+    local first_error, mismatches = nil, {}
     for _, b in ipairs(blocks) do
-        local ok, ret = pcall(function()
-            return Block:PlaceBlock(b.blockid or defBlock, b.x, b.y, b.z, b.face or defFace, b.color or defColor, worldId, false)
-        end)
+        local x, y, z = block_xyz(b)
+        local want = block_id(b.blockid or defs.blockid or 605)
+        local face = b.face or defs.face or 0
+        local color = b.color
+        if color == nil then color = defs.color end
+        if color == nil then color = -1 end
+        -- Colored placement (color block 605 + 0xRRGGBB) is quantized by the engine to a
+        -- pre-dyed block id (red -> 610, black -> 602, yellow -> 613, ...), so a read-back id
+        -- will not equal the requested id. For tinted writes we accept any non-air block that
+        -- differs from what was in the cell before.
+        local tinted = mode ~= "remove" and color ~= -1
+        local before
+        if do_verify and tinted then
+            local bok, bid = pcall(function() return svc:GetBlockID(x, y, z) end)
+            if bok then before = bid end
+        end
+        local ok, ret
+        if mode == "remove" then
+            ok, ret = pcall(function()
+                if world_id ~= nil then return svc:DestroyBlock(x, y, z, drop, world_id, false) end
+                return svc:DestroyBlock(x, y, z, drop)
+            end)
+        elseif mode == "replace" then
+            ok, ret = pcall(function()
+                if world_id ~= nil then return svc:ReplaceBlock(want, x, y, z, face, color, world_id, false) end
+                return svc:ReplaceBlock(want, x, y, z, face, color)
+            end)
+        else
+            ok, ret = pcall(function()
+                if world_id ~= nil then return svc:PlaceBlock(want, x, y, z, face, color, world_id, false) end
+                return svc:PlaceBlock(want, x, y, z, face, color)
+            end)
+        end
         if ok and ret ~= false then
             done = done + 1
+            if do_verify then
+                local vok, cur = pcall(function() return svc:GetBlockID(x, y, z) end)
+                local expect = mode == "remove" and 0 or want
+                local matched = vok and cur == expect
+                if not matched and tinted and vok and cur ~= nil and cur ~= 0 and cur ~= before then
+                    matched = true
+                    recolored = recolored + 1
+                end
+                if matched then
+                    verified = verified + 1
+                else
+                    mismatch = mismatch + 1
+                    if #mismatches < 8 then
+                        table.insert(mismatches, { x = x, y = y, z = z, want = expect, got = vok and cur or nil })
+                    end
+                end
+            end
         else
             failed = failed + 1
             if not first_error then
-                first_error = ok and "PlaceBlock returned false" or tostring(ret)
+                local label = mode == "remove" and "DestroyBlock" or (mode == "replace" and "ReplaceBlock" or "PlaceBlock")
+                first_error = ok and (label .. " returned false") or tostring(ret)
             end
         end
     end
-    return { success = done > 0 or failed == 0, done = done, failed = failed, first_error = first_error }
+    local out = {
+        success = failed == 0 and mismatch == 0,
+        done = done, failed = failed, verified = verified, mismatch = mismatch,
+        recolored = recolored, first_error = first_error,
+    }
+    if #mismatches > 0 then out.mismatches = mismatches end
+    return out
+end
+
+function ops.place_batch(p)
+    return block_apply(p.blocks, { blockid = p.blockid or 605, face = p.face or 0, color = p.color },
+        p.mode or "place", p.verify ~= false, p.world_id, false)
+end
+
+function ops.block_remove(p)
+    return block_apply(p.blocks, {}, "remove", p.verify ~= false, p.world_id, p.drop == true)
 end
 
 -- ---------------------------------------------------------------------------

@@ -36,7 +36,7 @@ async def _run_client_test(tmp_dir: Path):
                 "mw_model_prepare_package", "mw_model_import_auto", "mw_model_set",
                 "mw_model_attach", "mw_model_play_anim", "mw_item_add_part",
                 "mw_ui_screenshot", "mw_ui_click", "mw_ui_fill_file_dialog",
-                "mw_block_place_blocks", "mw_spawn_prefab", "mw_save_import_profile",
+                "mw_block_place_blocks", "mw_block_get", "mw_block_remove_blocks", "mw_spawn_prefab", "mw_save_import_profile",
                 "mw_fgui_probe", "mw_fgui_find", "mw_fgui_act", "mw_ui_coord_convert",
                 "mw_ui_shot", "mw_world_coords", "mw_axis_marker", "mw_official_tool",
                 "mw_game_status", "mw_game_launch", "mw_input_helper", "mw_editor_live_view",

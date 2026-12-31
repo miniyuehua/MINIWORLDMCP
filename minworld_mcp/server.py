@@ -371,20 +371,59 @@ def mw_spawn_prefab(
 def mw_block_place_blocks(
     blocks: list[dict[str, Any]] | None = None, box: dict[str, int] | None = None,
     blockid: int | str = 605, color: int | None = None, face: int = 0, batch_per_tick: int = 150,
+    mode: str = "place", verify: bool = True,
 ) -> Any:
-    """分帧放置方块（block 整数格坐标空间；color 为 0xRRGGBB 整数）。原生桥在线时按批走原生通道并返回 job_id（用 mw_job_status 查询进度）；离线时回退旧 FileBridge。"""
+    """按官方方块坐标（整数格：x 东+西-，y 上+，z 南+北-）批量放置/替换方块，原生桥在线时直接写入并回读校验。
+
+    blocks: [{x,y,z,blockid?,face?,color?}] 或 box:{x1,x2,y1,y2,z1,z2,blockid?}；
+    blockid 例如 1=基岩、605=颜色方块（color 用 0xRRGGBB 整数，默认 -1）；face 朝向 FaceDir：0 西 1 东 2 南 3 北 4 下 5 上；
+    mode="place"(默认) 调用官方 Block:PlaceBlock，mode="replace" 调用 Block:ReplaceBlock；
+    verify=true（默认）逐格用 Block:GetBlockID 回读比对，返回 verified/mismatch/recolored 计数（闭环校验）。
+    注意：带 color 的颜色方块（605）会被引擎量化成预染色方块 id（红→610、黑→602、黄→613…），
+    因此带色写入以“该格非空且与放置前不同”判定成功并计入 recolored，实际 id 可用 mw_block_get 读回。"""
     started = time.monotonic()
     try:
         res = native_ops.place_blocks(blocks=blocks, box=box, blockid=blockid, color=color, face=face,
-                                      batch_per_tick=batch_per_tick)
+                                      batch_per_tick=batch_per_tick, mode=mode, verify=verify)
         res.setdefault("via", "native_bridge")
         return _respond("mw_block_place_blocks", res, started=started)
-    except native_ops.NativeBridgeUnavailable:
-        pass
-    return _call_bridge("mw_block_place_blocks", "place_blocks", {
-        "blocks": blocks, "box": box, "blockid": blockid, "color": color,
-        "face": face, "batch_per_tick": batch_per_tick,
-    }, timeout=25)
+    except native_ops.NativeBridgeUnavailable as e:
+        return _respond("mw_block_place_blocks", {
+            "ok": False, "success": False, "offline": True,
+            "error": _err("NATIVE_BRIDGE_UNAVAILABLE", f"方块读写走原生注入桥（官方 UGC Block 服务只在游戏进程内可取）：{e}；"
+                          "请先 mw_native_status / mw_native_inject。文件桥在 UGC3.0 沙盒不可用，已不再回退。",
+                          retryable=False),
+        }, started=started)
+
+
+@mcp.tool(annotations=RO)
+def mw_block_get(x: int, y: int, z: int) -> Any:
+    """读取指定整数格坐标 (x,y,z) 的方块：返回 blockid（0=空气）与 dir（FaceDir）/data（可选）。"""
+    return _safe_call("mw_block_get", native_ops.block_get, x, y, z)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def mw_block_remove_blocks(
+    blocks: list[dict[str, Any]] | None = None, box: dict[str, int] | None = None,
+    drop: bool = False, verify: bool = True, confirm: bool = False,
+) -> Any:
+    """删除方块（官方 Block:DestroyBlock）：blocks=[{x,y,z}] 或 box；drop=是否掉落物品；verify=true 回读确认变为空气。破坏性操作，需 confirm=true。"""
+    if not confirm:
+        return _respond("mw_block_remove_blocks", {
+            "ok": False, "success": False,
+            "error": _err("CONFIRM_REQUIRED", "mw_block_remove_blocks 会删除世界上的方块，请传 confirm=true 确认", retryable=False),
+        })
+    started = time.monotonic()
+    try:
+        res = native_ops.block_remove(blocks=blocks, box=box, drop=drop, verify=verify)
+        res.setdefault("via", "native_bridge")
+        return _respond("mw_block_remove_blocks", res, started=started)
+    except native_ops.NativeBridgeUnavailable as e:
+        return _respond("mw_block_remove_blocks", {
+            "ok": False, "success": False, "offline": True,
+            "error": _err("NATIVE_BRIDGE_UNAVAILABLE", f"原生注入桥不可达：{e}", retryable=False),
+        }, started=started)
+
 
 
 @mcp.tool(annotations=RO)

@@ -35,7 +35,7 @@
 ├── server.py                              # 兼容入口（等价于 python -m minworld_mcp，支持 --transport）
 ├── minworld_mcp/
 │   ├── __main__.py                        # python -m minworld_mcp 入口
-│   ├── server.py                          # FastMCP 定义：79 个工具 + ToolAnnotations + 审计 + HTTP 鉴权
+│   ├── server.py                          # FastMCP 定义：81 个工具 + ToolAnnotations + 审计 + HTTP 鉴权
 │   ├── config.py                          # 可移植路径解析（MW_RUNTIME_DIR / MW_MCP_ROOT / 环境变量优先）+ 配置校验
 │   ├── launchers.py                       # 便携 .bat 启动器生成（仓库内用 tools/，pip 安装后生成到 <runtime>/tools）
 │   ├── bridge.py                          # 文件桥：beacon 自定位、心跳联动、deadline_ms、原子写与重试
@@ -68,7 +68,7 @@
 │   ├── io_channel_feasibility.md          # mod 机制与高效 IO 通道可行性调研（实测）
 │   ├── 7800_io_bridge.md                  # 7800 高层 IO 架构、与 MiniMCP 的对比、运行时读回边界
 │   └── native_bridge.md                   # 原生桥：DLL 注入链、线程劫持执行、配置发现、安全边界与 UAC 流程
-└── tests/                                 # 79 项自动化测试（含可移植性守卫）
+└── tests/                                 # 81 项自动化测试（含可移植性守卫）
 ```
 
 `runtime/` 存放桥文件、截图、脚本组件 ID 缓存、标定配置与 `logs/audit.jsonl`（已被 `.gitignore` 忽略，不入库）。默认位于仓库根目录；pip 安装后默认落在 `%LOCALAPPDATA%\MiniWorldMCP\runtime`（或 `~/.local/share/MiniWorldMCP/runtime`），可用 `MW_RUNTIME_DIR` 覆盖。
@@ -296,6 +296,8 @@ Lua 桥内部也有一个 `mw_official_tool` 工具：那是在 Lua 运行时内
 | `screen_px` | Windows 屏幕物理像素（主屏左上角为原点） | `mw_ui_coord_convert` |
 | `world` / `block` | 三维世界连续浮点坐标（Y 向上脚底基准）与整数方块格（格中心 `bx+0.5`） | `mw_world_coords` / `mw_block_place_blocks` / `mw_axis_marker` |
 
+**方块三维读写闭环**（官方 Block 服务，真机验证）：方块坐标为整数格 `(x, y, z)`（`x` 东+/西-，`y` 上+，`z` 南+/北-），`face` 为 FaceDir（`0 西 1 东 2 南 3 北 4 下 5 上`），`color` 为 `0xRRGGBB`（默认 `-1`，仅颜色方块 605 生效）。编辑态主 Lua 状态没有全局 `Block`（只存在于沙盒脚本环境），`World` 也只是未绑定实例的类表；官方服务位于 `package.loaded["luascript.ugc.framework.services.Block"]`（`PlaceBlock / ReplaceBlock / DestroyBlock / GetBlockID / GetBlockDir / GetBlockData`）。`mw_block_place_blocks` 写入并逐格回读校验（`verify=true` → `verified/mismatch/recolored`），`mw_block_get` 读回单格，`mw_block_remove_blocks`（`confirm=true`）删除并回读为空气；三者均不再回退文件桥。带色方块会被引擎量化为预染色 id（如 `605 + 0xFF0000 → 610`），`recolored` 计数表示按「非空且与放置前不同」判定通过。
+
 - **FGUI 内部点击**：`simulateClick` 在引擎内部派发事件，**绕过 UIPI 且不移动真实鼠标**；引用按 `path` 动态解析核对名称防悬空指针（过期返回 `STALE_REF`）；敏感词按钮需 `confirm=true`。
 - **DPI V2 物理像素**：`get_client_geometry` / `screenshot_game` / `click_at` 每次都在 `thread_dpi_v2()` 内执行；`click_at` 用 `SetCursorPos` + `mouse_event` 并回读 `GetCursorPos`，`strict=True` 时若发现被 UIPI 拦截直接报错而不盲点。
 - **窗口最小化**：`Alt+Tab` 系统切换器可由普通权限进程恢复高权限最小化窗口（`launcher.restore_game_window` 与 `winops.alt_tab_to_window`）。
@@ -316,16 +318,16 @@ Lua 桥内部也有一个 `mw_official_tool` 工具：那是在 Lua 运行时内
 
 ## 7. 结果契约、权限与安全规则
 
-- 全部 **79 个工具**声明 `ToolAnnotations`；权威数据在 `structuredContent`，超长文本自动转摘要。
+- 全部 **81 个工具**声明 `ToolAnnotations`；权威数据在 `structuredContent`，超长文本自动转摘要。
 - 业务失败 `isError=false` + `error{code,message,outcome,retryable}`；`TIMEOUT` 为 `isError=true, outcome="unknown", retryable=false`。
-- `confirm=true` 守卫：`mw_lua_exec`、`mw_lua_run`、`mw_native_lua`、`mw_native_session`、`mw_native_batch`、`mw_native_wait`、`mw_native_watch(action=add)`、`mw_open_map`、`mw_7800_node(action=remove)`、`mw_7800_component(action=remove)`、`mw_7800_ui(action=remove)`、`mw_model_recover`、FGUI 敏感按钮、内置 MCP 删除类工具。
+- `confirm=true` 守卫：`mw_lua_exec`、`mw_lua_run`、`mw_native_lua`、`mw_native_session`、`mw_native_batch`、`mw_native_wait`、`mw_native_watch(action=add)`、`mw_open_map`、`mw_block_remove_blocks`、`mw_7800_node(action=remove)`、`mw_7800_component(action=remove)`、`mw_7800_ui(action=remove)`、`mw_model_recover`、FGUI 敏感按钮、内置 MCP 删除类工具。
 - `mw_update_config` 白名单键：`bridge_dir`、`poll_interval`、`command_timeout`、`batch_per_tick`、`window_title`、`window_process_names`、`game_data_dir`、`game_install_dir`、`profile_path`、`http_token`、`audit_log`、`result_summary_chars`、`script_recipe_path`、`input_helper_idle_timeout`、`official_mcp_url`、`official_owid`；环境变量（`MW_*`，见 §1 表）始终优先于磁盘 `runtime/config.json`。
 - 审计日志：`runtime/logs/audit.jsonl`（`audit_log=false` 可关）；失败调用自动记录 `detail.error_code`，可用 `mw_mcp_audit_log(tool=..., only_failed=True)` 查询；游戏侧操作时间线用 `mw_native_logs` / `mw_native_log_event`。
 - 游戏内嵌编辑器实时背景图：`mw_editor_live_view` 读取 `<游戏数据目录>/data/ugc/ScriptEditor/WebViewBG.png`（即使主窗口最小化也能查看脚本编辑器背景帧，附 `age_seconds` 新鲜度）。
 
 ---
 
-## 8. 全部 79 个 MCP 工具分类速查
+## 8. 全部 81 个 MCP 工具分类速查
 
 - **桥接与环境（7）**：`mw_bridge_status`、`mw_bridge_get_script`、`mw_ping`、`mw_lua_exec`、`mw_lua_run`、`mw_probe_environment`、`mw_probe_lua_import_bindings`
 - **游戏拉起与 Lua 桥自动安装（8）**：`mw_game_status`、`mw_game_launch`、`mw_input_helper`、`mw_editor_live_view`、`mw_script_recipe`、`mw_script_auto_install`、`mw_script_inject_official`、`mw_official_mcp_status`
@@ -334,12 +336,12 @@ Lua 桥内部也有一个 `mw_official_tool` 工具：那是在 Lua 运行时内
 - **原生注入桥 · 状态流 · 地图（18，主 IO 通道）**：`mw_native_status`、`mw_native_inject`、`mw_native_modules`、`mw_native_lua`、`mw_native_capabilities`、`mw_native_session`、`mw_native_batch`、`mw_native_logs`、`mw_native_clear_logs`、`mw_native_log_event`、`mw_native_api`、`mw_native_stream`、`mw_native_watch`、`mw_native_wait`、`mw_local_maps`、`mw_open_map`、`mw_game_state`、`mw_mcp_audit_log`
 - **FGUI 引擎内 UI（5）**：`mw_fgui_probe`、`mw_fgui_snapshot`、`mw_fgui_find`、`mw_fgui_hit`、`mw_fgui_act`
 - **视觉与坐标转换（4）**：`mw_ui_screenshot`、`mw_ui_shot`、`mw_ui_coord_convert`、`mw_world_to_screen`
-- **三维坐标与建造（7）**：`mw_player_get_pos`、`mw_player_teleport`、`mw_spawn_prefab`、`mw_block_place_blocks`、`mw_job_status`、`mw_world_coords`、`mw_axis_marker`
+- **三维坐标与建造（9）**：`mw_player_get_pos`、`mw_player_teleport`、`mw_spawn_prefab`、`mw_block_place_blocks`（官方 Block 服务写入 + GetBlockID 回读校验，支持 color/face/mode=place|replace）、`mw_block_get`（读回单格 blockid/dir/data）、`mw_block_remove_blocks`（DestroyBlock 删除，需 confirm=true）、`mw_job_status`、`mw_world_coords`、`mw_axis_marker`
 - **模型与道具（7）**：`mw_model_set`、`mw_model_recover`、`mw_model_attach`、`mw_model_remove_part`、`mw_model_play_anim`、`mw_item_add_part`、`mw_item_del_part`
 - **外部模型导入与 Lua 官方模块（5）**：`mw_model_prepare_package`、`mw_model_import_auto`、`mw_model_discover_candidates`、`mw_save_import_profile`、`mw_official_tool`
 - **Win32 交互与配置（8）**：`mw_ui_click`、`mw_ui_hotkey`、`mw_ui_type_text`、`mw_ui_fill_file_dialog`、`mw_ui_list_windows`、`mw_notify`、`mw_get_config`、`mw_update_config`
 
-（合计：7 + 8 + 1 + 9 + 18 + 5 + 4 + 7 + 7 + 5 + 8 = **79**。）
+（合计：7 + 8 + 1 + 9 + 18 + 5 + 4 + 9 + 7 + 5 + 8 = **81**。）
 
 ---
 
@@ -350,11 +352,11 @@ cd <repo>
 .venv\Scripts\python.exe -m pytest tests -p no:faulthandler -v
 ```
 
-当前 **79 项测试全部通过**：
+当前 **81 项测试全部通过**：
 - Lua 5.1 / LuaJIT 2.1 双 VM 运行 `bridge.lua`（基础指令、分帧方块、沙盒路径重定向 beacon 自定位、FGUI 内部点击与 `STALE_REF`、坐标换算闭环、三维投影与轴标定、指令过期丢弃）；
-- 真实 MCP stdio 跨目录握手、79 个工具注解校验、`dry_run` 规划验证、MCP 侧审计日志查询；
+- 真实 MCP stdio 跨目录握手、81 个工具注解校验、`dry_run` 规划验证、MCP 侧审计日志查询；
 - 7800 高层 IO 编排（`tests/test_official_bridge.py`，17 项，假客户端离线验证）：状态与离线错误映射、工具错误分类、资源列表/脚本过滤、`init_session` 自动登录与 owid 推断（显式 `owid` 优先、瞬时失败重试、候选列表）、节点/组件/属性/变换、UI、蓝图、脚本写入时的语法校验与 `uiid` 复用、`lua_run` 仅提交不回读；
-- 原生桥离线验证（`tests/test_native_bridge.py`，30 项）：伪原生桥 HTTP 服务与 Token 鉴权、`try_lua` 在线优先/离线回退、助手缺失报错、操作白名单（含 `modules/reload/probe/hijack`）、ACE 占位返回值（`0xFFFFFFFF` / `0xDEADC0DE`）识别、非白名单 DLL 拒绝、便携配置镜像；v2 的 `capabilities`/`logs`/`api`/`batch`/`session/reset`/`log` 客户端、v2.1 状态流（`stream` 长轮询参数与游标、`watch` list/add/remove、`wait` 满足/超时/报错/空代码、`list_maps/enter_map/game_state` 分发）、`native_ops` 字面量编码、`ensure_stdlib` 缓存与丢失后自动重部署、`dispatch` 不可用抛出 `NativeBridgeUnavailable`、`place_blocks` 分块（20+20+5）与 `job_status`；
+- 原生桥离线验证（`tests/test_native_bridge.py`，32 项）：伪原生桥 HTTP 服务与 Token 鉴权、`try_lua` 在线优先/离线回退、助手缺失报错、操作白名单（含 `modules/reload/probe/hijack`）、ACE 占位返回值（`0xFFFFFFFF` / `0xDEADC0DE`）识别、非白名单 DLL 拒绝、便携配置镜像；v2 的 `capabilities`/`logs`/`api`/`batch`/`session/reset`/`log` 客户端、v2.1 状态流（`stream` 长轮询参数与游标、`watch` list/add/remove、`wait` 满足/超时/报错/空代码、`list_maps/enter_map/game_state` 分发）、`native_ops` 字面量编码、`ensure_stdlib` 缓存与丢失后自动重部署、`dispatch` 不可用抛出 `NativeBridgeUnavailable`、`place_blocks` 分块（20+20+5）与 `job_status`、`block_get`/`block_remove`/misplaced-mismatch 不被误记为整批失败；
 - 可移植性守卫（`tests/test_portability.py`，7 项）：资源全部位于包内（含 `native_stdlib.lua`）、DLL 导出 `MwBridgeHookProc` / `MwBridgeSetConfig`、随包源码/脚本无写死的本机路径、默认配置无硬编码安装目录、`.bat` 启动器便携生成、仓库外 cwd + 隔离 `MW_RUNTIME_DIR` 独立运行、模块入口与打包配置声明；
 - 坐标配方比例换算/参数校验/隔离读写、引导幂等性（已在线不触碰鼠标与进程）、优先官方无头注入分支；
 - 输入小助手真实本地 TCP 服务通信、错误 Token 拒绝、非白名单操作拒绝、干净关闭；

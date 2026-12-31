@@ -126,6 +126,11 @@ def _lua_literal(v: Any) -> str:
 
 
 # ---------------------------------------------------------------------------- dispatch
+def _is_op_error(res: dict[str, Any]) -> bool:
+    """True when an op failed as a whole (no per-cell summary table was produced)."""
+    return bool(res.get("error")) and res.get("done") is None and res.get("failed") is None
+
+
 def dispatch(op: str, params: dict[str, Any] | None = None, timeout_ms: int = 5000) -> dict[str, Any]:
     """Run one stdlib op in the bridge session. Raises NativeBridgeUnavailable when the bridge is down."""
     _require_lua_state()
@@ -158,8 +163,13 @@ def dispatch(op: str, params: dict[str, Any] | None = None, timeout_ms: int = 50
 # ---------------------------------------------------------------------------- block job (chunked)
 def place_blocks(blocks: list[dict[str, Any]] | None = None, box: dict[str, int] | None = None,
                  blockid: int | str = 605, color: int | None = None, face: int = 0,
-                 batch_per_tick: int = DEFAULT_BATCH, world_id: int | None = None) -> dict[str, Any]:
-    """Place blocks in chunks (one bridge round trip per chunk) and track progress as a job."""
+                 batch_per_tick: int = DEFAULT_BATCH, world_id: int | None = None,
+                 verify: bool = True, mode: str = "place") -> dict[str, Any]:
+    """Place blocks in chunks (one bridge round trip per chunk) and track progress as a job.
+
+    ``mode``: ``place`` (PlaceBlock) or ``replace`` (ReplaceBlock). ``verify`` reads each written
+    cell back with ``GetBlockID`` and reports ``verified`` / ``mismatch`` counts.
+    """
     _require_lua_state()
     items: list[dict[str, Any]] = []
     if blocks:
@@ -186,8 +196,10 @@ def place_blocks(blocks: list[dict[str, Any]] | None = None, box: dict[str, int]
     job_id = f"{int(time.time())}_{uuid.uuid4().hex[:6]}"
     job: dict[str, Any] = {
         "job_id": job_id, "total": len(items), "done": 0, "failed": 0,
-        "finished": False, "first_error": None, "created_ts": round(time.time(), 3),
+        "verified": 0, "mismatch": 0, "recolored": 0, "finished": False, "first_error": None,
+        "created_ts": round(time.time(), 3),
     }
+    mismatches: list[Any] = []
     with _JOB_LOCK:
         _JOBS[job_id] = job
         if len(_JOBS) > 64:
@@ -202,14 +214,23 @@ def place_blocks(blocks: list[dict[str, Any]] | None = None, box: dict[str, int]
             res = dispatch("place_batch", {
                 "blocks": part, "blockid": blockid, "face": face,
                 "color": color if color is not None else -1, "world_id": world_id,
+                "verify": bool(verify), "mode": mode or "place",
             }, timeout_ms=8000)
-            if res.get("ok") is False or res.get("success") is False:
+            if _is_op_error(res):
+                # Op-level failure (bridge/transport/Lua error or missing Block service) means no
+                # cell in this chunk was processed; per-cell counts below are only valid when the
+                # stdlib returned a summary table.
                 job["failed"] += len(part)
                 if first_error is None:
-                    first_error = str(res.get("error") or res.get("first_error") or "place failed")
+                    first_error = str(res.get("error") or "place failed")
             else:
                 job["done"] += int(res.get("done", len(part)) or 0)
                 job["failed"] += int(res.get("failed", 0) or 0)
+                job["verified"] = int(job.get("verified", 0) or 0) + int(res.get("verified", 0) or 0)
+                job["mismatch"] = int(job.get("mismatch", 0) or 0) + int(res.get("mismatch", 0) or 0)
+                job["recolored"] = int(job.get("recolored", 0) or 0) + int(res.get("recolored", 0) or 0)
+                if isinstance(res.get("mismatches"), list) and len(mismatches) < 8:
+                    mismatches.extend(res["mismatches"][:8 - len(mismatches)])
                 if first_error is None and res.get("first_error"):
                     first_error = str(res.get("first_error"))
             job["first_error"] = first_error
@@ -218,10 +239,69 @@ def place_blocks(blocks: list[dict[str, Any]] | None = None, box: dict[str, int]
     finally:
         job["finished"] = True
         job["elapsed_s"] = round(time.time() - job["created_ts"], 3)
-    return {
-        "ok": job["failed"] == 0, "success": job["failed"] == 0, "job_id": job_id,
-        **{k: job[k] for k in ("total", "done", "failed", "finished", "first_error")},
+    ok = job["failed"] == 0 and job["mismatch"] == 0
+    out: dict[str, Any] = {
+        "ok": ok, "success": ok, "job_id": job_id,
+        **{k: job[k] for k in ("total", "done", "failed", "verified", "mismatch", "recolored", "finished", "first_error")},
     }
+    if mismatches:
+        out["mismatches"] = mismatches[:8]
+    return out
+
+
+def block_get(x: int, y: int, z: int) -> dict[str, Any]:
+    """Read one block cell at integer block coordinates (x east+/west-, y up+, z south+/north-)."""
+    return dispatch("block_get", {"x": int(x), "y": int(y), "z": int(z)}, timeout_ms=5000)
+
+
+def block_remove(blocks: list[dict[str, Any]] | None = None, box: dict[str, int] | None = None,
+                 drop: bool = False, verify: bool = True, world_id: int | None = None,
+                 batch_size: int = 200) -> dict[str, Any]:
+    """Destroy blocks in chunks via the official UGC DestroyBlock service, with GetBlockID read-back."""
+    _require_lua_state()
+    items: list[dict[str, Any]] = []
+    if blocks:
+        for b in blocks:
+            if isinstance(b, dict) and all(k in b for k in ("x", "y", "z")):
+                items.append({"x": int(b["x"]), "y": int(b["y"]), "z": int(b["z"])})
+    elif box:
+        x1, x2 = sorted((int(box["x1"]), int(box["x2"])))
+        y1, y2 = sorted((int(box["y1"]), int(box["y2"])))
+        z1, z2 = sorted((int(box["z1"]), int(box["z2"])))
+        gen = ({"x": x, "y": y, "z": z} for x in range(x1, x2 + 1) for y in range(y1, y2 + 1) for z in range(z1, z2 + 1))
+        items = list(itertools.islice(gen, MAX_BLOCKS))
+    if not items:
+        return {"ok": False, "success": False, "error": "empty blocks"}
+    done = failed = verified = mismatch = 0
+    first_error: str | None = None
+    mismatches: list[Any] = []
+    step = max(1, min(int(batch_size or 200), 400))
+    for i in range(0, len(items), step):
+        part = items[i:i + step]
+        res = dispatch("block_remove", {
+            "blocks": part, "drop": bool(drop), "verify": bool(verify), "world_id": world_id,
+        }, timeout_ms=10000)
+        if _is_op_error(res) or (res.get("failed") is None and res.get("done") is None):
+            failed += len(part)
+            if first_error is None:
+                first_error = str(res.get("error") or res.get("first_error") or "destroy failed")
+        else:
+            done += int(res.get("done", 0) or 0)
+            failed += int(res.get("failed", 0) or 0)
+            verified += int(res.get("verified", 0) or 0)
+            mismatch += int(res.get("mismatch", 0) or 0)
+            if isinstance(res.get("mismatches"), list):
+                mismatches.extend(res["mismatches"][:8])
+            if first_error is None and res.get("first_error"):
+                first_error = str(res.get("first_error"))
+    ok = failed == 0 and mismatch == 0
+    out: dict[str, Any] = {
+        "ok": ok, "success": ok, "total": len(items), "done": done, "failed": failed,
+        "verified": verified, "mismatch": mismatch, "first_error": first_error,
+    }
+    if mismatches:
+        out["mismatches"] = mismatches[:8]
+    return out
 
 
 def job_status(job_id: str) -> dict[str, Any]:

@@ -15,7 +15,7 @@
 | 提权注入助手 | `minworld_mcp/native_helper.py`（由 `tools/start_native_bridge_admin.bat` 启动；pip 安装后由 `launchers.py` 生成到 `<runtime>/tools`） | 管理员权限 TCP 服务（白名单操作）；执行三级注入链；通过 `MwBridgeSetConfig` 传入配置路径；自更新 `reload`；诊断 `modules/probe/hijack` |
 | 客户端 | `minworld_mcp/native_bridge.py` | 读 `runtime/native_bridge.json`（端口 + 随机 token），访问全部 v2.1 端点；`health/capabilities/logs/stream/watch_list/watch_add/watch_remove/wait/api/lua/batch/reset_session/log_event/clear_logs` |
 | 高层动作层 | `minworld_mcp/native_ops.py` + `resources/native_stdlib.lua` | Python 动作（玩家/传送/方块/模型/道具/通知/探测/本地地图列表 `list_maps`/进入地图 `enter_map`/状态快照 `game_state`）→ 隔离会话 `__mw` 中的 `__MW.dispatch(op, params)`；会话丢失自动重部署重试；方块分块任务 `job_status` |
-| MCP 工具 | `minworld_mcp/server.py` | 原生桥工具 18 个：`mw_native_status` / `mw_native_inject` / `mw_native_modules` / `mw_native_lua` / `mw_native_capabilities` / `mw_native_session` / `mw_native_batch` / `mw_native_logs` / `mw_native_clear_logs` / `mw_native_log_event` / `mw_native_api` / `mw_native_stream` / `mw_native_watch` / `mw_native_wait` / `mw_local_maps` / `mw_open_map` / `mw_game_state` / `mw_mcp_audit_log`；既有玩法工具（`mw_ping` / `mw_player_*` / `mw_block_place_blocks` / `mw_model_*` / `mw_item_*` / `mw_notify` / `mw_spawn_prefab` / `mw_probe_*`）在桥在线时优先走原生通道 |
+| MCP 工具 | `minworld_mcp/server.py` | 原生桥工具 18 个：`mw_native_status` / `mw_native_inject` / `mw_native_modules` / `mw_native_lua` / `mw_native_capabilities` / `mw_native_session` / `mw_native_batch` / `mw_native_logs` / `mw_native_clear_logs` / `mw_native_log_event` / `mw_native_api` / `mw_native_stream` / `mw_native_watch` / `mw_native_wait` / `mw_local_maps` / `mw_open_map` / `mw_game_state` / `mw_mcp_audit_log`；既有玩法工具（`mw_ping` / `mw_player_*` / `mw_block_place_blocks` / `mw_block_get` / `mw_block_remove_blocks` / `mw_model_*` / `mw_item_*` / `mw_notify` / `mw_spawn_prefab` / `mw_probe_*`）在桥在线时优先走原生通道 |
 
 DLL 构建（本机 `C:\msys64\ucrt64\bin\clang++.exe`，产物仅依赖系统 DLL）：
 
@@ -146,6 +146,24 @@ MCP 封装：
 
 ---
 
+## 3.6 智能体方块读写闭环（官方 UGC Block 服务，真机验证）
+
+官方坐标体系：方块坐标是整数格 `(x, y, z)`，`x` 东(+)/西(-)，`y` 上(+)，`z` 南(+)/北(-)；`face` 为 FaceDir（`0` 西 `1` 东 `2` 南 `3` 北 `4` 下 `5` 上）；`color` 为 `0xRRGGBB` 整数（默认 `-1`），仅对颜色方块（`blockid=605`）生效。
+
+关键真机结论：编辑态主 Lua 状态 `_G` 里没有全局 `Block`（那是沙盒脚本环境的全局），`World` 也只是未绑定实例的 tolua 类表（`GetBlockId` 等全部返回 0 个值）。官方方块服务在引擎态的真实入口是 `package.loaded["luascript.ugc.framework.services.Block"]`（实例方法，冒号调用）：`PlaceBlock(blockid, x, y, z, face, color[, worldId, trigger])`、`ReplaceBlock(...)`、`DestroyBlock(x, y, z, dropitem[, worldId, trigger])`、`GetBlockID / GetBlockDir / GetBlockData`、`IsAirBlock / IsSolidBlock / ...`。`native_stdlib.lua` 的 `block_service()` 优先取该模块，找不到时才退化到全局 `Block`。
+
+颜色方块会被引擎量化成预染色方块 id：`605 + 0xFF0000 → 610`、黑→602、白→600、黄→613、青→612、橙/灰→607…（`GetBlockDir/GetBlockData` 返回其变体/朝向，不是 RGB）。因此带色写入的校验规则是「该格非空且与写入前不同」，计入 `recolored`，实际 id 用 `mw_block_get` 读回。
+
+MCP 工具（均不再回退文件桥：UGC3.0 沙盒无文件 IO、实测离线；桥不在线返回 `NATIVE_BRIDGE_UNAVAILABLE`）：
+
+- `mw_block_place_blocks(blocks | box, blockid=605, color=None, face=0, mode="place"|"replace", verify=True, batch_per_tick=150)`：分块调用 stdlib `place_batch`；`mode="replace"` 走 `ReplaceBlock`；`verify` 时逐格 `GetBlockID` 回读，返回 `{ok, total, done, failed, verified, mismatch, recolored, mismatches?, first_error}`，`ok = failed==0 && mismatch==0`。
+- `mw_block_get(x, y, z)`：stdlib `block_get` → `{ok, x, y, z, blockid(0=空气), dir?, data?}`（只读）。
+- `mw_block_remove_blocks(blocks | box, drop=False, verify=True, confirm=False)`：stdlib `block_remove`，内部走 `DestroyBlock`，`verify` 时回读应为 0（空气）；无 `confirm=true` 直接返回 `CONFIRM_REQUIRED`（destructive 工具）。
+
+真机实测（2026-12-31，地图 `31024076992189` 编辑态）：放置 3 格 605 → `done=3, verified=3, mismatch=0`，读回 `[605, 605, 605]`；`mode="replace"` 改 1 格为基岩 → 读回 `1`；带色 2×2（`color=0xFF0000`）→ `done=4, verified=4, recolored=4`，读回 `blockid=610, dir=2, data=2`；删除无 confirm → `CONFIRM_REQUIRED`，带 confirm → `done=3, verified=3`，读回 `[0, 0, 0]`；删除带色 2×2 → 读回 `0`。
+
+---
+
 ## 4. 安全边界
 
 - **助手**：`127.0.0.1` 随机端口 + 每次启动随机 192-bit Token（`runtime/native_helper.json` 限当前用户 ACL）；
@@ -163,13 +181,13 @@ MCP 封装：
 
 1. 启动游戏（开发者/编辑模式，打开地图进入编辑态）。**7800 不再是前置条件**（若只做编辑器数据模型操作才需要它）。
 2. 双击 `tools/start_native_bridge_admin.bat`（或 `mw_native_status()` 错误提示中给出的生成路径），UAC 点“是”（每会话仅此一次；`mw_native_status().helper.running == true`）。
-3. **注入会自动发生，无需手动调用**：MCP server 启动时即运行后台监视线程（默认每 8s；`MW_AUTO_INJECT=0` 关闭、`MW_AUTO_INJECT_INTERVAL` 调间隔），发现 7801 不可达且助手在线就自动执行注入；`mw_lua_run` / `mw_native_lua|session|batch|api` 以及 `mw_ping` / `mw_player_*` / `mw_block_place_blocks` / `mw_model_*` / `mw_item_*` / `mw_notify` 等工具在执行前也会先尝试自动注入。**游戏重启后会自动重新注入**，无需任何手动步骤；失败按 20s 冷却 / 助手离线 45s 退避节流，可用 `mw_native_status().auto` 查看自动注入状态。`mw_native_inject` 仅在需要立即强制重注入/指定 pid 时使用。
+3. **注入会自动发生，无需手动调用**：MCP server 启动时即运行后台监视线程（默认每 8s；`MW_AUTO_INJECT=0` 关闭、`MW_AUTO_INJECT_INTERVAL` 调间隔），发现 7801 不可达且助手在线就自动执行注入；`mw_lua_run` / `mw_native_lua|session|batch|api` 以及 `mw_ping` / `mw_player_*` / `mw_block_place_blocks` / `mw_block_get` / `mw_block_remove_blocks` / `mw_model_*` / `mw_item_*` / `mw_notify` 等工具在执行前也会先尝试自动注入。**游戏重启后会自动重新注入**，无需任何手动步骤；失败按 20s 冷却 / 助手离线 45s 退避节流，可用 `mw_native_status().auto` 查看自动注入状态。`mw_native_inject` 仅在需要立即强制重注入/指定 pid 时使用。
    DLL 注入后由自身 IAT hook 后台自动捕获 `lua_State*`（不依赖 7800）。
 4. `mw_native_status()` → `bridge.lua_state == true` 即就绪（`auto.watcher` 显示后台监视是否已启用）：
    - `mw_native_lua("return World ~= nil", confirm=True)`
    - `mw_lua_run(code, confirm=True)` 自动走原生桥同步读回；桥不在线时回退 7800 提交式。
 5. 之后全部动作可只依赖原生桥（127.0.0.1:7801）：
-   - 玩法动作：`mw_player_get_pos` / `mw_player_teleport` / `mw_block_place_blocks` / `mw_job_status` / `mw_spawn_prefab` / `mw_model_*` / `mw_item_*` / `mw_notify` / `mw_probe_*`（原生桥在线即走 `native_ops`，离线回退旧 FileBridge）；
+   - 玩法动作：`mw_player_get_pos` / `mw_player_teleport` / `mw_block_place_blocks` / `mw_block_get` / `mw_block_remove_blocks` / `mw_job_status` / `mw_spawn_prefab` / `mw_model_*` / `mw_item_*` / `mw_notify` / `mw_probe_*`（原生桥在线即走 `native_ops`；其中方块读写已不再回退旧 FileBridge，离线直接返回 `NATIVE_BRIDGE_UNAVAILABLE`）；
    - 探索接口：`mw_native_api(path="World", prefix="World.", depth=1)`；
    - 分步调试：`mw_native_session(code, confirm=True)`（REPL 持久变量、`reset=True` 重置）；
    - 批量往返：`mw_native_batch(codes=[...], confirm=True)`（≤32 段，一次往返）；

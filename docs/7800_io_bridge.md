@@ -25,7 +25,7 @@
 AI 外壳（WorkBuddy / Claude Desktop / Cursor…）
         │  MCP stdio / streamable-http
         ▼
-minworld_mcp/server.py  ── 79 个 MCP 工具（ToolAnnotations + 审计 + confirm 守卫）
+minworld_mcp/server.py  ── 81 个 MCP 工具（ToolAnnotations + 审计 + confirm 守卫）
         │
         ├─ mw_7800_*（9 个）→  minworld_mcp/official_bridge.py（高层编排、参数收敛、紧凑返回）
         │                              │  JSON over HTTP（urllib）

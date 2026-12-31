@@ -21,7 +21,7 @@ def test_resources_are_inside_package():
         assert pkg in path.resolve().parents, f"resource must live inside the package: {path}"
     assert nh.DLL_PATH.suffix.lower() == ".dll"
     assert native_ops.STDLIB_PATH.suffix.lower() == ".lua"
-    assert native_ops.stdlib_version() == "1.1"
+    assert native_ops.stdlib_version() == "1.3"
     src = native_ops.stdlib_source()
     assert "function M.dispatch" in src and "M.ops" in src
 
