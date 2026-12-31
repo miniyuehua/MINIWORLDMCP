@@ -307,6 +307,62 @@ def objects(name: str, read_bytes: int = 64, max_results: int = 20, scan_mb: int
     return res
 
 
+def probe(addr: str, read: int = 64, timeout: float = 10.0) -> dict[str, Any]:
+    """Arbitrary read-only memory read at a hex address (bridge v2.7+).
+
+    Crash-safe via ReadProcessMemory(self): unmapped/freed pages return a
+    structured ``read_failed`` error. Returns ``hex`` plus the first qwords
+    (``qwords``) for pointer inspection; when the address is inside the game
+    module, ``module_rva`` maps it back to the file image for offline
+    cross-reference (sdk_verify / vtable_disasm).
+    """
+    params: dict[str, Any] = {"addr": addr, "read": int(read)}
+    try:
+        res = _http("GET", "/probe", timeout=timeout, params=params)
+    except NativeBridgeError as e:
+        return {"ok": False, "stage": "transport", "error": str(e), "code": e.code}
+    res["via"] = "native_bridge"
+    return res
+
+
+def callv_slot(obj: str, name: str, slot: int, arg1: int = 0, arg2: int = 0, arg3: int = 0,
+               timeout: float = 10.0) -> dict[str, Any]:
+    """Slot-based direct call (bridge v2.7.2+, preferred form of callv).
+
+    Resolves the function address from the live vtable memory of the RTTI-validated
+    class ``name`` (slot N) and verifies obj->vtable belongs to that class before
+    calling — no hand-derived function addresses (a wrong one crashed the game).
+    """
+    params: dict[str, Any] = {"obj": obj, "name": name, "slot": int(slot),
+                              "arg1": int(arg1), "arg2": int(arg2), "arg3": int(arg3)}
+    try:
+        res = _http("GET", "/callv", timeout=timeout, params=params)
+    except NativeBridgeError as e:
+        return {"ok": False, "stage": "transport", "error": str(e), "code": e.code}
+    res["via"] = "native_bridge"
+    return res
+
+
+def callv(obj: str, func: str, arg1: int = 0, arg2: int = 0, arg3: int = 0,
+          timeout: float = 10.0) -> dict[str, Any]:
+    """Direct native method call (bridge v2.7.1+, the L1 payoff endpoint).
+
+    Calls func(obj, arg1, arg2, arg3) with the MS x64 convention (rcx=obj) and
+    returns rax plus elapsed_us. Guards: func must be inside the game module
+    image; obj is RPM-validated readable. Slot semantics must be vetted offline
+    (tools/vtable_disasm.py) before calling — start with proven pure getters,
+    e.g. MainWorldProxy slot 25 (``mov rax,[rcx+8]; ret``, returns inner object).
+    """
+    params: dict[str, Any] = {"obj": obj, "func": func, "arg1": int(arg1),
+                              "arg2": int(arg2), "arg3": int(arg3)}
+    try:
+        res = _http("GET", "/callv", timeout=timeout, params=params)
+    except NativeBridgeError as e:
+        return {"ok": False, "stage": "transport", "error": str(e), "code": e.code}
+    res["via"] = "native_bridge"
+    return res
+
+
 def logs(since: int = 0, limit: int = 100, level: str = "", event: str = "", timeout: float = 4.0) -> dict[str, Any]:
     """Query the bridge's in-memory operation log ring (seq cursor based, newest last)."""
     return _http("GET", "/logs", timeout=timeout,
@@ -368,7 +424,7 @@ def reset_session(session: str = "", all_sessions: bool = False) -> dict[str, An
 
 
 # ---------------------------------------------------------------------------- feature switches (v2.4)
-KNOWN_FEATURES = ("lua", "batch", "wait", "watch", "stream", "logs", "api", "modules", "session", "config", "rtti", "objects")
+KNOWN_FEATURES = ("lua", "batch", "wait", "watch", "stream", "logs", "api", "modules", "session", "config", "rtti", "objects", "probe", "callv")
 
 
 def bridge_config(timeout: float = 4.0) -> dict[str, Any]:

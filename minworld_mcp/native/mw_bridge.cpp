@@ -11,6 +11,8 @@
 //   GET  /api?path=&prefix=&depth=&limit= -> reflect Lua globals/tables (API discovery without 7800)
 //   GET  /rtti[?name=X]      -> RTTI class index (vtable RVAs, version-independent; disk-only scan)
 //   GET  /objects?name=X     -> heap scan for live instances (vtable-pointer match, SEH-guarded, read-only)
+//   GET  /probe?addr=X&read=N -> arbitrary read-only memory read via RPM(self) (crash-safe)
+//   GET  /callv?obj=X&func=Y  -> direct native call func(obj,...) -> rax (L1 payoff, vetted slots only)
 //   POST /lua    {"code":"...","session":"repl","timeout_ms":5000}
 //   POST /batch  {"items":[{"code":"...","label":".."}],"session":"..","timeout_ms":..}
 //   POST /session/reset {"session":"name"} | {"all":true}
@@ -146,7 +148,7 @@ static fn_lua_rawset p_lua_rawset = nullptr;
 static fn_lua_settable p_lua_settable = nullptr;
 static fn_lua_rawgeti p_lua_rawgeti = nullptr;
 
-static const char* BRIDGE_VERSION = "2.6.1";
+static const char* BRIDGE_VERSION = "2.7.2";
 
 static HMODULE g_self = nullptr;
 static std::atomic<lua_State*> g_L{nullptr};
@@ -718,7 +720,7 @@ static std::mutex g_feat_mu;
 static std::map<std::string, bool> g_features = {
     {"lua", true}, {"batch", true}, {"wait", true}, {"watch", true}, {"stream", true},
     {"logs", true}, {"api", true}, {"modules", true}, {"session", true}, {"config", true},
-    {"rtti", true}, {"objects", true},
+    {"rtti", true}, {"objects", true}, {"probe", true}, {"callv", true},
 };
 static char g_features_path[MAX_PATH] = {0};  // sidecar persist file (derived from config dir)
 
@@ -2396,6 +2398,203 @@ static std::string objects_json(const std::string& name, int read_bytes, int max
     return s;
 }
 
+// Builds JSON for GET /probe (v2.7): arbitrary-address read-only memory read via
+// ReadProcessMemory(self). Crash-safe: bad/freed pages just fail the copy. Output
+// includes raw hex, the first qwords decoded for pointer inspection, and, when the
+// address lands inside the sandbox module, its file-image RVA (for offline class
+// cross-reference via sdk_verify/vtable_disasm).
+static std::string probe_json(const std::string& addr_str, int read_bytes) {
+    if (addr_str.empty())
+        return std::string("{\"ok\":false,\"error\":\"missing_addr\",\"hint\":\"GET /probe?addr=0x1A2B3C4D&read=64\",\"version\":\"") +
+               BRIDGE_VERSION + "\"}";
+    const unsigned long long addr = strtoull(addr_str.c_str(), nullptr, 16);
+    if (addr == 0)
+        return std::string("{\"ok\":false,\"error\":\"bad_addr\",\"addr\":\"") + addr_str +
+               "\",\"version\":\"" + BRIDGE_VERSION + "\"}";
+    if (read_bytes < 1) read_bytes = 1;
+    if (read_bytes > 512) read_bytes = 512;
+    unsigned char buf[512];
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)addr, buf,
+                           (SIZE_T)read_bytes, &got) || got == 0)
+        return std::string("{\"ok\":false,\"error\":\"read_failed\",\"addr\":\"0x") +
+               [](unsigned long long a){ char b[32]; snprintf(b, sizeof(b), "%llx", a); return std::string(b); }(addr) +
+               "\",\"want\":" + std::to_string(read_bytes) +
+               ",\"hint\":\"page not committed/readable, or addr unmapped\",\"version\":\"" +
+               BRIDGE_VERSION + "\"}";
+    static const char* HX = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(got * 2);
+    for (SIZE_T b = 0; b < got; ++b) {
+        hex += HX[buf[b] >> 4];
+        hex += HX[buf[b] & 0xF];
+    }
+    // qword decode (complete qwords only, max 8) for fast pointer/vtable inspection
+    std::string qw;
+    const size_t nq = got / 8 < 8 ? got / 8 : 8;
+    for (size_t i = 0; i < nq; ++i) {
+        unsigned long long v = ((const unsigned long long*)buf)[i];
+        if (!qw.empty()) qw += ",";
+        char b[32];
+        snprintf(b, sizeof(b), "\"0x%llx\"", v);
+        qw += b;
+    }
+    // module-relative RVA when the address is inside the sandbox module image
+    std::string rva_json;
+    if (HMODULE hm = obj_find_sandbox_module()) {
+        MODULEINFO mi;
+        if (GetModuleInformation(GetCurrentProcess(), hm, &mi, sizeof(mi)) &&
+            addr >= (unsigned long long)(uintptr_t)mi.lpBaseOfDll &&
+            addr < (unsigned long long)(uintptr_t)mi.lpBaseOfDll + mi.SizeOfImage) {
+            char b[32];
+            snprintf(b, sizeof(b), "%llx", addr - (unsigned long long)(uintptr_t)mi.lpBaseOfDll);
+            rva_json = std::string(",\"module_rva\":\"0x") + b + "\"";
+        }
+    }
+    double elapsed = 0.0;  // single RPM call: negligible, skip timing
+    record_event(LVL_DEBUG, "probe", "probe 0x" + [&]{ char b[32]; snprintf(b, sizeof(b), "%llx", addr); return std::string(b); }() +
+                 " read " + std::to_string(got) + "B", "", elapsed);
+    std::string s = std::string("{\"ok\":true,\"version\":\"") + BRIDGE_VERSION + "\",\"addr\":\"0x" +
+                    [&]{ char b[32]; snprintf(b, sizeof(b), "%llx", addr); return std::string(b); }() +
+                    "\",\"read\":" + std::to_string(got) + ",\"hex\":\"" + hex + "\"";
+    if (!qw.empty()) s += ",\"qwords\":[" + qw + "]";
+    s += rva_json + "}";
+    return s;
+}
+
+// Shared tail for /callv: module guard, obj readability check, MS x64 call, JSON.
+static std::string callv_exec_json(unsigned long long obj, unsigned long long func,
+                                   unsigned long long x1, unsigned long long x2, unsigned long long x3) {
+    HMODULE hm = obj_find_sandbox_module();
+    if (!hm)
+        return std::string("{\"ok\":false,\"error\":\"module_not_loaded\",\"version\":\"") + BRIDGE_VERSION + "\"}";
+    MODULEINFO mi;
+    if (!GetModuleInformation(GetCurrentProcess(), hm, &mi, sizeof(mi)))
+        return std::string("{\"ok\":false,\"error\":\"module_info_failed\",\"version\":\"") + BRIDGE_VERSION + "\"}";
+    const unsigned long long base = (unsigned long long)(uintptr_t)mi.lpBaseOfDll;
+    const unsigned long long limit = base + mi.SizeOfImage;
+    char buf[64];
+    if (func < base || func >= limit)
+        return std::string("{\"ok\":false,\"error\":\"func_outside_module\",\"func\":\"0x") +
+               [](unsigned long long v){ char b[32]; snprintf(b, sizeof(b), "%llx", v); return std::string(b); }(func) +
+               "\",\"hint\":\"func must be inside libSandboxGame.dll image\",\"version\":\"" +
+               BRIDGE_VERSION + "\"}";
+    unsigned char probe8[8];
+    SIZE_T got8 = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)obj, probe8, 8, &got8))
+        return std::string("{\"ok\":false,\"error\":\"obj_not_readable\",\"obj\":\"0x") +
+               [](unsigned long long v){ char b[32]; snprintf(b, sizeof(b), "%llx", v); return std::string(b); }(obj) +
+               "\",\"version\":\"" + BRIDGE_VERSION + "\"}";
+    using fn3 = unsigned long long (*)(void*, unsigned long long, unsigned long long, unsigned long long);
+    LARGE_INTEGER c0, c1;
+    QueryPerformanceCounter(&c0);
+    unsigned long long ret;
+    ret = ((fn3)(uintptr_t)func)((void*)(uintptr_t)obj, x1, x2, x3);
+    QueryPerformanceCounter(&c1);
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    const double us = (double)(c1.QuadPart - c0.QuadPart) * 1000000.0 / (double)freq.QuadPart;
+    std::string s = std::string("{\"ok\":true,\"version\":\"") + BRIDGE_VERSION + "\",\"obj\":\"0x";
+    snprintf(buf, sizeof(buf), "%llx", obj);
+    s += buf;
+    s += "\",\"func\":\"0x";
+    snprintf(buf, sizeof(buf), "%llx", func);
+    s += buf;
+    s += "\",\"ret\":\"0x";
+    snprintf(buf, sizeof(buf), "%llx", ret);
+    s += buf;
+    s += "\",\"elapsed_us\":" + std::to_string(us).substr(0, 8) + "}";
+    return s;
+}
+
+// Builds JSON for GET /callv (v2.7.1): direct native method call — the L1 payoff
+// endpoint. Calls func(obj, arg1, arg2, arg3) with the MS x64 convention (rcx=obj)
+// on the calling (HTTP) thread and returns rax. Safety rails:
+//   - func must lie inside the sandbox module image (prevents calling wild pointers);
+//   - obj is RPM-validated readable (8 bytes) before the call;
+//   - no floating-point/stack args: only up to 3 integer registers (rdx/r8/r9);
+//   - feature group "callv" toggleable via /config; slot semantics must be vetted
+//     offline (vtable_disasm) before use — start with proven pure getters.
+//
+// PREFERRED slot mode (v2.7.2): ?obj=..&name=Class&slot=N resolves the function
+// address from the live vtable memory (RTTI-validated) and additionally checks
+// that obj->vtable == class vtable (instance-of guard). Never hand-derive func
+// addresses — a mid-instruction address crashed the game once (2027-01-01).
+static std::string callv_json(const std::string& obj_str, const std::string& func_str,
+                              const std::string& name, int slot,
+                              const std::string& a1, const std::string& a2, const std::string& a3) {
+    if (obj_str.empty())
+        return std::string("{\"ok\":false,\"error\":\"missing_args\",\"hint\":\"GET /callv?obj=0x..&name=Class&slot=N (preferred) or &func=0x.., [&arg1=&arg2=&arg3=] (hex)\",\"version\":\"") +
+               BRIDGE_VERSION + "\"}";
+    const unsigned long long x1 = strtoull(a1.c_str(), nullptr, 16);
+    const unsigned long long x2 = strtoull(a2.c_str(), nullptr, 16);
+    const unsigned long long x3 = strtoull(a3.c_str(), nullptr, 16);
+    // Slot mode: resolve func from live vtable memory; guard obj's identity.
+    if (!name.empty()) {
+        std::vector<unsigned long long> vt_rvas;
+        std::string cname;
+        {
+            std::lock_guard<std::mutex> lk(g_rtti_mu);
+            if (!g_rtti_ready && !rtti_build_locked(nullptr) && !g_rtti_ready)
+                return std::string("{\"ok\":false,\"error\":\"rtti_scan_failed\",\"version\":\"") + BRIDGE_VERSION + "\"}";
+            std::string key = rtti_match_key(name);
+            auto it = g_rtti_index.find(key);
+            if (it == g_rtti_index.end()) it = g_rtti_index.find(name);
+            if (it == g_rtti_index.end())
+                return std::string("{\"ok\":false,\"error\":\"class_not_found\",\"name\":\"") +
+                       json_escape(name) + "\",\"version\":\"" + BRIDGE_VERSION + "\"}";
+            for (const auto& vt : g_rtti_classes[it->second].vts) vt_rvas.push_back(vt.rva);
+            cname = g_rtti_classes[it->second].name;
+        }
+        HMODULE hm = obj_find_sandbox_module();
+        if (!hm)
+            return std::string("{\"ok\":false,\"error\":\"module_not_loaded\",\"version\":\"") + BRIDGE_VERSION + "\"}";
+        const unsigned long long mbase = (unsigned long long)(uintptr_t)hm;
+        const unsigned long long obj = strtoull(obj_str.c_str(), nullptr, 16);
+        // instance-of guard: obj's vtable qword must match one of the class vtables
+        unsigned long long obj_vt = 0;
+        unsigned char hdr[8];
+        SIZE_T hg = 0;
+        if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)obj, hdr, 8, &hg))
+            obj_vt = *(unsigned long long*)hdr;
+        bool owned = false;
+        for (unsigned long long rva : vt_rvas) {
+            if (obj_vt == mbase + rva) owned = true;
+        }
+        if (!owned)
+            return std::string("{\"ok\":false,\"error\":\"not_instance\",\"name\":\"") +
+                   json_escape(cname) + "\",\"obj_vtable\":\"0x" +
+                   [](unsigned long long v){ char b[32]; snprintf(b, sizeof(b), "%llx", v); return std::string(b); }(obj_vt) +
+                   "\",\"hint\":\"obj->vtable does not match any vtable of this class\",\"version\":\"" +
+                   BRIDGE_VERSION + "\"}";
+        // read the live vtable memory to get the exact slot function VA
+        // (class may have several vtables; try each until slot reads inside module)
+        MODULEINFO mi;
+        if (!GetModuleInformation(GetCurrentProcess(), hm, &mi, sizeof(mi)))
+            return std::string("{\"ok\":false,\"error\":\"module_info_failed\",\"version\":\"") + BRIDGE_VERSION + "\"}";
+        const unsigned long long base = (unsigned long long)(uintptr_t)mi.lpBaseOfDll;
+        const unsigned long long limit = base + mi.SizeOfImage;
+        // prefer the vtable the instance actually uses (obj_vt) if present among rvas
+        if (obj_vt) {
+            unsigned long long fva = 0;
+            if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)(obj_vt + (unsigned long long)slot * 8),
+                                  &fva, 8, &hg) && fva >= base && fva < limit)
+                return callv_exec_json(obj, fva, x1, x2, x3);
+            return std::string("{\"ok\":false,\"error\":\"slot_out_of_range\",\"name\":\"") +
+                   json_escape(cname) + "\",\"slot\":" + std::to_string(slot) +
+                   ",\"version\":\"" + BRIDGE_VERSION + "\"}";
+        }
+        return std::string("{\"ok\":false,\"error\":\"not_instance\",\"version\":\"") + BRIDGE_VERSION + "\"}";
+    }
+    // Raw-func mode (kept for cross-verification; use slot mode in production)
+    if (func_str.empty())
+        return std::string("{\"ok\":false,\"error\":\"missing_args\",\"hint\":\"GET /callv?obj=0x..&name=Class&slot=N (preferred) or &func=0x..\",\"version\":\"") +
+               BRIDGE_VERSION + "\"}";
+    const unsigned long long obj = strtoull(obj_str.c_str(), nullptr, 16);
+    const unsigned long long func = strtoull(func_str.c_str(), nullptr, 16);
+    return callv_exec_json(obj, func, x1, x2, x3);
+}
+
 #ifdef MW_STANDALONE_CLI
 // CLI mode (offline verification, no injection): mw_bridge_cli.exe <dll> [class ...]
 // Prints the same JSON as GET /rtti so results can be cross-checked against sdk_verify.py.
@@ -2487,6 +2686,8 @@ static std::string capabilities_json() {
     s += "{\"method\":\"GET\",\"path\":\"/modules\",\"desc\":\"loaded modules of the game process\"},";
     s += "{\"method\":\"GET\",\"path\":\"/rtti\",\"desc\":\"RTTI class index: GET summary; ?name=X -> vtable RVAs+func slots (L1 foundation, version-independent)\"},";
     s += "{\"method\":\"GET\",\"path\":\"/objects\",\"desc\":\"heap scan for live instances: ?name=Class&read=64&max=20&scan_mb=4096 -> instance addresses (+hex preview); read-only, SEH-guarded\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/probe\",\"desc\":\"arbitrary read-only memory read: ?addr=0x1A2B3C&read=64 -> hex + first qwords + module_rva (crash-safe via ReadProcessMemory)\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/callv\",\"desc\":\"L1 direct native call: ?obj=0x..&func=0x..[&arg1=&arg2=&arg3=] -> rax; func must be inside module image; vet slots offline first\"},";
     s += "{\"method\":\"GET\",\"path\":\"/capabilities\",\"desc\":\"this self-description\"},";
     s += "{\"method\":\"GET\",\"path\":\"/config\",\"desc\":\"runtime feature switches (read live map)\"},";
     s += "{\"method\":\"POST\",\"path\":\"/config\",\"desc\":\"toggle endpoint groups: {features:{lua:false,...}, persist?}\"},";
@@ -2993,6 +3194,8 @@ static void handle_client(SOCKET s) {
     else if (path == "/modules") feat_req = "modules";
     else if (path == "/rtti") feat_req = "rtti";
     else if (path == "/objects") feat_req = "objects";
+    else if (path == "/probe") feat_req = "probe";
+    else if (path == "/callv") feat_req = "callv";
     else if (path == "/session/reset") feat_req = "session";
     else if (path == "/config") feat_req = "config";
     if (!feat_req.empty() && !feat_enabled(feat_req)) {
@@ -3018,6 +3221,15 @@ static void handle_client(SOCKET s) {
         if (mr <= 0) mr = 20;
         if (!sm) sm = 4096;
         out = objects_json(query_str(query, "name"), rb, mr, sm, query_str(query, "module"));
+    } else if (method == "GET" && path == "/probe") {
+        int rb = atoi(query_str(query, "read").c_str());
+        if (rb <= 0) rb = 64;
+        out = probe_json(query_str(query, "addr"), rb);
+    } else if (method == "GET" && path == "/callv") {
+        int slotn = atoi(query_str(query, "slot").c_str());
+        out = callv_json(query_str(query, "obj"), query_str(query, "func"),
+                         query_str(query, "name"), slotn,
+                         query_str(query, "arg1"), query_str(query, "arg2"), query_str(query, "arg3"));
     } else if (method == "GET" && path == "/capabilities") {
         out = capabilities_json();
     } else if (method == "GET" && path == "/logs") {

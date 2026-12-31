@@ -46,6 +46,10 @@ class _FakeBridge(BaseHTTPRequestHandler):
             return "config"
         if path in ("/rtti", "/objects"):
             return "rtti" if path == "/rtti" else "objects"
+        if path in ("/probe",):
+            return "probe"
+        if path in ("/callv",):
+            return "callv"
         return None
 
     def _guard(self, path: str) -> bool:
@@ -152,6 +156,45 @@ class _FakeBridge(BaseHTTPRequestHandler):
                                  "scanned_mb": 4096, "elapsed_ms": 812.5})
             else:
                 self._send(200, {"ok": False, "error": "class_not_found", "name": name})
+        elif u.path == "/probe":
+            q = parse_qs(u.query)
+            addr = q.get("addr", [""])[0]
+            if not addr:
+                self._send(200, {"ok": False, "error": "missing_addr",
+                                 "hint": "GET /probe?addr=0x1A2B3C4D&read=64"})
+            elif addr.lower() == "0xdead":
+                self._send(200, {"ok": False, "error": "read_failed", "addr": addr, "want": 64})
+            else:
+                self._send(200, {"ok": True, "version": "2.7", "addr": addr, "read": 16,
+                                 "hex": "c8423d1a0000000088423d1a00000000",
+                                 "qwords": ["0x1a3d42c8", "0x1a3d4288"],
+                                 "module_rva": "0x39a42c8"})
+        elif u.path == "/callv":
+            q = parse_qs(u.query)
+            obj = q.get("obj", [""])[0]
+            func = q.get("func", [""])[0]
+            name = q.get("name", [""])[0]
+            if name:
+                if name.lower() != "mainworldproxy":
+                    self._send(200, {"ok": False, "error": "class_not_found", "name": name})
+                elif int(obj, 16) == 0xDEAD:
+                    self._send(200, {"ok": False, "error": "obj_not_readable", "obj": obj})
+                elif int(obj, 16) != 0x1F2A3B40:
+                    self._send(200, {"ok": False, "error": "not_instance", "name": name})
+                else:
+                    self._send(200, {"ok": True, "version": "2.7.2", "obj": obj, "name": name,
+                                     "slot": int(q.get("slot", ["0"])[0]),
+                                     "ret": hex(int(obj, 16) + 0x10), "elapsed_us": 0.38})
+            elif not obj or not func:
+                self._send(200, {"ok": False, "error": "missing_args",
+                                 "hint": "GET /callv?obj=0x..&func=0x..[&arg1=&arg2=&arg3=]"})
+            elif int(func, 16) < 0x180000000:  # outside fake module image [0x180000000, ...)
+                self._send(200, {"ok": False, "error": "func_outside_module", "func": func})
+            elif int(obj, 16) == 0xDEAD:
+                self._send(200, {"ok": False, "error": "obj_not_readable", "obj": obj})
+            else:
+                self._send(200, {"ok": True, "version": "2.7.1", "obj": obj, "func": func,
+                                 "ret": hex(int(obj, 16) + 0x10), "elapsed_us": 0.42})
         else:
             self._send(404, {"ok": False, "error": "not found"})
 
@@ -913,3 +956,80 @@ def test_mw_native_objects_tool_offline(tmp_path, monkeypatch):
     assert data["ok"] is False and data["code"] == "NO_BRIDGE_CONFIG"
     assert "native_bridge.json" in data["error"]
     nb._STATE_OK_CACHE["cfg"] = None
+
+
+def test_probe_query_and_guards(fake_bridge):
+    # normal read: hex + qwords + module_rva
+    r = nb.probe("0x1f2a3b40", read=16)
+    assert r["ok"] is True and r["addr"] == "0x1f2a3b40"
+    assert r["hex"] == "c8423d1a0000000088423d1a00000000"
+    assert r["qwords"] == ["0x1a3d42c8", "0x1a3d4288"]
+    assert r["module_rva"] == "0x39a42c8"
+    # missing addr -> structured error
+    m = nb.probe("")
+    assert m["ok"] is False and m["error"] == "missing_addr"
+    # unmapped page -> structured read_failed (crash-safe)
+    u = nb.probe("0xdead")
+    assert u["ok"] is False and u["error"] == "read_failed"
+    # feature guard: disable probe -> 403 transport error
+    nb.bridge_config_set({"probe": False})
+    g = nb.probe("0x1f2a3b40")
+    assert g["ok"] is False and g["stage"] == "transport" and "feature_disabled" in str(g["error"])
+    nb.bridge_config_set({"probe": True})
+
+
+def test_mw_native_probe_tool_offline(tmp_path, monkeypatch):
+    from minworld_mcp import server
+    monkeypatch.setenv("MW_RUNTIME_DIR", str(tmp_path / "probe_iso"))
+    monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(nb, "_portable_bridge_config_path", lambda: tmp_path / "no_mirror.json")
+    nb._STATE_OK_CACHE["cfg"] = None
+    r = server.mw_native_probe(addr="0x1234")
+    data = r.structuredContent
+    assert data["ok"] is False and data["code"] == "NO_BRIDGE_CONFIG"
+    nb._STATE_OK_CACHE["cfg"] = None
+
+
+def test_callv_query_and_guards(fake_bridge):
+    # normal call (fake returns ret)
+    r = nb.callv("0x1f2a3b40", "0x1801b06dd0")
+    assert r["ok"] is True and int(r["ret"], 16) == 0x1f2a3b50
+    assert "elapsed_us" in r
+    # missing args -> structured error
+    m = nb.callv("", "0x1")
+    assert m["ok"] is False and m["error"] == "missing_args"
+    # func outside module -> structured error
+    o = nb.callv("0x1f2a3b40", "0xdeadbeef")
+    assert o["ok"] is False and o["error"] == "func_outside_module"
+    # obj not readable -> structured error
+    u = nb.callv("0xdead", "0x1801b06dd0")
+    assert u["ok"] is False and u["error"] == "obj_not_readable"
+    # feature guard: disable callv -> 403 transport error
+    nb.bridge_config_set({"callv": False})
+    g = nb.callv("0x1f2a3b40", "0x1801b06dd0")
+    assert g["ok"] is False and g["stage"] == "transport" and "feature_disabled" in str(g["error"])
+    nb.bridge_config_set({"callv": True})
+
+
+def test_mw_native_callv_tool_offline(tmp_path, monkeypatch):
+    from minworld_mcp import server
+    monkeypatch.setenv("MW_RUNTIME_DIR", str(tmp_path / "callv_iso"))
+    monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(nb, "_portable_bridge_config_path", lambda: tmp_path / "no_mirror.json")
+    nb._STATE_OK_CACHE["cfg"] = None
+    r = server.mw_native_callv(obj="0x1", func="0x2")
+    data = r.structuredContent
+    assert data["ok"] is False and data["code"] == "NO_BRIDGE_CONFIG"
+    nb._STATE_OK_CACHE["cfg"] = None
+
+
+def test_callv_slot_mode(fake_bridge):
+    # slot mode: resolved + instance guard
+    r = nb.callv_slot("0x1f2a3b40", "MainWorldProxy", 25)
+    assert r["ok"] is True and int(r["ret"], 16) == 0x1f2a3b50 and r["slot"] == 25
+    # unknown class
+    u = nb.callv_slot("0x1f2a3b40", "NoSuch", 0)
+    assert u["ok"] is False and u["error"] == "class_not_found"
+    # wrong instance -> not_instance guard
+    w = nb.callv_slot("0x1f2a3b41", "MainWorldProxy", 25)
+    assert w["ok"] is False and w["error"] == "not_instance"

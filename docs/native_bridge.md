@@ -69,7 +69,7 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 
 ---
 
-## 3. DLL 能力（协议 v2.6，`protocol=2`）
+## 3. DLL 能力（协议 v2.7.2，`protocol=2`）
 
 - **捕获 `lua_State*`**：对每个加载了 `lua51.dll` / `luajit.dll` 的模块做 IAT hook（`lua_pcall`、`luaL_loadstring`、
   `luaL_loadbuffer`、`lua_resume`、`lua_gettop`），首次调用即记录 `lua_State*`；不同 `lua_State` 指针按 ≤8 个去重计数，`capture` 事件节流至最多 1 条/秒（v2.2 修复游戏多状态切换时每帧刷屏，曾累积 155k 条 / 25MB 日志）。注入后 `watch_thread` 每 500ms 重试安装 hooks（最长 5 分钟、幂等跳过已挂钩槽位），
@@ -97,6 +97,8 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 | GET | `/modules` | 游戏进程已加载模块列表（注入诊断） |
 | GET | `/rtti` | **RTTI 类索引（v2.5，L1 地基）**：无参返回摘要 `{ok, module, image_base, td/col/vtable/classes 计数, build_ms}`；`?name=X` 返回该类 `{name, qualified, vtables:[{rva,funcs}]}`。算法与版本无关（vtable[-1]->COL->TypeDescriptor 反查），旧版 V 类前缀自动剥离匹配；只读磁盘 mmap，不触游戏内存；feature 组 `rtti` 可经 /config 启停 |
 | GET | `/objects` | **L1 对象层（v2.6）**：`?name=Class&read=64&max=20&scan_mb=4096` 堆扫描查找 RTTI 类的存活实例（qword == 运行时模块基址 + vtable RVA，VirtualQuery 枚举 + ReadProcessMemory 分块自防护读，纯只读崩溃安全）；返回 `{instances:[{addr,region_type,protect,hex}], instances_found, truncated, scan_capped, scanned_mb, elapsed_ms}`；feature 组 `objects` 可经 /config 启停 |
+| GET | `/probe` | **任意只读内存读（v2.7）**：`?addr=0x1A2B3C&read=64` 经 ReadProcessMemory(self) 读任意地址（1~512B，坏页结构化 read_failed 不崩游戏）；返回 hex + qwords（前 8 个 qword 解码）+ module_rva（地址在游戏模块内时，可回溯离线类身份） |
+| GET | `/callv` | **L1 直调（v2.7.1/2.7.2）**：推荐槽模式 `?obj=0x..&name=Class&slot=N[&arg1=&arg2=&arg3=]`——从 RTTI 类的运行时虚表内存解析函数地址并校验 obj->vtable 归属（not_instance 护栏）；原始模式 `?obj=&func=` 仅限交叉验证；返回 rax + elapsed_us（实测 0.2~0.5μs） |
 | GET | `/config` | **运行时功能开关表（v2.4）**：`{ok, version, features:{lua,batch,wait,watch,stream,logs,api,modules,session,config}, persist_file, always_on}` |
 | GET | `/logs?since=&limit=&level=&event=` | 日志环游标分页；`level` 为最低级别过滤（debug<info<warn<error），`event` 精确匹配；返回 `{ok, next, oldest, count, truncated, logs}` |
 | GET | `/api?path=&prefix=&depth=&limit=` | Lua API 反射 |
@@ -385,3 +387,25 @@ RTTI 层（§3.11）解决了「类 → vtable RVA」；对象层解决「这个
 - **静态分析修正**：SB slot24"转发 this+0x18"不成立——+0x18 实为数据（0xE2FDD2E0）非指针；
   内嵌对象在 +0x30（self+0xC0 处）。后续探针以 +0x30 为内嵌对象基点。
 - 性能：2433MB 扫描冷态 ~2.5s、热态 ~0.9s。
+
+## 3.13 v2.7：直调基建（/probe + /callv）与首个原生直调闭环
+
+### /probe（v2.7）
+任意地址只读读（RPM self，坏页结构化失败）。真机价值立现：
+- 解码 SB 实例 `+0x30` → 指向堆内自引用槽表（非模块 vtable 的多态对象）——
+  修正了"slot24 转发内嵌对象"的静态推断；
+- vtable 指针探测 `module_rva` 直通验证（0x39a42c8 精确回溯）。
+
+### /callv（v2.7.1 → v2.7.2）
+- v2.7.1 原始模式只校验"func 在模块内"——**手工偏移（slot25 RVA+0x1b0）执行了指令中段，
+  崩掉了游戏**（唯一的崩溃事件，根因清晰）；
+- v2.7.2 槽模式成为唯一推荐：`name=Class&slot=N` → 桥内从 RTTI 类运行时虚表内存取函数地址，
+  先校验 `obj->vtable` 属于该类（not_instance），杜绝手工地址；
+- **真机闭环（地图 31024076992189 编辑态）**：MainWorldProxy @0x137553450
+  - 槽 25（`mov rax,[rcx+8]; ret`）：ret == RPM 真值 `[obj+8]`，**MATCH**；
+  - 槽 15（复合 getter `(inner->0x16c<<12)^inner->0x168`）：ret 与 RPM 逐字段计算**精确 MATCH**；
+  - not_instance 护栏实测生效；原生调用耗时 **0.2~0.5μs**（HTTP 往返 ~7ms 占大头）；
+- 语义副产品：MainWorldProxy 是薄代理（真实对象 `this+0x8`）；`inner+0x168/0x16c`
+  两值跨进程实例稳定（疑似地图常量），slot15 是确定性纯函数——直调约定完全可信；
+- 方块写入路径排查：SetBlockTickCommand / TLFrameEventSetBlock / BlockBaseTable /
+  ScriptBridgeBlock 编辑态全部 0 存活（命令类为瞬态对象），批量写直调的目标类待下一轮定位。

@@ -924,6 +924,43 @@ def mw_native_objects(name: str, read_bytes: int = 64, max_results: int = 20, sc
 
 
 @mcp.tool(annotations=RO)
+def mw_native_probe(addr: str, read: int = 64) -> Any:
+    """读取游戏进程内任意地址的内存（原生桥 v2.7+，只读、崩溃安全）。
+
+    经 ReadProcessMemory(self) 读取 addr 处 read 字节（1~512，默认 64）：
+    未映射/已释放页返回结构化 read_failed 错误，绝不崩游戏。
+    返回 hex 原始字节 + qwords（前 8 个 qword 解码，便于看指针/虚表）；
+    地址落在游戏模块内时附带 module_rva，可与 sdk_verify/vtable_disasm 离线交叉定位类身份。
+    典型用法：mw_native_objects 找到实例 → probe 实例+0x30 等字段偏移 → 解码内嵌对象 vtable。
+    addr 为十六进制字符串（可带 0x 前缀）。"""
+    return _safe_call("mw_native_probe", native_bridge.probe, addr, read)
+
+
+@mcp.tool(annotations=RO)
+def mw_native_callv_slot(obj: str, name: str, slot: int, arg1: int = 0, arg2: int = 0, arg3: int = 0) -> Any:
+    """按类名+槽号的直调（原生桥 v2.7.2+，callv 的推荐形式）。
+
+    从 RTTI 验证过的类 name 的运行时虚表内存解析槽 slot 的函数地址，并先校验
+    obj->vtable 属于该类（实例归属护栏），再调用 func(obj, arg1..3) 返回 rax 与 elapsed_us。
+    不接受手工推导的函数地址（错误的指令中段地址曾崩过游戏）。槽语义必须先经
+    tools/vtable_disasm.py 离线反汇编验证，只调用已证实的纯 getter（如 MainWorldProxy 槽 25）。
+    obj 为十六进制字符串，slot 从 0 起，arg* 为非负整数。"""
+    return _safe_call("mw_native_callv_slot", native_bridge.callv_slot, obj, name, slot, arg1, arg2, arg3)
+
+
+@mcp.tool(annotations=RO)
+def mw_native_callv(obj: str, func: str, arg1: int = 0, arg2: int = 0, arg3: int = 0) -> Any:
+    """直接调用游戏原生方法（原生桥 v2.7.1+，L1 收益端点）。
+
+    以 MS x64 约定调用 func(obj, arg1, arg2, arg3)（rcx=obj），返回 rax 与 elapsed_us。
+    安全护栏：func 必须落在游戏模块映像内；obj 调用前经 RPM 校验可读；feature 组 callv 可经
+    mw_native_config 启停。槽语义必须先离线验证（tools/vtable_disasm.py 反汇编），只调用已证实的
+    纯 getter——例如 MainWorldProxy 槽 25（mov rax,[rcx+8]; ret，返回内层对象指针）。
+    obj/func 为十六进制字符串（可带 0x 前缀），arg* 为非负整数（rdx/r8/r9 寄存器）。"""
+    return _safe_call("mw_native_callv", native_bridge.callv, obj, func, arg1, arg2, arg3)
+
+
+@mcp.tool(annotations=RO)
 def mw_native_capabilities() -> Any:
     """原生桥自描述：版本、协议、已启用特性（sessions / batch / api_reflect / logs / lua_timeout）、端点清单与限制。
     用于确认当前注入的 DLL 是否支持日志、会话、批处理与超时保护。"""
