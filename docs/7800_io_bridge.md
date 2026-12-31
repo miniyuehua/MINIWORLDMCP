@@ -58,7 +58,8 @@ minworld_mcp/server.py  ── 73 个 MCP 工具（ToolAnnotations + 审计 + co
 ### 实装细节
 
 - **会话自动登录**：预制体类工具先 `mcp_status`，`prefab_logged_on=false` 时自动 `init_session(owid)`。
-  `owid`（地图 owner id，用于定位 `data/w<id>/scenetree/prefab`）优先取配置 `official_owid`，否则取数据目录下最近修改的 `w<数字>` 地图目录。
+  `owid`（地图 owner id，用于定位 `data/w<id>/scenetree/prefab`）优先级：**工具参数 `owid` > 配置 `official_owid`（已加入 `mw_update_config` 白名单）> 数据目录下最近修改的 `w<数字>` 地图目录**。
+  首次 `init_session` 未登录时等待 0.3s 自动重试一次；`OWID_UNKNOWN` 错误会列出候选目录；`mw_7800_status` 额外返回 `owid_candidates`（最多 5 个，按修改时间倒序）供多地图时确认。
   `init_session` 的 skill 子会话失败时仍视为预制体登录成功（以 `mcp_status.prefab_logged_on` 为准）。
 - **资源过滤**：列脚本要用 `asset_kind="script"`（小写）才完整返回；`asset_kind="SCRIPT"` 会被忽略并返回全量采样。
 - **错误归一**：7800 的 `_is_error` 文本映射成 `OFFICIAL_MCP_OFFLINE` / `SESSION_UNAVAILABLE` / `NOT_FOUND` / `INVALID_PARAMS` / `TIMEOUT` / `OFFICIAL_TOOL_ERROR`，

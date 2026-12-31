@@ -84,6 +84,30 @@ def _clean(r: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 会话（预制体管理器登录）
 # ---------------------------------------------------------------------------
+def owid_candidates(limit: int = 5) -> list[dict[str, Any]]:
+    """列出数据目录下的地图目录 ``w<数字>``（按最近修改时间倒序），用于 owid 推断与排错。"""
+    cfg = get_config()
+    base = Path(str(cfg.get("game_data_dir") or ""))
+    if not base.exists():
+        return []
+    try:
+        entries = list(base.iterdir())
+    except OSError:
+        return []
+    out: list[dict[str, Any]] = []
+    for p in entries:
+        m = re.fullmatch(r"w(\d{6,})", p.name)
+        if not (m and p.is_dir()):
+            continue
+        try:
+            mt = p.stat().st_mtime
+        except OSError:
+            continue
+        out.append({"owid": int(m.group(1)), "mtime": round(mt, 3), "path": str(p)})
+    out.sort(key=lambda x: x["mtime"], reverse=True)
+    return out[:max(1, int(limit))]
+
+
 def guess_owid() -> int | None:
     """推断当前地图 owid：配置 ``official_owid`` 优先，否则取数据目录下最近修改的 ``w<数字>`` 地图目录。"""
     cfg = get_config()
@@ -93,42 +117,54 @@ def guess_owid() -> int | None:
             return int(explicit)
         except (TypeError, ValueError):
             pass
-    base = Path(str(cfg.get("game_data_dir") or ""))
-    if not base.exists():
-        return None
-    best: tuple[float, int] | None = None
-    for p in base.iterdir():
-        m = re.fullmatch(r"w(\d{6,})", p.name)
-        if not (m and p.is_dir()):
-            continue
-        try:
-            mt = p.stat().st_mtime
-        except OSError:
-            continue
-        if best is None or mt > best[0]:
-            best = (mt, int(m.group(1)))
-    return best[1] if best else None
+    cands = owid_candidates(limit=1)
+    return cands[0]["owid"] if cands else None
 
 
-def ensure_session(om: OfficialMCPClient | None = None) -> tuple[OfficialMCPClient, dict[str, Any] | None]:
-    """确保预制体管理器已登录（``init_session(owid)`` 幂等；skill 子会话失败不算整体失败）。"""
+def ensure_session(om: OfficialMCPClient | None = None, owid: int | None = None,
+                   retries: int = 2) -> tuple[OfficialMCPClient, dict[str, Any] | None]:
+    """确保预制体管理器已登录（``init_session(owid)`` 幂等；skill 子会话失败不算整体失败）。
+
+    ``owid`` 优先级：显式参数 > 配置 ``official_owid`` > 数据目录下最近修改的地图目录。
+    首次 ``init_session`` 未登录时会短暂等待后重试，避免偶发超时直接失败。
+    """
     om = om or _om()
     st, err = _call(om, "mcp_status", {}, timeout=8.0)
     if err:
         return om, err
     if st.get("prefab_logged_on"):
         return om, None
-    owid = guess_owid()
-    if not owid:
-        return om, _err("OWID_UNKNOWN", "无法确定当前地图 owid：请在配置里设置 official_owid（地图目录名 w 后的数字）。", retryable=True)
-    init_res, init_err = _call(om, "init_session", {"owid": owid}, timeout=40.0)
-    st2, err2 = _call(om, "mcp_status", {}, timeout=8.0)
-    if err2:
-        return om, err2
-    if st2.get("prefab_logged_on"):
-        return om, None
-    detail = init_err.get("error", {}).get("message") if init_err else (init_res or {}).get("error")
-    return om, _err("SESSION_UNAVAILABLE", f"init_session(owid={owid}) 未能登录预制体管理器: {detail}",
+    target: int | None = None
+    if owid:
+        try:
+            target = int(owid)
+        except (TypeError, ValueError):
+            target = None
+    if not target:
+        target = guess_owid()
+    if not target:
+        cands = owid_candidates(limit=5)
+        hint = ("；候选：" + ", ".join(f"w{c['owid']}" for c in cands)) if cands else ""
+        return om, _err("OWID_UNKNOWN",
+                        "无法确定当前地图 owid：请传 owid 参数或在配置里设置 official_owid（地图目录名 w 后的数字）" + hint,
+                        retryable=True)
+    attempts = max(1, int(retries))
+    detail: Any = None
+    for attempt in range(attempts):
+        init_res, init_err = _call(om, "init_session", {"owid": target}, timeout=40.0)
+        st2, err2 = _call(om, "mcp_status", {}, timeout=8.0)
+        if err2:
+            return om, err2
+        if st2.get("prefab_logged_on"):
+            return om, None
+        if init_err:
+            e = init_err.get("error")
+            detail = e.get("message") if isinstance(e, dict) else str(e)
+        else:
+            detail = (init_res or {}).get("error")
+        if attempt + 1 < attempts:
+            time.sleep(0.3)
+    return om, _err("SESSION_UNAVAILABLE", f"init_session(owid={target}) 未能登录预制体管理器: {detail}",
                     retryable=True)
 
 
@@ -156,6 +192,7 @@ def status() -> dict[str, Any]:
             "libs": st.get("libs"),
             "skill_session": st.get("skill_session"),
             "owid_guess": guess_owid(),
+            "owid_candidates": owid_candidates(limit=5),
         })
         try:
             out["tools_count"] = len(om.list_tools())
@@ -235,7 +272,7 @@ def prefabs(action: str = "list", uuid: str = "", prefab_uuid: str = "", node_uu
     - ``action="components"``：``list_node_components(prefab_uuid, node_uuid)``
     - ``action="schema"``：``get_component_schema_for_node(prefab_uuid, node_uuid, component_name)``
     """
-    om, err = ensure_session()
+    om, err = ensure_session(owid=owid)
     if err:
         return err
     base: dict[str, Any] = {}
@@ -277,7 +314,7 @@ def node_edit(action: str, prefab_uuid: str = "", node_uuid: str = "", node_type
               name: str = "", parent_uuid: str = "", active: bool | None = None,
               confirm: bool = False, owid: int | None = None) -> dict[str, Any]:
     """预制体节点编辑：``action=add|set_props|remove``。remove 属于破坏性操作，必须 ``confirm=True``。"""
-    om, err = ensure_session()
+    om, err = ensure_session(owid=owid)
     if err:
         return err
     base: dict[str, Any] = {}
@@ -322,7 +359,7 @@ def component_edit(action: str, prefab_uuid: str = "", node_uuid: str = "",
                    component_name: str = "", confirm: bool = False,
                    owid: int | None = None) -> dict[str, Any]:
     """节点组件编辑：``action=add|remove``。remove 必须 ``confirm=True``。"""
-    om, err = ensure_session()
+    om, err = ensure_session(owid=owid)
     if err:
         return err
     base: dict[str, Any] = {}
@@ -351,7 +388,7 @@ def component_edit(action: str, prefab_uuid: str = "", node_uuid: str = "",
 def property_set(prefab_uuid: str, node_uuid: str, component_name: str,
                  property_name: str, value: Any, owid: int | None = None) -> dict[str, Any]:
     """设置组件属性（``set_property``，值的格式取决于 SceneData 类型）。"""
-    om, err = ensure_session()
+    om, err = ensure_session(owid=owid)
     if err:
         return err
     args: dict[str, Any] = {
@@ -370,7 +407,7 @@ def transform_set(prefab_uuid: str, node_uuid: str, position: list[float] | None
     """设置节点 position / rotation / scale（``set_transform``，至少给一项）。"""
     if position is None and rotation is None and scale is None:
         return _err("INVALID_PARAMS", "至少要给 position / rotation / scale 之一")
-    om, err = ensure_session()
+    om, err = ensure_session(owid=owid)
     if err:
         return err
     args: dict[str, Any] = {"prefab_uuid": prefab_uuid, "node_uuid": node_uuid}

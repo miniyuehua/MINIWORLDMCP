@@ -21,6 +21,14 @@ GAME_EXE = "MiniGameApp.exe"
 INNER_LAUNCHER_EXE = "iworldpc.exe"
 MICRO_LAUNCHER_EXE = "MicroMiniNew.exe"
 
+MAX_UNINSTALL_SUBKEYS = 2000  # 注册表卸载项枚举上限（仅防御性上限，正常远小于此值）
+# 常见安装目录相对各盘根的布局（最后一段固定为启动器目录名；"花生搬家" 是部分第三方安装包的默认目录名）
+INSTALL_DIR_HINTS: tuple[tuple[str, ...], ...] = (
+    ("miniworldLauncher",),
+    ("MiniWorld", "miniworldLauncher"),
+    ("花生搬家", "miniworldLauncher"),
+)
+
 _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
 _k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
@@ -80,6 +88,22 @@ def snapshot_game_processes() -> dict[str, list[dict[str, Any]]]:
     return out
 
 
+def _logical_drives() -> list[str]:
+    """Enumerate present drive roots (e.g. ["C:/", "D:/"]); falls back to C/D/E."""
+    try:
+        mask = int(_k32.GetLogicalDrives())
+        drives = [f"{chr(ord('A') + i)}:/" for i in range(26) if mask & (1 << i)]
+        if drives:
+            return drives
+    except Exception:  # noqa: BLE001
+        pass
+    return ["C:/", "D:/", "E:/"]
+
+
+def _candidate_install_dirs() -> list[Path]:
+    return [Path(drive, *parts) for drive in _logical_drives() for parts in INSTALL_DIR_HINTS]
+
+
 def _auto_detect_install_dir() -> Path | None:
     raw_cfg = str(get_config().get("game_install_dir") or "").strip()
     cfg_dir = Path(raw_cfg) if raw_cfg else None
@@ -93,11 +117,14 @@ def _auto_detect_install_dir() -> Path | None:
     ]:
         try:
             with winreg.OpenKey(root, sub) as key:
-                i = 0
-                while i < 500:
+                subkeys: list[str] = []
+                try:
+                    for i in range(MAX_UNINSTALL_SUBKEYS):
+                        subkeys.append(winreg.EnumKey(key, i))
+                except OSError:
+                    pass  # end of subkeys
+                for subname in subkeys:
                     try:
-                        subname = winreg.EnumKey(key, i)
-                        i += 1
                         with winreg.OpenKey(key, subname) as sk:
                             try:
                                 dn, _ = winreg.QueryValueEx(sk, "DisplayName")
@@ -113,14 +140,13 @@ def _auto_detect_install_dir() -> Path | None:
                                     except OSError:
                                         continue
                     except OSError:
-                        break
+                        continue
         except OSError:
             continue
     # Common drive scan (shallow)
-    for drive in ("D:/", "E:/", "C:/"):
-        for cand in (Path(drive) / "花生搬家" / "miniworldLauncher", Path(drive) / "miniworldLauncher", Path(drive) / "MiniWorld" / "miniworldLauncher"):
-            if (cand / MICRO_LAUNCHER_EXE).exists() or (cand / INNER_LAUNCHER_EXE).exists():
-                return cand
+    for cand in _candidate_install_dirs():
+        if (cand / MICRO_LAUNCHER_EXE).exists() or (cand / INNER_LAUNCHER_EXE).exists():
+            return cand
     return cfg_dir if cfg_dir and cfg_dir.exists() else None
 
 

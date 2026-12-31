@@ -22,6 +22,12 @@ def test_config_whitelist_and_ranges(tmp_path: Path, monkeypatch):
         cfg_mod.update_config({"poll_interval": 0.0001})
     with pytest.raises(ValueError):
         cfg_mod.update_config({"batch_per_tick": "not_an_int"})
+    cfg2 = cfg_mod.update_config({"official_owid": 31024076992189})
+    assert cfg2["official_owid"] == 31024076992189
+    with pytest.raises(ValueError):
+        cfg_mod.update_config({"official_owid": "abc"})
+    with pytest.raises(ValueError):
+        cfg_mod.update_config({"official_owid": 0})
 
 
 def test_env_overrides_config_file(tmp_path: Path, monkeypatch):

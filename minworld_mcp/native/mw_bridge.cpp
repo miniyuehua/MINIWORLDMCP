@@ -873,22 +873,28 @@ struct ExecJob {
 static std::mutex g_jobs_mu;
 static std::deque<std::shared_ptr<ExecJob>> g_jobs;
 static std::mutex g_exec_mu;  // serializes callers (one UI-marshalled task at a time)
-static HWND g_hwnd = nullptr;
+static std::atomic<HWND> g_hwnd{nullptr};
 static WNDPROC g_orig_proc = nullptr;
 
 static const char* TIMEOUT_JSON = "{\"ok\":false,\"stage\":\"timeout\",\"error\":\"main thread did not process the request in time\"}";
 static const char* POSTFAIL_JSON = "{\"ok\":false,\"stage\":\"post\",\"error\":\"PostMessage to game window failed\"}";
 
 static std::atomic<DWORD> g_pump_tid{0};
+static std::atomic<int> g_active_conns{0};
+static const int MAX_ACTIVE_CONNS = 64;
 
 static void pump_requests() {
     DWORD self = GetCurrentThreadId();
-    if (g_pump_tid.load() == self) {
-        // Re-entered from inside a running Lua task (e.g. the game pumped messages): defer.
-        if (g_hwnd) PostMessageW(g_hwnd, MW_WM_EXEC, 1, 0);
+    DWORD expected = 0;
+    if (!g_pump_tid.compare_exchange_strong(expected, self)) {
+        if (expected == self) {
+            // Re-entered from inside a running Lua task (e.g. the game pumped messages): defer.
+            HWND h = g_hwnd.load();
+            if (h) PostMessageW(h, MW_WM_EXEC, 1, 0);
+        }
+        // Another thread is already draining the queue; it will pick up any newly queued job.
         return;
     }
-    g_pump_tid.store(self);
     for (;;) {
         std::shared_ptr<ExecJob> job;
         {
@@ -933,6 +939,7 @@ static BOOL CALLBACK enum_windows_cb(HWND h, LPARAM lp) {
 }
 
 static void setup_window_hook() {
+    g_win_infos.clear();
     EnumCtx ctx{GetCurrentProcessId()};
     EnumWindows(enum_windows_cb, (LPARAM)&ctx);
     // pick the largest visible window (main game window)
@@ -942,7 +949,7 @@ static void setup_window_hook() {
     LONG_PTR prev = SetWindowLongPtrW(best.hwnd, GWLP_WNDPROC, (LONG_PTR)&wndproc_hook);
     if (prev) {
         g_orig_proc = (WNDPROC)prev;
-        g_hwnd = best.hwnd;
+        g_hwnd.store(best.hwnd);
         logf("subclassed hwnd=%p tid=%lu area=%lld", (void*)best.hwnd, (unsigned long)best.tid, best.area);
     } else {
         logf("SetWindowLongPtrW failed err=%lu", GetLastError());
@@ -951,7 +958,9 @@ static void setup_window_hook() {
 
 static std::string exec_on_ui(const std::function<std::string(lua_State*)>& task, int timeout_ms) {
     std::lock_guard<std::mutex> lk(g_exec_mu);
-    if (g_hwnd && g_orig_proc) {
+    if (!g_hwnd.load() || !g_orig_proc) setup_window_hook();  // self-heal if the main window appeared late
+    HWND hw = g_hwnd.load();
+    if (hw && g_orig_proc) {
         auto job = std::make_shared<ExecJob>();
         job->task = task;
         job->ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -959,7 +968,7 @@ static std::string exec_on_ui(const std::function<std::string(lua_State*)>& task
             std::lock_guard<std::mutex> jl(g_jobs_mu);
             g_jobs.push_back(job);
         }
-        if (PostMessageW(g_hwnd, MW_WM_EXEC, 0, 0)) {
+        if (PostMessageW(hw, MW_WM_EXEC, 0, 0)) {
             DWORD w = WaitForSingleObject(job->ev, (DWORD)(timeout_ms > 0 ? timeout_ms : 5000));
             if (w == WAIT_OBJECT_0) return job->result;
             job->cancelled.store(true);
@@ -968,8 +977,8 @@ static std::string exec_on_ui(const std::function<std::string(lua_State*)>& task
         job->cancelled.store(true);
         return POSTFAIL_JSON;
     }
-    // fallback: direct call from this thread (only when no window/message pump is available)
-    return task(g_L.load());
+    // Never run Lua on a worker thread: the game's LuaJIT state is not thread-safe.
+    return make_error_json("nowindow", "no game window found for UI-thread marshalling");
 }
 
 static ExecOutcome exec_lua(const std::string& code, const std::string& session, int timeout_ms) {
@@ -1218,7 +1227,7 @@ static std::string health_json() {
     s += ",\"lua_errors\":" + std::to_string((long)g_lua_errors);
     s += ",\"requests\":" + std::to_string((long)g_req_count);
     char b[128];
-    snprintf(b, sizeof(b), ",\"hwnd\":\"0x%llx\",\"uptime_ms\":%llu", (unsigned long long)(uintptr_t)g_hwnd,
+    snprintf(b, sizeof(b), ",\"hwnd\":\"0x%llx\",\"uptime_ms\":%llu", (unsigned long long)(uintptr_t)g_hwnd.load(),
              (unsigned long long)(GetTickCount64() - g_started_ms));
     s += b;
     s += ",\"log_seq\":";
@@ -1240,7 +1249,7 @@ static std::string state_json() {
     char b[256];
     snprintf(b, sizeof(b), "{\"ok\":true,\"lua_state\":%s,\"captures\":%d,\"lua_calls\":%ld,\"hwnd\":\"0x%llx\",\"log_seq\":%lld}",
              g_L.load() ? "true" : "false", g_capture_count.load(), (long)g_lua_calls,
-             (unsigned long long)(uintptr_t)g_hwnd, g_evt_seq);
+             (unsigned long long)(uintptr_t)g_hwnd.load(), g_evt_seq);
     return b;
 }
 
@@ -1525,11 +1534,14 @@ static void handle_api(const std::map<std::string, std::string>& q, std::string&
     out = res;
 }
 
+static const size_t MAX_HEADER_BYTES = 64 * 1024;
+static const size_t MAX_BODY_BYTES = 4 * 1024 * 1024;
+
 static void handle_client(SOCKET s) {
     std::string raw;
     char buf[8192];
     size_t header_end = std::string::npos;
-    while (raw.size() < 1024 * 1024) {
+    while (raw.size() < MAX_HEADER_BYTES) {
         int n = recv(s, buf, sizeof(buf), 0);
         if (n <= 0) break;
         raw.append(buf, n);
@@ -1580,6 +1592,16 @@ static void handle_client(SOCKET s) {
         if (next == std::string::npos) break;
         pos = next + 2;
     }
+    if (content_len > MAX_BODY_BYTES) {
+        send_json(s, "{\"ok\":false,\"error\":\"payload too large (max 4 MiB)\"}", 413);
+        return;
+    }
+    // Authenticate before reading any body so unauthenticated local peers cannot make us allocate/read.
+    if (!g_token.empty() && token_hdr != g_token) {
+        g_req_count++;
+        send_json(s, "{\"ok\":false,\"error\":\"unauthorized\"}", 401);
+        return;
+    }
     if (content_len > body.size()) {
         size_t need = content_len - body.size();
         body.reserve(content_len);
@@ -1594,10 +1616,7 @@ static void handle_client(SOCKET s) {
 
     std::string out;
     int status = 200;
-    if (!g_token.empty() && token_hdr != g_token) {
-        status = 401;
-        out = "{\"ok\":false,\"error\":\"unauthorized\"}";
-    } else if (method == "GET" && path == "/health") {
+    if (method == "GET" && path == "/health") {
         out = health_json();
     } else if (method == "GET" && path == "/state") {
         out = state_json();
@@ -1639,6 +1658,7 @@ static DWORD WINAPI client_thread(LPVOID param) {
     setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tmo, sizeof(tmo));
     handle_client(c);
     closesocket(c);
+    g_active_conns.fetch_sub(1);
     return 0;
 }
 
@@ -1665,9 +1685,15 @@ static DWORD WINAPI server_thread(LPVOID) {
     for (;;) {
         SOCKET c = accept(srv, nullptr, nullptr);
         if (c == INVALID_SOCKET) { Sleep(10); continue; }
+        if (g_active_conns.load() >= MAX_ACTIVE_CONNS) {
+            send_json(c, "{\"ok\":false,\"error\":\"too many concurrent connections\"}", 503);
+            closesocket(c);
+            continue;
+        }
+        g_active_conns.fetch_add(1);
         HANDLE th = CreateThread(nullptr, 0, client_thread, (LPVOID)(uintptr_t)c, 0, nullptr);
         if (th) CloseHandle(th);
-        else { handle_client(c); closesocket(c); }
+        else { handle_client(c); closesocket(c); g_active_conns.fetch_sub(1); }
     }
     return 0;
 }

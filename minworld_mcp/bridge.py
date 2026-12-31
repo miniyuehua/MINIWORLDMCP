@@ -14,6 +14,13 @@ BEACON_FILE = "mw_mcp_beacon.json"
 INDEX_FILE = "cmd_index.json"
 PRUNE_DIRS = {"m0", "http", "mods", ".git", ".venv", "venv", "Cache", "GPUCache", "DawnCache", "node_modules", "__pycache__"}
 
+BEACON_FRESH_SEC = 12.0      # status 判定“在线”的新鲜度阈值
+BEACON_STALE_SEC = 25.0      # 心跳超过该秒数才判定桥离线（beacon 约 2.5s 一次，容忍 ~10 次卡顿）
+STALE_GRACE_SEC = 4.0        # 等待指令开始后的宽限期，避免短指令误判
+SCAN_BUDGET_SEC = 1.5        # discover_channels 全盘式扫描的时间预算
+SCAN_MAX_DIRS = 2000         # discover_channels 最多检查的目录数
+CMD_INDEX_TTL_SEC = 600.0    # cmd_index 中待执行指令的有效期（更早的视为陈旧并剔除）
+
 
 class BridgeError(RuntimeError):
     pass
@@ -87,7 +94,7 @@ class FileBridge:
                 return
             try:
                 age = time.time() - bp.stat().st_mtime
-                if age > 15:
+                if age > BEACON_STALE_SEC:
                     return
                 data = json.loads(bp.read_text(encoding="utf-8"))
                 if data.get("token") == self.token:
@@ -99,24 +106,30 @@ class FileBridge:
         for d in [self.bridge_dir, *self._cached_dirs]:
             check_dir(d)
 
-        # 深度受限搜索沙盒重定向目录（避免扫全盘）
+        # 深度受限搜索沙盒重定向目录（带时间与目录数预算，避免全盘扫描拖慢工具调用）
         if not found:
+            deadline = time.monotonic() + SCAN_BUDGET_SEC
+            visited = 0
+            stop = False
             for root in self._candidate_roots():
-                if not root.exists():
+                if stop or not root.exists():
                     continue
                 try:
                     for cur, dirs, _files in os.walk(root):
+                        visited += 1
+                        if visited > SCAN_MAX_DIRS or time.monotonic() > deadline:
+                            stop = True
+                            break
                         depth = len(Path(cur).relative_to(root).parts)
                         dirs[:] = [d for d in dirs if d not in PRUNE_DIRS and not d.startswith(".")]
                         if depth >= max_depth:
                             dirs[:] = []
                         check_dir(Path(cur))
                         if found:
+                            stop = True
                             break
                 except Exception:
                     continue
-                if found:
-                    break
 
         # 去重并保持顺序
         uniq: list[Path] = []
@@ -139,7 +152,7 @@ class FileBridge:
                 beacons.append(b)
             except Exception as e:
                 beacons.append({"beacon_dir": str(d), "error": str(e)})
-        fresh = [b for b in beacons if b.get("beacon_age_sec", 999) < 12]
+        fresh = [b for b in beacons if b.get("beacon_age_sec", 999) < BEACON_FRESH_SEC]
         return {
             "online": len(fresh) > 0,
             "bridge_dir": str(self.bridge_dir),
@@ -163,10 +176,10 @@ class FileBridge:
                     cid = f[4:-5]
                     res_p = d / f"res_{cid}.json"
                     cmd_p = d / f
-                    # 已有结果的或超过10分钟的陈旧指令从索引剔除
+                    # 已有结果的或超过有效期的陈旧指令从索引剔除
                     if res_p.exists():
                         continue
-                    if cmd_p.exists() and time.time() - cmd_p.stat().st_mtime < 600:
+                    if cmd_p.exists() and (time.time() - cmd_p.stat().st_mtime) < CMD_INDEX_TTL_SEC:
                         names.append(f)
             except Exception:
                 pass
@@ -208,11 +221,11 @@ class FileBridge:
                     except (json.JSONDecodeError, UnicodeDecodeError, OSError):
                         # 文件正在写入或暂时被占用，下一轮再读
                         pass
-                # 心跳存活联动：beacon 每 10 tick（默认约 2.5s）刷新一次；连续 15s 未刷新视为桥已离线，
+                # 心跳存活联动：beacon 每 10 tick（默认约 2.5s）刷新一次；连续 BEACON_STALE_SEC 未刷新视为桥已离线，
                 # 提前失败（最多能节省一半以上的无效超时等待），同时避免误伤单次几秒内的正常长调用。
                 try:
                     age = time.time() - beacon_path.stat().st_mtime
-                    if age > 15.0 and time.monotonic() - (deadline - timeout) > 4.0:
+                    if age > BEACON_STALE_SEC and time.monotonic() - (deadline - timeout) > STALE_GRACE_SEC:
                         raise BridgeOfflineError(
                             f"指令 {action} 等待期间 Lua 桥心跳已停止刷新（beacon 已 {age:.1f}s 未更新），脚本或地图可能已停止运行"
                         )

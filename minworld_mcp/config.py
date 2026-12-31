@@ -116,6 +116,7 @@ _ALLOWED_CONFIG_SCHEMA: dict[str, tuple[type, tuple[float, float] | None]] = {
     "script_recipe_path": (str, None),
     "input_helper_idle_timeout": (int, (60, 86400)),
     "official_mcp_url": (str, None),
+    "official_owid": (int, (1, 10**18)),
 }
 
 

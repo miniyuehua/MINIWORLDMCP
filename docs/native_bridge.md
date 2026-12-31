@@ -115,7 +115,8 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
   操作白名单 `ping / status / inject / shutdown / modules / reload / probe / hijack`；不接受任意命令。
 - **DLL 白名单**：`inject` 只允许固定的随包路径 `minworld_mcp/native/mw_bridge.dll`（SHA-256 随结果返回）；目标进程名必须精确等于 `MiniGameApp.exe`。
 - **自更新**：`reload` 由提权父进程以 `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP` 直接派生新助手（继承管理员令牌，无需再 UAC）。
-- **原生桥端口**：只绑回环、必须 Token；DLL 不做文件/网络外连，不读写磁盘（除配置/日志路径外）。
+- **原生桥端口**：只绑回环、必须 Token；先鉴权再读请求体（401 不读取 body），`Content-Length` > 4 MiB 直接 413，并发连接上限 64（超出 503），每连接收/发超时 15s；DLL 不做文件/网络外连，不读写磁盘（除配置/日志路径外）。
+- **线程安全**：Lua 只在游戏 UI 线程执行（`WndProc` 子类 + 任务队列 + `WM_APP`）；任务泵用 `compare_exchange` 防重入/并发竞态，`g_hwnd` 为原子变量；若找不到主窗口则返回 `stage:"nowindow"`，绝不从工作线程直接调用 Lua（LuaJIT 状态非线程安全）。
 - **UAC 流程**：用户双击 `tools/start_native_bridge_admin.bat`（按 `%~dp0` 定位，可随仓库放到任意路径/盘符）→ 同意 UAC；之后本会话内无需再操作。pip 安装场景由 `launchers.ensure_launcher_bat("native_helper")` 生成到 `<runtime>/tools/`。
 
 ---

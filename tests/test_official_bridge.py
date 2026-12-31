@@ -244,3 +244,47 @@ def test_lua_run_is_submit_only(monkeypatch):
     assert name == "create_script_component" and args["uiid"] == "mw_mcp_runner"
     assert "return 1" in args["code"] and "pcall(function()" in args["code"]
     assert args["code"].rstrip().endswith("return Script")
+
+
+def test_ensure_session_uses_explicit_owid_and_retries(monkeypatch):
+    state = {"logged": False, "init_calls": 0}
+
+    def mcp_status(_args):
+        return {"prefab_logged_on": state["logged"]}
+
+    def init_session(args):
+        state["init_calls"] += 1
+        assert args == {"owid": 999}
+        if state["init_calls"] >= 2:  # 第一次模拟瞬时失败，第二次成功
+            state["logged"] = True
+        return {"_is_error": False}
+
+    fake = FakeOM({"mcp_status": mcp_status, "init_session": init_session,
+                   "list_prefabs": {"prefabs": {}, "total": 0}})
+    _patch_om(monkeypatch, fake)
+    monkeypatch.setattr(ob, "guess_owid", lambda: 111)  # 显式 owid 必须优先于推断值
+    r = ob.prefabs(action="list", owid=999)
+    assert r["ok"] is True
+    assert state["init_calls"] == 2
+
+
+def test_owid_candidates_sorted_and_unknown_message(monkeypatch, tmp_path):
+    old = tmp_path / "w11111111111111"
+    new = tmp_path / "w22222222222222"
+    (tmp_path / "w0").mkdir()
+    old.mkdir()
+    new.mkdir()
+    past = time.time() - 5000
+    os.utime(old, (past, past))
+    monkeypatch.setattr(ob, "get_config", lambda: {"game_data_dir": str(tmp_path)})
+    cands = ob.owid_candidates(limit=5)
+    assert [c["owid"] for c in cands] == [22222222222222, 11111111111111]
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    monkeypatch.setattr(ob, "get_config", lambda: {"game_data_dir": str(empty)})
+    fake = FakeOM({"mcp_status": {"prefab_logged_on": False}})
+    _patch_om(monkeypatch, fake)
+    r = ob.prefabs(action="list")
+    assert r["ok"] is False and r["error"]["code"] == "OWID_UNKNOWN"
+    assert "official_owid" in r["error"]["message"]
