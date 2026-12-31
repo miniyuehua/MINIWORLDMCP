@@ -22,10 +22,12 @@ libSandboxGame.dll 的绝大多数虚表槽**不是本 DLL 代码**，而是 6 �
 
 | 虚表 | RVA | RTTI | 实现分布 |
 |---|---|---|---|
-| VT1（主） | 0x37b19a8 | `.?AVBlockOperation@@` | 77/80 槽 → libSandboxEngineDriver.dll |
-| VT2（附属） | 0x37b1e18 | `.?AVStreamBuffer@MNSandbox@@` | 18/20 槽 → libSandboxEngineDriver.dll |
+| 主虚表 | 0x37b19a8 | `.?AVBlockOperation@@`（COL 0x3a989b8） | 136/139 槽 → libSandboxEngineDriver.dll；尾部槽 133-138 为本 DLL 的 Inner_* |
+| 第二基类虚表 | 0x37b1e08 | `.?AVBlockOperation@@`（COL 0x3a98ac0） | 全部 thunk → libSandboxEngineDriver.dll |
+| StreamBuffer 虚表 | 0x37b1e18 | `.?AVStreamBuffer@MNSandbox@@`（COL 0x3a98c68） | 18/20 槽 → libSandboxEngineDriver.dll |
 
-注意：0x37b1e08/0x37b1e10 处是 COL 指针，StreamBuffer 真实虚表从 0x37b1e18 开始。
+注意：主虚表跨 0x37b19a8~0x37b1df8（139 槽）；0x37b1e00/0x37b1e10 分别是
+BlockOperation 第二基类与 StreamBuffer 的 COL。
 VT2 后紧跟 BlockOperation **方法名字符串表**（0x37b1eb8~0x37b2000，rip 相对引用唯一）。
 
 ## 3. 方法名金矿（0x37b1eb8 起）
@@ -80,18 +82,63 @@ StreamBuffer 方法簇位于 libSandboxEngineDriver.dll 0x2e6000~0x2e9500。
 - BlockOperation 编辑态 2 个持久实例：0xe45d68a0 / 0xe45d6b20（跨扫描稳定）
 - 实例 2 `+0x10` = 0xe4470370 = MainWorldProxy 内层世界核心
 
-## 7. 阶段 2 路线（把静态 RE 换成运行时嗅探，性价比最高）
+## 7. 阶段 2 结果（2027-01-01 运行时嗅探 + 虚调用面分析）
 
-纯静态推进到"可直调"还需多层结构逆向（StreamBuffer 数据格式、shared_ptr 控制块、
-param2 数据结构），建议改为**运行时辅助**：
+### 7.1 主虚表槽位修正（关键）
 
-1. **参数嗅探**：通过 `/probe` 快照 BlockOperation 实例 +0x290/+0x2b8 上下文；
-   用 Lua 触发一次真实放置（L0 已通），前后 diff 世界核心内存，定位写入缓冲。
-2. **槽位标定**：`/callv` 槽模式扫 BlockOperation VT1 无副作用槽（getter 类），
-   配合 thunk_map 静态语义建立 `slot_semantics.json` 知识库初版。
-3. **直调候选**：优先验证 StreamBuffer 槽 15（0x2e6010，`sub rsp,0x90` 重型函数）
-   与槽 17（0x2e8cc0）——执行链的下一层。
-4. MWP 槽 17-23（sar 4 分块坐标重型 API）重新纳入候选：可能与 Inner_* 同源。
+BlockOperation 主虚表 0x37b19a8 实际有 **139 槽**（此前 maxfuncs=80 读少了），
+尾部槽位静态语义已确认（.rdata 直接引用，非 thunk）：
+
+| 槽 | 偏移 [vt+8N] | 实现 | 语义 |
+|---|---|---|---|
+| 133 | +0x428 | 0x21dbbd0 | Inner_PlaceBlock |
+| 134 | +0x430 | 0x21dbdb0 | **Inner_PlaceBlockVec（批量放置）** |
+| 135 | +0x438 | 0x21d8c70 | Inner_DestroyBlock |
+| 136 | +0x440 | 0x21d8e60 | Inner_DestroyBlockVec |
+| 137 | +0x448 | 0x21db400 | Inner_MoveBlock |
+| 138 | +0x450 | 0x21db5e0 | Inner_MoveBlockVec |
+
+虚表结束于 0x37b1e00（其后 0x37b1e00=第二基类 COL、0x37b1e08=第二基类虚表、
+0x37b1e10=StreamBuffer COL、0x37b1e18=StreamBuffer 虚表）。
+
+### 7.2 实例拓扑修正
+
+两个 /objects "实例"实为**同一对象的两个子对象**：
+0xe45d6b20 = 0xe45d68a0 + 0x280（第二基类 subobject，vtable 0x37b1e08）。
+直调目标实例 = **0xe45d68a0**（主虚表持有者，槽 133-138 可用）。
+
+### 7.3 槽 134 直调签名（由调用方 0x1e8ca40 反汇编确认）
+
+```
+bool Inner_PlaceBlockVec(this, payload*)
+  - payload 由 libEngine.dll ctor [IAT 0x349f740](rcx=&tmp, rdx=param2 或默认 0x34f5c03) 构造
+  - 调用方链: caller this+0x148 → +0x1a8 → BlockOperation 对象
+  - 核心 0x21d4e50: [0x34a5330](op, key=0x21d5ac0(0), payload) 附到 StreamBuffer op
+  - StreamBuffer::execute 槽14(EngineDriver 0x2e6e30): 校验 [op+0x30](数据指针)/[op+0x38](长度)
+    → 槽16(vtable+0x80, 0x2e91d0) 脏标记通知 → 更外层完成 chunk 应用
+```
+
+payload 疑似**序列化命令/字符串缓冲**（op+0x30/0x38 = ptr/len 结构，
+与 ScriptBridge 内联字符串 "/templ..." 模式呼应），待运行时抓包确认。
+
+### 7.4 运行时嗅探结果
+
+- L0 Lua 写入（mw_block_place_blocks，3600 块 4s 完成）**不经过 BlockOperation/StreamBuffer**
+  （在飞扫描 0 命中，实例快照放置前后零变化）——Lua 走的是另一条直写路径。
+  含义：L1 直调要补的不是"Lua 能不能写"，而是**绕过 Lua 的引擎级批量入口**。
+- 虚调用面：槽 133-138 在 .text 有 60+ 个调用函数（引擎高频 API），
+  每个调用方都先经 `this+0x148 → +0x1a8` 链取 BlockOperation。
+
+## 8. 阶段 3 路线
+
+1. **payload 抓包（首选）**：槽 134 在调用方构造 payload 后立即调用——
+   在 UI 真实放置时用 /probe 高频轮询 [0xe45d68a0+0x290]/世界核心附近的
+   StreamBuffer 分配点，或直接逆 0x1e8ca40 的上游看 param2 来源。
+2. **绕过层确认**：L0 Lua 快路径也值得逆向（setblock 的 Lua→C 绑定，
+   libtolua.dll 导出），若 Lua 快路径本身支持批量，收益可能大于 StreamBuffer 链。
+3. 槽 133/134 直调实验：/callv 槽模式 + 0xe45d68a0，payload 先用
+   真机抓到的原样回放（幂等放置同坐标验证无副作用后再变异）。
+
 
 ## 附：产物
 
