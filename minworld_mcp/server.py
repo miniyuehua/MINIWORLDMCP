@@ -898,6 +898,18 @@ def mw_native_modules() -> Any:
 
 
 @mcp.tool(annotations=RO)
+def mw_native_rtti(name: str = "", module: str = "") -> Any:
+    """查询引擎模块的 RTTI 类索引（原生桥 v2.5+，L1 逆向地基）。
+
+    name 不传：返回引擎模块摘要（类总数 / vtable 总数 / 模块路径 / 构建耗时）。
+    name="ScriptBridge"：返回该类的 vtable RVA 列表与函数槽数。定位算法与游戏版本无关
+    （vtable[-1]->COL->TypeDescriptor 运行时反查），旧版 V 类前缀（如 VScriptBridge）自动剥离匹配；
+    返回结构跨版本稳定，可用于确认桥接类（ScriptBridge/CallLuaFunctionCommand 等）是否结构未变。
+    只读磁盘分析（memory-mapped），不触碰游戏内存。"""
+    return _safe_call("mw_native_rtti", native_bridge.rtti, name, module)
+
+
+@mcp.tool(annotations=RO)
 def mw_native_capabilities() -> Any:
     """原生桥自描述：版本、协议、已启用特性（sessions / batch / api_reflect / logs / lua_timeout）、端点清单与限制。
     用于确认当前注入的 DLL 是否支持日志、会话、批处理与超时保护。"""

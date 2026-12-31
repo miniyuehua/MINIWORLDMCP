@@ -44,6 +44,8 @@ class _FakeBridge(BaseHTTPRequestHandler):
             return "session"
         if path in ("/config",):
             return "config"
+        if path in ("/rtti",):
+            return "rtti"
         return None
 
     def _guard(self, path: str) -> bool:
@@ -120,6 +122,20 @@ class _FakeBridge(BaseHTTPRequestHandler):
                              "features": dict(self.state.get("features", {})),
                              "persist_file": "native_bridge_features.json",
                              "always_on": ["/health", "/state", "/capabilities"]})
+        elif u.path == "/rtti":
+            q = parse_qs(u.query)
+            name = q.get("name", [""])[0]
+            if not name:
+                self._send(200, {"ok": True, "version": "2.5", "module": "libSandboxGame.dll",
+                                 "td_count": 7055, "col_count": 5674, "vtable_count": 5674,
+                                 "classes": 5016, "build_ms": 141.0})
+            elif name.lower() == "scriptbridge":
+                self._send(200, {"ok": True, "version": "2.5", "name": "ScriptBridge",
+                                 "qualified": "ScriptBridge", "vtable_count": 1,
+                                 "vtables": [{"rva": 60441288, "funcs": 25}],
+                                 "module": "libSandboxGame.dll"})
+            else:
+                self._send(200, {"ok": False, "error": "class_not_found", "name": name, "classes": 5016})
         else:
             self._send(404, {"ok": False, "error": "not found"})
 
@@ -812,4 +828,36 @@ def test_mw_native_config_tool_offline(tmp_path, monkeypatch):
     data = r.structuredContent
     assert data["ok"] is False and data["offline"] is True
     assert data["error"]["code"] == "NO_BRIDGE_CONFIG" and data["error"]["retryable"] is True
+    nb._STATE_OK_CACHE["cfg"] = None
+
+
+def test_rtti_query_summary_and_class(fake_bridge):
+    # summary
+    s = nb.rtti()
+    assert s["ok"] is True and s["classes"] == 5016 and s["vtable_count"] == 5674
+    assert s["via"] == "native_bridge"
+    # class detail
+    c = nb.rtti(name="ScriptBridge")
+    assert c["ok"] is True and c["qualified"] == "ScriptBridge"
+    assert c["vtables"] == [{"rva": 60441288, "funcs": 25}]
+    # unknown class -> structured error, not exception
+    u = nb.rtti(name="NoSuchClass")
+    assert u["ok"] is False and u["error"] == "class_not_found"
+    # feature guard: disable rtti -> 403 transport error
+    nb.bridge_config_set({"rtti": False})
+    g = nb.rtti()
+    assert g["ok"] is False and g["stage"] == "transport" and "feature_disabled" in str(g["error"])
+    nb.bridge_config_set({"rtti": True})
+
+
+def test_mw_native_rtti_tool_offline(tmp_path, monkeypatch):
+    from minworld_mcp import server
+    monkeypatch.setenv("MW_RUNTIME_DIR", str(tmp_path / "rtti_iso"))
+    monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(nb, "_portable_bridge_config_path", lambda: tmp_path / "no_mirror.json")
+    nb._STATE_OK_CACHE["cfg"] = None
+    r = server.mw_native_rtti(name="ScriptBridge")
+    data = r.structuredContent
+    assert data["ok"] is False and data["code"] == "NO_BRIDGE_CONFIG"
+    assert "native_bridge.json" in data["error"]
     nb._STATE_OK_CACHE["cfg"] = None

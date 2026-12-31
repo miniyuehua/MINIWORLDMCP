@@ -11,7 +11,7 @@
 
 | 组件 | 位置 | 职责 |
 |---|---|---|
-| 原生桥 DLL | `minworld_mcp/native/mw_bridge.cpp` → `minworld_mcp/native/mw_bridge.dll`（随包资源） | 协议 **v2.4**：IAT hook 捕获 `lua_State*`；子类化主窗口 WndProc + `WM_APP` 消息把 Lua 执行调回游戏 UI 线程；每连接一线程 + 任务队列；内存日志环、命名会话、批处理、API 反射、链式 hook 墙钟超时保护；**状态流**（`/stream` 长轮询、`/watch` `/unwatch` 探针、`/wait` 条件等待）；**运行时功能开关**（`GET/POST /config`，侧车持久化，禁用端点 403）；JSON 转义还原 + UTF-8/CJK 路径 `_wfopen` + `inf/NaN` 安全序列化；HTTP 只绑 `127.0.0.1:7801` 并校验 `X-MW-Token`；导出 `MwBridgeHookProc` 与 `MwBridgeSetConfig` |
+| 原生桥 DLL | `minworld_mcp/native/mw_bridge.cpp` → `minworld_mcp/native/mw_bridge.dll`（随包资源） | 协议 **v2.5**：IAT hook 捕获 `lua_State*`；子类化主窗口 WndProc + `WM_APP` 消息把 Lua 执行调回游戏 UI 线程；每连接一线程 + 任务队列；内存日志环、命名会话、批处理、API 反射、链式 hook 墙钟超时保护；**状态流**（`/stream` 长轮询、`/watch` `/unwatch` 探针、`/wait` 条件等待）；**运行时功能开关**（`GET/POST /config`，侧车持久化，禁用端点 403）；JSON 转义还原 + UTF-8/CJK 路径 `_wfopen` + `inf/NaN` 安全序列化；HTTP 只绑 `127.0.0.1:7801` 并校验 `X-MW-Token`；导出 `MwBridgeHookProc` 与 `MwBridgeSetConfig` |
 | 提权注入助手 | `minworld_mcp/native_helper.py`（由 `launchers.resolve_launcher_bat("native_helper")` 生成的 `<runtime>/tools` 启动器或 `tools/` 脚本启动） | 多线程管理员 TCP 服务（`ThreadingMixIn` + `op_lock` 串行化 inject/hijack/reload，ping 不被长注入阻塞）；白名单操作；三级注入链 + 手动映射；`MwBridgeSetConfig` 传配置路径；`reload` 精确匹配新子进程 pid 免 UAC 自更新 |
 | 客户端 | `minworld_mcp/native_bridge.py` | 读 `runtime/native_bridge.json`（并在未显式设置 `MW_RUNTIME_DIR` 时回退 `%LOCALAPPDATA%\MiniWorldMCP` 便携镜像）连接桥与助手；401/403 与不可达自动切换候选配置；`health/capabilities/logs/stream/watch_list/watch_add/watch_remove/wait/api/lua/batch/reset_session/log_event/clear_logs` |
 | 高层动作层 | `minworld_mcp/native_ops.py` + `resources/native_stdlib.lua`（**1.4.1**） | Python 动作与 FGUI/方块/坐标动作 → 隔离会话 `__mw` 中的 `__MW.dispatch(op, params)`；版本守卫不一致或会话丢失自动重部署重试；方块分块任务 `job_status`、`requested_total/truncated`；`NativeBridgeAdapter` 供 `fgui_client`/`importer`/`mw_ui_shot` 复用 |
@@ -69,7 +69,7 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 
 ---
 
-## 3. DLL 能力（协议 v2.4，`protocol=2`）
+## 3. DLL 能力（协议 v2.5，`protocol=2`）
 
 - **捕获 `lua_State*`**：对每个加载了 `lua51.dll` / `luajit.dll` 的模块做 IAT hook（`lua_pcall`、`luaL_loadstring`、
   `luaL_loadbuffer`、`lua_resume`、`lua_gettop`），首次调用即记录 `lua_State*`；不同 `lua_State` 指针按 ≤8 个去重计数，`capture` 事件节流至最多 1 条/秒（v2.2 修复游戏多状态切换时每帧刷屏，曾累积 155k 条 / 25MB 日志）。注入后 `watch_thread` 每 500ms 重试安装 hooks（最长 5 分钟、幂等跳过已挂钩槽位），
@@ -95,6 +95,7 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 | GET | `/health` | `{ok, pid, port, lua_state, lua_calls, lua_errors, requests, hwnd, uptime_ms, log_seq, token_required, version, protocol, features{...}}` |
 | GET | `/capabilities` | 自描述：`version/protocol/pid/port/features/limits/endpoints` |
 | GET | `/modules` | 游戏进程已加载模块列表（注入诊断） |
+| GET | `/rtti` | **RTTI 类索引（v2.5，L1 地基）**：无参返回摘要 `{ok, module, image_base, td/col/vtable/classes 计数, build_ms}`；`?name=X` 返回该类 `{name, qualified, vtables:[{rva,funcs}]}`。算法与版本无关（vtable[-1]->COL->TypeDescriptor 反查），旧版 V 类前缀自动剥离匹配；只读磁盘 mmap，不触游戏内存；feature 组 `rtti` 可经 /config 启停 |
 | GET | `/config` | **运行时功能开关表（v2.4）**：`{ok, version, features:{lua,batch,wait,watch,stream,logs,api,modules,session,config}, persist_file, always_on}` |
 | GET | `/logs?since=&limit=&level=&event=` | 日志环游标分页；`level` 为最低级别过滤（debug<info<warn<error），`event` 精确匹配；返回 `{ok, next, oldest, count, truncated, logs}` |
 | GET | `/api?path=&prefix=&depth=&limit=` | Lua API 反射 |
@@ -117,7 +118,7 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
   - **长轮询 `/stream`**：日志环与探针事件共用同一条 `seq` 游标；`since` 之后没有匹配事件时在条件变量上等待，事件写入即 `notify_all` 唤醒（实测异步事件 0.6s 产生、`waited_ms≈600` 即返回）；`more=true` 表示本页被 `limit` 截断、`next` 指向最后一条已返回事件；`since` 早于 `oldest` 时 `truncated=true`。
   - **条件等待 `/wait`**：每次尝试是一段带指令预算的 Lua 执行，两次尝试间 `Sleep(interval_ms)`，期间其他 `/lua`、`/health` 请求照常处理（实测等待中被另一连接置位的 `_G` 标记唤醒、会话变量 `counter` 跨尝试递减生效）。
   - **可观测性**：注册/删除探针写 `watch` 事件，`/wait` 成功/报错写 `wait` 事件（含 `elapsed_ms`），`mw_native_logs` 与 `mw_native_stream` 可回放整条状态时间线。
-- **协议兼容**：`version="2.4"`，`protocol=2`；`features` 可逐项探测（`sessions/batch/api_reflect/logs/lua_timeout/stream/watch/wait/config`，其中 `features.runtime` 为运行时功能开关表），`limits` 增加 `watches:32, watch_interval_ms_min:50, watch_timeout_ms_max:5000, stream_wait_ms_max:30000, wait_timeout_ms_max:60000`；客户端对旧版 DLL 会降级（缺日志/反射/状态流能力时相应工具返回结构化错误，不影响 `/lua`）。
+- **协议兼容**：`version="2.5"`，`protocol=2`；`features` 可逐项探测（`sessions/batch/api_reflect/logs/lua_timeout/stream/watch/wait/config`，其中 `features.runtime` 为运行时功能开关表），`limits` 增加 `watches:32, watch_interval_ms_min:50, watch_timeout_ms_max:5000, stream_wait_ms_max:30000, wait_timeout_ms_max:60000`；客户端对旧版 DLL 会降级（缺日志/反射/状态流能力时相应工具返回结构化错误，不影响 `/lua`）。
 
 ---
 
@@ -290,7 +291,7 @@ MCP 工具（均不再回退文件桥：UGC3.0 沙盒无文件 IO、实测离线
 ### 运行时功能开关
 
 - **开关表**：`lua / batch / wait / watch / stream / logs / api / modules / session / config` 十个功能组，运行时经 `GET /config` 读取、`POST /config {"features":{...},"persist":true}` 修改，立即生效且互不影响（关 `lua` 不影响 `batch` 与诊断端点）。
-- **路由守卫**：`handle_client` 在鉴权后按路径映射功能组，禁用时返回 HTTP 403 `{"ok":false,"error":"feature_disabled","feature":"<name>","hint":"POST /config ...","version":"2.4"}`；`/health`、`/state`、`/capabilities` 为诊断端点永远可用。
+- **路由守卫**：`handle_client` 在鉴权后按路径映射功能组，禁用时返回 HTTP 403 `{"ok":false,"error":"feature_disabled","feature":"<name>","hint":"POST /config ...","version":"2.5"}`；`/health`、`/state`、`/capabilities` 为诊断端点永远可用。
 - **持久化**：开关写入主配置同目录的侧车文件 `native_bridge_features.json`（`open_file_any` 按 UTF-8→宽字符打开，支持中文目录）；DLL 初始化时 `read_config` 读取侧车恢复开关，游戏重启/重新注入后保持。`/config` 响应中的 `persist_file` 路径经 `path_json_utf8`（CP_UTF8 严格校验 → CP_ACP 回退）转成合法 UTF-8 JSON 字符串（注入器传入 UTF-8 路径与 Win32 发现的 ANSI/GBK 路径均正确）。
 - **已知坑（已在 v2.4 修复）**：`features_json_locked` 最初用 `out = "{"` 覆盖而非追加，导致 capabilities 的 `features.runtime` 与侧车文件丢失前缀；`parse_error_line` 需同时兼容 Lua 5.1 完整块名 `[string "=mw_bridge"]:N:` 与 LuaJIT 短格式 `mw_bridge:N:`（注意超时消息 `mw_bridge: lua execution timeout` 中 `:` 后非数字，解析安全返回 0）。
 
@@ -303,3 +304,21 @@ MCP 工具（均不再回退文件桥：UGC3.0 沙盒无文件 IO、实测离线
 ### 独立宿主验证（链接真实 lua51.dll，21/21 PASS）
 
 默认开关表全开、中文目录 `persist_file` 返回合法 UTF-8、compact 与 full 两种密度、`error_line=2`、POST 禁用 lua 后 `/lua` 403 且 `/health` `/state` `/batch` 正常、重新启用、侧车写入与内容正确、**宿主进程重启后开关从侧车恢复**（watch=false 保持）、重新启用恢复、capabilities 携带 `features.runtime` 与 `/config` 端点声明。
+
+## 3.11 v2.5：RTTI 透视层（/rtti，L1 vtable 直调的地基）
+
+### 设计与算法
+
+- **算法与 `tools/sdk_verify.py` 完全同源**（移植自 DumpSDK `SRC/main.cpp`）：解析 PE32+ 段表 → 在非执行段扫描 TypeDescriptor（`.?A` 前缀、TD+8 spare==0、8 对齐）→ 在 `.rdata` 扫描 COL（`sig=1`、`pSelf==self` 的 24 字节结构，x64 指针字段为 32 位 RVA）→ 扫描 `.rdata` qword 反查 `vtable[-1]` → 枚举虚表槽数（函数指针必须落在执行段）。
+- **与游戏版本无关**：全部结构从模块文件自身重新推导，不依赖任何硬编码 RVA——游戏更新重排段/改名类后依旧可用。类名匹配键自动剥离旧版混淆的 V 前缀（`VScriptBridge` → `ScriptBridge`）。
+- **只读安全**：DLL 从磁盘 memory-map（`CreateFileMappingA`），不触碰游戏内存，不调任何引擎函数；默认定位 `libSandboxGame.dll`（可 `?module=` 指定）。首次调用全量索引约 **140ms**（73.5MB DLL、5016 个带虚表的类），结果缓存，之后查询零开销。
+- **端点**：`GET /rtti` 摘要；`GET /rtti?name=ScriptBridge` 类详情；feature 组 `rtti` 可经 `/config` 启停；capabilities 端点清单已声明。
+
+### 交叉验证（C++ CLI vs sdk_verify.py，同一 2026-12-31 版 libSandboxGame.dll）
+
+`mw_bridge_cli.exe`（同一源码 `-DMW_STANDALONE_CLI` 编译，离线运行）与 Python 版结果逐项一致：`ScriptBridge` 25 槽、`ScriptBridgeBlock` 25、`CallLuaFunctionCommand`/`LoadLuaCommand` 1、`MainWorldProxy` 27、`GameMode` 133、`BlockBaseTable` 130/132（多继承双虚表）。
+
+### MCP 与后续
+
+- MCP 工具 `mw_native_rtti`（工具总数 76→77），离线返回结构化 `NO_BRIDGE_CONFIG`；伪桥单测覆盖摘要/类详情/未知类/feature 守卫。
+- L1 后续路线：经 `/rtti` 确认桥接类结构 → 逐槽恢复函数语义（真机探针）→ mw_bridge 挂接引擎直调（仅限只读查询先行，全部挂在功能开关与版本指纹守卫之后）。**真机生效条件**：游戏重启后自动注入 v2.5 DLL。

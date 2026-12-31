@@ -144,7 +144,7 @@ static fn_lua_rawset p_lua_rawset = nullptr;
 static fn_lua_settable p_lua_settable = nullptr;
 static fn_lua_rawgeti p_lua_rawgeti = nullptr;
 
-static const char* BRIDGE_VERSION = "2.4";
+static const char* BRIDGE_VERSION = "2.5";
 
 static HMODULE g_self = nullptr;
 static std::atomic<lua_State*> g_L{nullptr};
@@ -716,6 +716,7 @@ static std::mutex g_feat_mu;
 static std::map<std::string, bool> g_features = {
     {"lua", true}, {"batch", true}, {"wait", true}, {"watch", true}, {"stream", true},
     {"logs", true}, {"api", true}, {"modules", true}, {"session", true}, {"config", true},
+    {"rtti", true},
 };
 static char g_features_path[MAX_PATH] = {0};  // sidecar persist file (derived from config dir)
 
@@ -1834,6 +1835,364 @@ static void send_json(SOCKET s, const std::string& body, int status = 200) {
     send_all(s, body.data(), body.size());
 }
 
+// ---------------------------------------------------------------------------
+// v2.5 RTTI scanning (L1 foundation): build a class-name -> vtable map from a
+// PE module's MSVC x64 RTTI. Layout-independent — everything is re-derived
+// from the module file itself (same algorithm as tools/sdk_verify.py, itself
+// ported from DumpSDK SRC/main.cpp), so it keeps working after game updates
+// rearrange sections or rename classes. Read-only: the DLL is mapped from disk;
+// game memory is never touched. Query: GET /rtti[?name=X&module=Y].
+struct RttiVt { unsigned long long rva; int funcs; };
+struct RttiClass { std::string name; std::string qualified; std::vector<RttiVt> vts; };
+
+static std::mutex g_rtti_mu;
+static bool g_rtti_ready = false;
+static std::string g_rtti_module;
+static unsigned long long g_rtti_image_base = 0;
+static std::map<std::string, size_t> g_rtti_index;   // last-component key -> class idx
+static std::vector<RttiClass> g_rtti_classes;
+static int g_rtti_td_count = 0, g_rtti_col_count = 0, g_rtti_vt_count = 0;
+static double g_rtti_elapsed_ms = 0;
+static std::string g_rtti_error;
+
+struct RttiSec { unsigned long long va, raw, rawsz, vsize; bool exec; char name[9]; };
+
+struct RttiBlob { uint8_t* p = nullptr; size_t n = 0; HANDLE f = nullptr, m = nullptr; };
+
+static bool rtti_blob_open(const char* path, RttiBlob& b) {
+    b.f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                      OPEN_EXISTING, 0, nullptr);
+    if (b.f == INVALID_HANDLE_VALUE) { b.f = nullptr; return false; }
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(b.f, &sz) || sz.QuadPart < 0x400) { CloseHandle(b.f); b.f = nullptr; return false; }
+    b.n = (size_t)sz.QuadPart;
+    b.m = CreateFileMappingA(b.f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!b.m) { CloseHandle(b.f); b.f = nullptr; b.n = 0; return false; }
+    b.p = (uint8_t*)MapViewOfFile(b.m, FILE_MAP_READ, 0, 0, 0);
+    if (!b.p) { CloseHandle(b.m); b.m = nullptr; CloseHandle(b.f); b.f = nullptr; b.n = 0; return false; }
+    return true;  // file & mapping handles may be closed by caller after use
+}
+
+static void rtti_blob_close(RttiBlob& b) {
+    if (b.p) { UnmapViewOfFile(b.p); b.p = nullptr; }
+    if (b.m) { CloseHandle(b.m); b.m = nullptr; }
+    if (b.f) { CloseHandle(b.f); b.f = nullptr; }
+    b.n = 0;
+}
+
+static unsigned short rtti_u16(const uint8_t* p) { unsigned short v; memcpy(&v, p, 2); return v; }
+static unsigned int rtti_u32(const uint8_t* p) { unsigned int v; memcpy(&v, p, 4); return v; }
+static unsigned long long rtti_u64(const uint8_t* p) { unsigned long long v; memcpy(&v, p, 8); return v; }
+
+static bool rtti_parse_pe(const RttiBlob& b, unsigned long long& image_base, std::vector<RttiSec>& secs) {
+    if (b.n < 0x400) return false;
+    unsigned e = rtti_u32(b.p + 0x3C);
+    if (e + 264 > b.n || memcmp(b.p + e, "PE\0\0", 4)) return false;
+    unsigned coff = e + 4;
+    unsigned short nsec = rtti_u16(b.p + coff + 2);
+    unsigned short opt_size = rtti_u16(b.p + coff + 16);
+    unsigned opt = coff + 20;
+    if (rtti_u16(b.p + opt) != 0x20B) return false;  // PE32+ only
+    image_base = rtti_u64(b.p + opt + 24);
+    unsigned so = opt + opt_size;
+    if (so + (unsigned)nsec * 40 > b.n) return false;
+    for (unsigned short i = 0; i < nsec; ++i) {
+        const uint8_t* s = b.p + so + (unsigned)i * 40;
+        RttiSec ps;
+        memcpy(ps.name, s, 8); ps.name[8] = 0;
+        ps.vsize = rtti_u32(s + 8);
+        ps.va = rtti_u32(s + 12);
+        ps.rawsz = rtti_u32(s + 16);
+        ps.raw = rtti_u32(s + 20);
+        ps.exec = (rtti_u32(s + 36) & 0x20000000) != 0;
+        if (ps.raw && ps.raw + ps.rawsz <= b.n) secs.push_back(ps);
+    }
+    return !secs.empty();
+}
+
+static const RttiSec* rtti_sec_of(const std::vector<RttiSec>& secs, unsigned long long rva) {
+    for (const auto& s : secs)
+        if (s.va <= rva && rva < s.va + (s.vsize > s.rawsz ? s.vsize : s.rawsz)) return &s;
+    return nullptr;
+}
+
+static const uint8_t* rtti_at(const RttiBlob& b, const std::vector<RttiSec>& secs,
+                              unsigned long long rva, size_t bytes) {
+    const RttiSec* s = rtti_sec_of(secs, rva);
+    if (!s || rva - s->va + bytes > s->rawsz) return nullptr;
+    return b.p + s->raw + (size_t)(rva - s->va);
+}
+
+static bool rtti_is_exec_rva(const std::vector<RttiSec>& secs, unsigned long long rva) {
+    const RttiSec* s = rtti_sec_of(secs, rva);
+    return s && s->exec;
+}
+
+// ".?AVScriptBridge@MNSandbox@@" -> qualified "MNSandbox::ScriptBridge", last "ScriptBridge".
+static void rtti_class_name(const char* raw, size_t rawlen, std::string& qualified, std::string& last) {
+    const char* prefixes[] = { ".?AW4", ".?AV", ".?AU" };
+    const char* p = nullptr; size_t plen = 0;
+    for (const char* pf : prefixes) {
+        size_t l = strlen(pf);
+        const char* hit = nullptr;
+        // find prefix anywhere in the first 16 chars (defensive; normally at offset 0)
+        for (size_t i = 0; i + l < rawlen && i < 16; ++i)
+            if (!memcmp(raw + i, pf, l)) { hit = raw + i; plen = l; break; }
+        if (hit) { p = hit; break; }
+    }
+    std::string m;
+    if (p) m.assign(p + plen, rawlen - (size_t)(p - raw) - plen);
+    else m.assign(raw, rawlen);
+    if (m.size() >= 2 && m.compare(m.size() - 2, 2, "@@") == 0) m.resize(m.size() - 2);
+    // MSVC: name@namespace@@ reversed; split on '@' keeping non-empty segments
+    std::vector<std::string> parts;
+    size_t i = 0;
+    while (i < m.size()) {
+        size_t j = m.find('@', i);
+        if (j == std::string::npos) j = m.size();
+        if (j > i) parts.push_back(m.substr(i, j - i));
+        i = j + 1;
+    }
+    for (auto& seg : parts)
+        for (auto& c : seg)
+            if (!isalnum((unsigned char)c) && c != '_') c = '_';
+    std::string out;
+    for (size_t k = parts.size(); k-- > 0;) {
+        if (!out.empty()) out += "::";
+        out += parts[k];
+    }
+    qualified = out.empty() ? "Unknown" : out;
+    last = parts.empty() ? "Unknown" : parts[0];
+}
+
+// Cross-version match key: strip legacy obfuscation "V" class prefix (VScriptBridge -> ScriptBridge).
+static std::string rtti_match_key(const std::string& n) {
+    if (n.size() > 1 && n[0] == 'V' && ((n[1] >= 'A' && n[1] <= 'Z') || n[1] == '?')) return n.substr(1);
+    return n;
+}
+
+static int rtti_count_funcs(const RttiBlob& b, const std::vector<RttiSec>& secs,
+                            unsigned long long base, unsigned long long vtable_rva) {
+    for (int i = 0; i < 512; ++i) {
+        const uint8_t* q = rtti_at(b, secs, vtable_rva + (unsigned long long)i * 8, 8);
+        if (!q) return i;
+        unsigned long long frva = rtti_u64(q) - base;
+        if (frva > 0xFFFFFFFull || !rtti_is_exec_rva(secs, frva)) return i;
+    }
+    return 512;
+}
+
+static bool rtti_build_locked(const char* module_hint) {
+    g_rtti_ready = false;
+    g_rtti_error.clear();
+    g_rtti_classes.clear();
+    g_rtti_index.clear();
+    char path[MAX_PATH] = { 0 };
+#ifdef MW_STANDALONE_CLI
+    // CLI mode: the argument is a file path on disk (no game process involved).
+    if (!module_hint || !module_hint[0]) { g_rtti_error = "no dll path given"; return false; }
+    lstrcpynA(path, module_hint, MAX_PATH);
+#else
+    if (module_hint && module_hint[0]) {
+        HMODULE hm = GetModuleHandleA(module_hint);
+        if (!hm || !GetModuleFileNameA(hm, path, MAX_PATH)) {
+            g_rtti_error = std::string("module not found: ") + module_hint;
+            return false;
+        }
+    } else {
+        // Default: the engine core module (RTTI lives in libSandboxGame.dll).
+        HMODULE hm = GetModuleHandleA("libSandboxGame.dll");
+        if (!hm) {
+            // Fallback: scan loaded modules for *SandboxGame*.
+            HMODULE mods[512]; DWORD needed = 0;
+            if (EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &needed)) {
+                DWORD cnt = needed / sizeof(HMODULE);
+                if (cnt > 512) cnt = 512;
+                for (DWORD i = 0; i < cnt; ++i) {
+                    char nm[MAX_PATH] = { 0 };
+                    if (GetModuleFileNameA(mods[i], nm, MAX_PATH)) {
+                        const char* base = strrchr(nm, '\\');
+                        base = base ? base + 1 : nm;
+                        if (strstr(base, "SandboxGame")) { hm = mods[i]; break; }
+                    }
+                }
+            }
+        }
+        if (!hm) { g_rtti_error = "libSandboxGame.dll not loaded in this process"; return false; }
+        if (!GetModuleFileNameA(hm, path, MAX_PATH)) { g_rtti_error = "GetModuleFileNameA failed"; return false; }
+    }
+#endif
+
+    unsigned long long t0 = GetTickCount64();
+    RttiBlob blob;
+    if (!rtti_blob_open(path, blob)) {
+        g_rtti_error = std::string("cannot open for read: ") + path;
+        return false;
+    }
+    std::vector<RttiSec> secs;
+    unsigned long long base = 0;
+    if (!rtti_parse_pe(blob, base, secs)) {
+        rtti_blob_close(blob);
+        g_rtti_error = "not a PE32+ image";
+        return false;
+    }
+    g_rtti_image_base = base;
+
+    // TD scan on initialized, non-exec sections: ".?A..." at TD+0x10, spare(TD+8)==0, 8-aligned.
+    std::map<unsigned long long, std::string> tds;
+    for (const auto& s : secs) {
+        if (s.exec || s.rawsz < 0x20 || s.raw + s.rawsz > blob.n) continue;
+        const uint8_t* data = blob.p + s.raw;
+        for (unsigned long long pos = 0; pos + 3 < s.rawsz; ++pos) {
+            if (data[pos] != '.' || memcmp(data + pos, ".?A", 3)) continue;
+            if (pos < 0x10 || (pos - 0x10) % 8) continue;
+            unsigned long long td_off = pos - 0x10;
+            if (td_off + 0x20 > s.rawsz) continue;
+            if (rtti_u64(data + td_off + 8) != 0) continue;
+            unsigned long long end = pos;
+            while (end < s.rawsz && end - pos < 512 && data[end]) ++end;
+            if (end >= s.rawsz || end == pos || end - pos > 512) continue;
+            tds[s.va + td_off] = std::string((const char*)data + pos, (size_t)(end - pos));
+        }
+    }
+    g_rtti_td_count = (int)tds.size();
+
+    // COL scan on .rdata: sig=1, off/cd<=0x1000, pTD/pCHD set, pSelf==self (x64 24-byte COL,
+    // all pointer fields are 32-bit RVAs: sig(0) off(4) cd(8) pTD(12) pCHD(16) pSelf(20)).
+    std::map<unsigned long long, unsigned long long> cols;  // col_rva -> td_rva
+    for (const auto& s : secs) {
+        if (s.exec || !strstr(s.name, ".rdata") || s.rawsz < 24 || s.raw + s.rawsz > blob.n) continue;
+        const uint8_t* data = blob.p + s.raw;
+        for (unsigned long long pos = 0; pos + 24 <= s.rawsz; pos += 4) {
+            if (data[pos] != 1 || rtti_u32(data + pos) != 1) continue;
+            unsigned int off = rtti_u32(data + pos + 4), cd = rtti_u32(data + pos + 8);
+            unsigned int ptd = rtti_u32(data + pos + 12), pchd = rtti_u32(data + pos + 16);
+            if (off > 0x1000 || cd > 0x1000 || !ptd || !pchd) continue;
+            if (rtti_u32(data + pos + 20) != (unsigned int)(s.va + pos)) continue;  // pSelf == self RVA
+            cols[s.va + pos] = ptd;
+        }
+    }
+    g_rtti_col_count = (int)cols.size();
+
+    // vtable[-1] reverse lookup: .rdata qword whose value lands on a COL.
+    std::map<unsigned long long, unsigned long long> vmap;  // col_rva -> vtable_rva
+    for (const auto& s : secs) {
+        if (s.exec || !strstr(s.name, ".rdata") || s.rawsz < 16 || s.raw + s.rawsz > blob.n) continue;
+        const uint8_t* data = blob.p + s.raw;
+        for (unsigned long long i = 0; i + 8 <= s.rawsz; i += 8) {
+            unsigned long long c = rtti_u64(data + i) - base;
+            auto it = cols.find(c);
+            if (it != cols.end()) vmap[c] = s.va + i + 8;
+        }
+    }
+    g_rtti_vt_count = (int)vmap.size();
+
+    // td_rva -> vtables
+    std::map<unsigned long long, std::vector<RttiVt>> td_vts;
+    for (const auto& kv : vmap) {
+        auto it = cols.find(kv.first);
+        if (it == cols.end()) continue;
+        RttiVt vt;
+        vt.rva = kv.second;
+        vt.funcs = rtti_count_funcs(blob, secs, base, kv.second);
+        td_vts[it->second].push_back(vt);
+    }
+
+    // Class index (keep insertion order via tds map for determinism).
+    for (const auto& kv : tds) {
+        auto vt_it = td_vts.find(kv.first);
+        if (vt_it == td_vts.end() || vt_it->second.empty()) continue;
+        RttiClass c;
+        rtti_class_name(kv.second.c_str(), kv.second.size(), c.qualified, c.name);
+        c.vts = vt_it->second;
+        std::string key = rtti_match_key(c.name);
+        if (key.size() > 1 && g_rtti_index.find(key) == g_rtti_index.end()) g_rtti_index[key] = g_rtti_classes.size();
+        if (g_rtti_index.find(c.name) == g_rtti_index.end()) g_rtti_index[c.name] = g_rtti_classes.size();
+        g_rtti_classes.push_back(std::move(c));
+    }
+    g_rtti_module = path;
+    g_rtti_elapsed_ms = (double)(GetTickCount64() - t0);
+    g_rtti_ready = true;
+    rtti_blob_close(blob);
+    record_event(LVL_INFO, "rtti", "rtti index built: " + std::to_string(g_rtti_classes.size()) + " classes",
+                 g_rtti_module, g_rtti_elapsed_ms);
+    return true;
+}
+
+// Builds JSON for GET /rtti. name= empty -> summary; else class detail (match key aware).
+static std::string rtti_json(const std::string& name, const std::string& module) {
+    std::lock_guard<std::mutex> lk(g_rtti_mu);
+    if (!g_rtti_ready || (!module.empty() && module != g_rtti_module)) {
+        if (!rtti_build_locked(module.c_str()) && !g_rtti_ready)
+            return std::string("{\"ok\":false,\"error\":\"rtti_scan_failed\",\"detail\":\"") + json_escape(g_rtti_error) +
+                   "\",\"version\":\"" + BRIDGE_VERSION + "\"}";
+    }
+    if (name.empty()) {
+        std::string s = std::string("{\"ok\":true,\"version\":\"") + BRIDGE_VERSION + "\",\"module\":\"" +
+                        json_escape(g_rtti_module) + "\",\"image_base\":" + std::to_string(g_rtti_image_base) +
+                        ",\"td_count\":" + std::to_string(g_rtti_td_count) +
+                        ",\"col_count\":" + std::to_string(g_rtti_col_count) +
+                        ",\"vtable_count\":" + std::to_string(g_rtti_vt_count) +
+                        ",\"classes\":" + std::to_string(g_rtti_classes.size()) +
+                        ",\"build_ms\":" + num2(g_rtti_elapsed_ms) +
+                        ",\"note\":\"RTTI 类索引：类身份与虚表槽数跨版本稳定；GET /rtti?name=X 查询具体类（支持剥 V 前缀匹配）\"}";
+        return s;
+    }
+    std::string key = rtti_match_key(name);
+    auto it = g_rtti_index.find(key);
+    if (it == g_rtti_index.end()) it = g_rtti_index.find(name);
+    if (it == g_rtti_index.end())
+        return std::string("{\"ok\":false,\"error\":\"class_not_found\",\"name\":\"") + json_escape(name) +
+               "\",\"classes\":" + std::to_string(g_rtti_classes.size()) +
+               ",\"hint\":\"名称按末段匹配，支持旧版 V 前缀自动剥离\",\"version\":\"" + BRIDGE_VERSION + "\"}";
+    const RttiClass& c = g_rtti_classes[it->second];
+    std::string s = std::string("{\"ok\":true,\"version\":\"") + BRIDGE_VERSION + "\",\"name\":\"" + json_escape(c.name) +
+                    "\",\"qualified\":\"" + json_escape(c.qualified) +
+                    "\",\"vtable_count\":" + std::to_string(c.vts.size()) + ",\"vtables\":[";
+    for (size_t i = 0; i < c.vts.size(); ++i) {
+        if (i) s += ",";
+        s += "{\"rva\":" + std::to_string(c.vts[i].rva) +
+             ",\"funcs\":" + std::to_string(c.vts[i].funcs) + "}";
+    }
+    s += "],\"module\":\"" + json_escape(g_rtti_module) + "\"}";
+    return s;
+}
+
+#ifdef MW_STANDALONE_CLI
+// CLI mode (offline verification, no injection): mw_bridge_cli.exe <dll> [class ...]
+// Prints the same JSON as GET /rtti so results can be cross-checked against sdk_verify.py.
+static int rtti_cli_main(int argc, char** argv) {
+    if (argc < 2) { fprintf(stderr, "usage: %s <dll> [class ...]\n", argv[0]); return 2; }
+    std::lock_guard<std::mutex> lk(g_rtti_mu);
+    if (!rtti_build_locked(argv[1]) && !g_rtti_ready) {
+        printf("{\"ok\":false,\"error\":\"rtti_scan_failed\",\"detail\":\"%s\"}\n", g_rtti_error.c_str());
+        return 1;
+    }
+    printf("{\"ok\":true,\"module\":\"%s\",\"classes\":%d,\"td_count\":%d,\"col_count\":%d,"
+           "\"vtable_count\":%d,\"build_ms\":%.1f",
+           g_rtti_module.c_str(), (int)g_rtti_classes.size(), g_rtti_td_count, g_rtti_col_count,
+           g_rtti_vt_count, g_rtti_elapsed_ms);
+    for (int a = 2; a < argc; ++a) {
+        std::string key = rtti_match_key(argv[a]);
+        auto it = g_rtti_index.find(key);
+        if (it == g_rtti_index.end()) it = g_rtti_index.find(argv[a]);
+        if (it == g_rtti_index.end()) {
+            printf(",\"%s\":{\"ok\":false,\"error\":\"class_not_found\"}", argv[a]);
+            continue;
+        }
+        const RttiClass& c = g_rtti_classes[it->second];
+        printf(",\"%s\":{\"ok\":true,\"qualified\":\"%s\",\"vtables\":[", c.name.c_str(), c.qualified.c_str());
+        for (size_t i = 0; i < c.vts.size(); ++i)
+            printf("%s{\"rva\":%llu,\"funcs\":%d}", i ? "," : "", c.vts[i].rva, c.vts[i].funcs);
+        printf("]}");
+    }
+    printf("}\n");
+    return 0;
+}
+
+int main(int argc, char** argv) { return rtti_cli_main(argc, argv); }
+#endif
+
 static std::string list_modules_json() {
     HMODULE mods[512];
     DWORD needed = 0;
@@ -1888,6 +2247,7 @@ static std::string capabilities_json() {
     s += "{\"method\":\"GET\",\"path\":\"/health\",\"desc\":\"service status, counters and features\"},";
     s += "{\"method\":\"GET\",\"path\":\"/state\",\"desc\":\"lua_State capture status\"},";
     s += "{\"method\":\"GET\",\"path\":\"/modules\",\"desc\":\"loaded modules of the game process\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/rtti\",\"desc\":\"RTTI class index: GET summary; ?name=X -> vtable RVAs+func slots (L1 foundation, version-independent)\"},";
     s += "{\"method\":\"GET\",\"path\":\"/capabilities\",\"desc\":\"this self-description\"},";
     s += "{\"method\":\"GET\",\"path\":\"/config\",\"desc\":\"runtime feature switches (read live map)\"},";
     s += "{\"method\":\"POST\",\"path\":\"/config\",\"desc\":\"toggle endpoint groups: {features:{lua:false,...}, persist?}\"},";
@@ -2392,6 +2752,7 @@ static void handle_client(SOCKET s) {
     else if (path == "/logs" || path == "/logs/clear" || path == "/log") feat_req = "logs";
     else if (path == "/api") feat_req = "api";
     else if (path == "/modules") feat_req = "modules";
+    else if (path == "/rtti") feat_req = "rtti";
     else if (path == "/session/reset") feat_req = "session";
     else if (path == "/config") feat_req = "config";
     if (!feat_req.empty() && !feat_enabled(feat_req)) {
@@ -2407,6 +2768,8 @@ static void handle_client(SOCKET s) {
         out = state_json();
     } else if (method == "GET" && path == "/modules") {
         out = list_modules_json();
+    } else if (method == "GET" && path == "/rtti") {
+        out = rtti_json(query_str(query, "name"), query_str(query, "module"));
     } else if (method == "GET" && path == "/capabilities") {
         out = capabilities_json();
     } else if (method == "GET" && path == "/logs") {
