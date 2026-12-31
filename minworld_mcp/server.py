@@ -22,7 +22,7 @@ from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from . import fgui_client, input_helper, launcher, official_bridge, official_mcp, script_bootstrap, winops
+from . import fgui_client, input_helper, launcher, native_bridge, official_bridge, official_mcp, script_bootstrap, winops
 from .bridge import BridgeError, BridgeOfflineError, BridgeTimeoutError, FileBridge
 from .config import RUNTIME_DIR, get_config, get_lua_script, update_config
 from .importer import load_profile, run_full_import, save_profile
@@ -52,7 +52,9 @@ mcp = FastMCP(
         "【IO 主通道】优先走游戏内置官方 MCP（http://127.0.0.1:7800/mcp，118 个工具，纯 JSON、无截屏无 OCR）："
         "状态用 mw_7800_status；资源/脚本清单用 mw_7800_resources；预制体/节点/组件/属性用 mw_7800_prefabs / mw_7800_node / mw_7800_component / mw_7800_property_set；"
         "UI 工程用 mw_7800_ui；蓝图用 mw_7800_blueprints；写脚本用 mw_7800_script_set；未封装的原始工具用 mw_official_mcp_call。"
-        "mw_lua_run / mw_7800_script_set 只做 7800 提交执行，不回读 Lua 运行时返回值（7800 读不到运行时状态）；"
+        "【原生桥（Lua 读回）】开发者/编辑模式下可用 mw_native_status 查看；mw_native_inject 注入 native/mw_bridge.dll（需先运行 tools/start_native_bridge_admin.bat 一次）；"
+        "注入后 mw_lua_run / mw_native_lua 直接在游戏 LuaJIT 状态执行并返回结构化 JSON 结果（任意长度、毫秒级）；"
+        "未注入时 mw_lua_run 回退为 7800 提交式，只返回提交确认。"
         "旧的文件桥（Lua 桥）在当前客户端版本沙盒无 IO、已离线，仅保留兼容。"
         "【坐标体系约定】四套显式坐标空间，绝不混用："
         "1) fgui：FGUI 引擎根逻辑坐标（GRoot 宽高空间，不受 DPI 与窗口分辨率影响），优先用 mw_fgui_find(text=...) 按按钮文字定位，"
@@ -275,17 +277,25 @@ def mw_lua_exec(code: str, timeout: float = 30.0, confirm: bool = False) -> Any:
 
 @mcp.tool(annotations=LUA_EXEC)
 def mw_lua_run(code: str, uiid: str = official_bridge.RUNNER_UIID, confirm: bool = False) -> Any:
-    """【7800 提交式 Lua 执行 · 无截屏/无 OCR】用内置官方 MCP(7800) 的 create_script_component
-    原地重写脚本组件（默认 uiid=mw_mcp_runner）并触发编辑态执行；code 为 Lua 片段，会包进 pcall(function() ... end) 在 OnStart 中运行。
-    只返回 7800 的提交确认（runtime_started / world_saved / attached_to_world），**不回读脚本返回值**：
-    7800 读不到 Lua 运行时状态；要读取地图/资源/预制体/UI 等状态请直接用 mw_7800_* 工具。
-    高权限能力，需 confirm=true。返回 {ok, uiid, execution:"submitted_via_7800", readback:"none", ...}。
+    """【Lua 执行】把一段 Lua 代码交给游戏执行并取回返回值。
+
+    执行通道按优先级自动选择：
+    1) 原生桥（injected native/mw_bridge.dll，127.0.0.1 结构化端口）：直接在游戏自己的 LuaJIT 状态里运行，
+       **同步返回完整结果** {"ok":true,"count":n,"results":[...],"via":"native_bridge"}（任意长度、结构化 JSON、毫秒级）；
+    2) 未注入时回退到 7800 提交式：create_script_component 原地重写脚本组件 mw_mcp_runner 触发 OnStart 执行，
+       只返回提交确认（runtime_started 等），**不回读返回值**；需要读回请先调用 mw_native_inject。
+    code 为 Lua 片段（可多返回值，用 `return ...`）。高权限能力，必须 confirm=true。
     """
     if not confirm:
         return _respond("mw_lua_run", {
             "ok": False, "success": False,
             "error": _err("CONFIRM_REQUIRED", "mw_lua_run 可在游戏内执行任意 Lua 代码，请确认代码安全后传 confirm=true 调用", retryable=False),
         })
+    started = time.monotonic()
+    native = native_bridge.try_lua(code)
+    if native is not None:
+        native["success"] = bool(native.get("ok"))
+        return _respond("mw_lua_run", native, started=started)
     return _safe_call("mw_lua_run", official_bridge.lua_run, code, uiid=uiid)
 
 
@@ -900,6 +910,46 @@ def mw_7800_script_set(code: str, name: str = official_bridge.RUNNER_NAME, uiid:
                       attach_to_world=attach_to_world, run_in_editor=run_in_editor,
                       run_env=run_env, open_editor=open_editor, display_name=display_name,
                       component_scope=component_scope)
+
+
+# ============================================================================
+# 7.7 原生桥（提权注入 mw_bridge.dll，127.0.0.1 结构化端口，Lua 完整读回）
+# ============================================================================
+@mcp.tool(annotations=RO)
+def mw_native_status() -> Any:
+    """查询原生桥状态：提权注入助手是否在线、mw_bridge.dll 的 127.0.0.1 端口是否可达、
+    游戏 Lua 状态（lua_State*）是否已捕获、桥进程 PID 与端口号。
+    原生桥就绪后 mw_lua_run / mw_native_lua 会直接返回 Lua 运行结果（JSON，结构化、毫秒级），不再只是提交确认。"""
+    return _safe_call("mw_native_status", native_bridge.status)
+
+
+@mcp.tool(annotations=RW)
+def mw_native_inject(pid: int | None = None, trigger_state: bool = True) -> Any:
+    """把 native/mw_bridge.dll 注入 MiniGameApp.exe 并等待端口就绪（开发者/编辑模式使用）。
+    前置条件：先运行 tools/start_native_bridge_admin.bat（一次 UAC）启动提权注入助手（mw_native_status 可见 helper.running=true）。
+    注入后若 Lua 状态尚未捕获（lua_state=false），会通过 7800 触发一次脚本执行来捕获 lua_State*（trigger_state=true）。
+    返回 {ok, injected_now, lua_state, pid, port, health}；DLL 只监听 127.0.0.1 且需要随机 Token。"""
+    return _safe_call("mw_native_inject", native_bridge.ensure_injected, pid=pid, trigger_state=trigger_state)
+
+
+@mcp.tool(annotations=RO)
+def mw_native_modules() -> Any:
+    """列出游戏进程当前已加载的模块（名称/基址/大小），用于确认 lua51.dll 与脚本相关模块。"""
+    return _safe_call("mw_native_modules", native_bridge.modules)
+
+
+@mcp.tool(annotations=LUA_EXEC)
+def mw_native_lua(code: str, timeout_ms: int = 5000, confirm: bool = False) -> Any:
+    """【原生桥 Lua · 完整结果回读】直接注入的游戏 LuaJIT 状态里执行一段 Lua，并同步返回结构化结果：
+    返回 {ok, count, results:[...], via:"native_bridge", ...}；任意长度返回值（数字/字符串/布尔/表转 JSON，深度≤3、表项≤50）。
+    在游戏 UI 线程执行（WndProc 消息调度），代码会自动包进 function()，支持 `return ...`（可多返回值）。
+    高权限能力，需 confirm=true。若桥未注入请先调用 mw_native_inject。"""
+    if not confirm:
+        return _respond("mw_native_lua", {
+            "ok": False, "success": False,
+            "error": _err("CONFIRM_REQUIRED", "mw_native_lua 可在游戏进程内执行任意 Lua 代码，请确认代码安全后传 confirm=true 调用", retryable=False),
+        })
+    return _safe_call("mw_native_lua", native_bridge.lua, code, timeout_ms=timeout_ms)
 
 
 # ============================================================================

@@ -7,3 +7,6 @@ runtime/
 dist/
 build/
 *.egg-info/
+
+# per-install bridge config contains a random token
+native/native_bridge.json

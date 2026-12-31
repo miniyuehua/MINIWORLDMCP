@@ -45,6 +45,7 @@ async def _run_client_test(tmp_dir: Path):
                 "mw_7800_status", "mw_7800_resources", "mw_7800_prefabs", "mw_7800_node",
                 "mw_7800_component", "mw_7800_property_set", "mw_7800_ui",
                 "mw_7800_blueprints", "mw_7800_script_set",
+                "mw_native_status", "mw_native_inject", "mw_native_modules", "mw_native_lua",
             }
             missing = expected - names
             assert not missing, f"missing MCP tools: {missing}"
