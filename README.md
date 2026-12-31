@@ -56,7 +56,7 @@
 │       ├── mw_bridge.cpp                  # 原生桥 DLL 源码 v2.7.2
 │       └── mw_bridge.dll                  # 编译产物（x64 静态链接，仅依赖系统 DLL）
 ├── tools/                                 # 仓库内静态启动脚本（推荐用运行时生成副本以跨 UAC 保留环境）
-├── docs/                                  # native_bridge.md（协议）、longevity.md（寿命工程/抗版本更新）
+├── docs/                                  # native_bridge.md（协议）、longevity.md（寿命工程/抗版本更新）、blockop_re.md（BlockOperation 写路径逆向）
 └── tests/                                 # 86 项自动化测试（conftest.py 全局隔离真实游戏桥/助手）
 ```
 
