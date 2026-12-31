@@ -6,6 +6,9 @@ Flow:
 2. The DLL listens on 127.0.0.1:<port> with a random token and exposes (all JSON, token gated):
      GET  /health  /state  /modules  /capabilities
      GET  /logs?since=&limit=&level=&event=      queryable in-memory operation log ring
+     GET  /stream?since=&wait_ms=&limit=&types=&level=  long-poll event stream (state changes included)
+     GET  /watch  / POST /watch  / POST /unwatch state probes (subscribe to Lua state snapshots)
+     POST /wait    {"code": "return cond", "timeout_ms": 8000}  block until Lua condition is truthy
      GET  /api?path=&prefix=&depth=&limit=       reflect Lua globals/tables (API discovery)
      POST /lua     {"code": "...", "session": "repl", "timeout_ms": 5000}
      POST /batch   {"items": [{"code": "..."}, ...]}
@@ -260,6 +263,63 @@ def log_event(msg: str, level: str = "info", event: str = "note", detail: str = 
 def clear_logs() -> dict[str, Any]:
     """Clear the bridge's in-memory operation log ring (seq restarts at 1)."""
     return _http("POST", "/logs/clear", {}, timeout=4.0)
+
+
+# ---------------------------------------------------------------------------- state stream (v2.1)
+def stream(since: int = 0, wait_ms: int = 0, limit: int = 100, types: str = "", level: str = "",
+           timeout: float | None = None) -> dict[str, Any]:
+    """Long-poll the bridge event stream (state-probe changes included).
+
+    Returns events with seq > since. With wait_ms > 0 the request blocks until a matching event
+    arrives (fields: wait_ms &le; 30000) or the wait expires. ``next`` is the cursor for the next call;
+    ``types`` is a comma separated event filter (e.g. "state,note"); ``level`` = warn|error.
+    """
+    w = max(0, min(int(wait_ms), 30000))
+    if timeout is None:
+        timeout = max(4.0, w / 1000.0 + 4.0)
+    return _http("GET", "/stream", timeout=timeout,
+                 params={"since": int(since), "wait_ms": w, "limit": int(limit), "types": types, "level": level})
+
+
+def watch_list(timeout: float = 4.0) -> dict[str, Any]:
+    """List registered state probes with their current snapshot (data), counters and last_seq."""
+    return _http("GET", "/watch", timeout=timeout)
+
+
+def watch_add(name: str, code: str, interval_ms: int = 500, timeout_ms: int = 300, timeout: float = 6.0) -> dict[str, Any]:
+    """Register (or replace) a named state probe; every snapshot change emits a `state` event."""
+    return _http("POST", "/watch", {"name": str(name), "code": str(code), "interval_ms": int(interval_ms),
+                                    "timeout_ms": int(timeout_ms)}, timeout=timeout)
+
+
+def watch_remove(name: str = "", all_watches: bool = False, timeout: float = 4.0) -> dict[str, Any]:
+    """Remove one state probe by name, or every probe with all_watches=True."""
+    body: dict[str, Any] = {"all": True} if all_watches else {"name": str(name)}
+    return _http("POST", "/unwatch", body, timeout=timeout)
+
+
+def wait(code: str, timeout_ms: int = 8000, interval_ms: int = 150, session: str | None = None,
+         timeout: float | None = None) -> dict[str, Any]:
+    """Block until Lua ``code`` returns a truthy first value (polled on the game UI thread).
+
+    Returns {ok, satisfied:true, waited_ms, attempts, results, ...}; on timeout
+    {ok:true, satisfied:false, timeout:true, waited_ms, attempts, last}; if the condition itself
+    raises a Lua error that error result is returned immediately.
+    """
+    if not isinstance(code, str) or not code.strip():
+        return {"ok": False, "stage": "request", "error": "code 不能为空"}
+    tmo = max(100, min(int(timeout_ms), 60000))
+    body: dict[str, Any] = {"code": code, "timeout_ms": tmo, "interval_ms": int(interval_ms)}
+    if session:
+        body["session"] = session
+    if timeout is None:
+        timeout = tmo / 1000.0 + 5.0
+    try:
+        res = _http("POST", "/wait", body, timeout=timeout)
+    except NativeBridgeError as e:
+        return {"ok": False, "stage": "transport", "error": str(e), "code": e.code}
+    res["via"] = "native_bridge"
+    return res
 
 
 def auto_status() -> dict[str, Any]:

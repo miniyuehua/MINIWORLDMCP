@@ -38,15 +38,34 @@ class _FakeBridge(BaseHTTPRequestHandler):
         if u.path == "/health":
             self._send(200, {"ok": True, "pid": 123, "port": self.server.server_address[1],
                              "lua_state": self.state["lua_state"],
-                             "version": "2.0", "protocol": 2,
+                             "version": "2.1", "protocol": 2,
                              "features": {"sessions": True, "batch": True, "api_reflect": True,
-                                          "logs": True, "lua_timeout": True}})
+                                          "logs": True, "lua_timeout": True, "stream": True,
+                                          "watch": True, "wait": True}})
         elif u.path == "/capabilities":
-            self._send(200, {"ok": True, "name": "mw_bridge", "version": "2.0", "protocol": 2,
+            self._send(200, {"ok": True, "name": "mw_bridge", "version": "2.1", "protocol": 2,
                              "features": {"sessions": True, "batch": True, "api_reflect": True,
-                                          "logs": True, "lua_timeout": True},
-                             "limits": {"batch_items": 32, "log_events": 2048},
-                             "endpoints": [{"method": "GET", "path": "/logs"}]})
+                                          "logs": True, "lua_timeout": True, "stream": True,
+                                          "watch": True, "wait": True},
+                             "limits": {"batch_items": 32, "log_events": 2048, "watches": 32},
+                             "endpoints": [{"method": "GET", "path": "/logs"}, {"method": "GET", "path": "/stream"},
+                                           {"method": "GET", "path": "/watch"}, {"method": "POST", "path": "/watch"},
+                                           {"method": "POST", "path": "/unwatch"}, {"method": "POST", "path": "/wait"}]})
+        elif u.path == "/stream":
+            q = parse_qs(u.query)
+            since = int(q.get("since", ["0"])[0])
+            wait_ms = int(q.get("wait_ms", ["0"])[0])
+            types = q.get("types", [""])[0]
+            ev = {"seq": since + 1, "ts": 1, "level": q.get("level", ["info"])[0],
+                  "event": (types.split(",")[0] if types else "state"), "msg": "m",
+                  "data": {"cur_world": 42}}
+            self._send(200, {"ok": True, "next": since + 1, "oldest": 1, "count": 1, "truncated": False,
+                             "more": False, "waited_ms": wait_ms, "events": [ev]})
+        elif u.path == "/watch":
+            self._send(200, {"ok": True, "count": 1, "watches": [
+                {"name": "game", "builtin": True, "interval_ms": 500, "timeout_ms": 300, "samples": 3,
+                 "changes": 1, "last_ts": 2, "last_change_ts": 2, "last_seq": 4, "ok": True,
+                 "data": {"lobby": False, "edit": True, "cur_world": 42}}]})
         elif u.path == "/logs":
             q = parse_qs(u.query)
             since = int(q.get("since", ["0"])[0])
@@ -80,6 +99,21 @@ class _FakeBridge(BaseHTTPRequestHandler):
             self._send(200, {"ok": True})
         elif path == "/session/reset":
             self._send(200, {"ok": True})
+        elif path == "/watch":
+            self._send(200, {"ok": True, "name": body.get("name"), "interval_ms": body.get("interval_ms", 500),
+                             "timeout_ms": body.get("timeout_ms", 300), "replaced": False})
+        elif path == "/unwatch":
+            self._send(200, {"ok": True, "removed": 32 if body.get("all") else 1})
+        elif path == "/wait":
+            c = body.get("code", "")
+            if "boom" in c:
+                self._send(200, {"ok": False, "stage": "runtime", "error": "boom"})
+            elif "never" in c:
+                self._send(200, {"ok": True, "satisfied": False, "timeout": True, "waited_ms": 400,
+                                 "attempts": 3, "last": {"ok": True, "count": 1, "results": [False]}})
+            else:
+                self._send(200, {"ok": True, "count": 1, "results": [True], "satisfied": True,
+                                 "waited_ms": 12, "attempts": 1})
         elif path == "/batch":
             items = body.get("items") or []
             results = []
@@ -95,15 +129,26 @@ class _FakeBridge(BaseHTTPRequestHandler):
         elif path == "/lua":
             if "boom" in code:
                 self._send(200, {"ok": False, "stage": "runtime", "error": "boom"})
-            elif 'M.version = "1.0"' in code:
+            elif 'M.version = "' in code and "M.ops" in code:
                 type(self).state["stdlib"] = True
-                self._send(200, {"ok": True, "count": 1, "results": ["1.0"]})
+                self._send(200, {"ok": True, "count": 1, "results": [native_ops.stdlib_version()]})
             elif "__MW.dispatch" in code:
                 if not type(self).state["stdlib"]:
                     self._send(200, {"ok": True, "count": 1, "results": ["__MW_LIB_MISSING__"]})
                 elif "place_batch" in code:
                     self._send(200, {"ok": True, "count": 1,
                                      "results": [{"success": True, "done": code.count('["x"]='), "failed": 0}]})
+                elif "list_maps" in code:
+                    self._send(200, {"ok": True, "count": 1,
+                                     "results": [{"success": True, "count": 1, "cur_world": 0,
+                                                  "maps": [{"index": 0, "worldid": 31024076992189, "name": "ETO_文璃酱的玩法"}]}]})
+                elif "enter_map" in code:
+                    self._send(200, {"ok": True, "count": 1,
+                                     "results": [{"success": True, "accepted": True, "worldid": 31024076992189,
+                                                  "cur_world": 0, "method": "WorldArchiveMgr:requestEnterWorld"}]})
+                elif "game_state" in code:
+                    self._send(200, {"ok": True, "count": 1,
+                                     "results": [{"success": True, "state": {"lobby": True, "edit": False, "cur_world": 0}}]})
                 else:
                     self._send(200, {"ok": True, "count": 1, "results": [{"success": True, "pong": True}]})
             else:
@@ -219,10 +264,56 @@ def test_helper_requires_admin(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------- v2: logs / api / batch / session
 def test_capabilities_and_status_expose_features(fake_bridge):
     caps = nb.capabilities()
-    assert caps["ok"] and caps["version"] == "2.0" and caps["features"]["logs"] is True
+    assert caps["ok"] and caps["version"] == "2.1" and caps["features"]["logs"] is True
+    assert caps["features"]["stream"] is True and caps["features"]["watch"] is True and caps["features"]["wait"] is True
     st = nb.status()
-    assert st["ready"] is True and st["capabilities"]["version"] == "2.0"
+    assert st["ready"] is True and st["capabilities"]["version"] == "2.1"
     assert st["capabilities"]["features"]["batch"] is True
+
+
+def test_stream_long_poll_params(fake_bridge):
+    res = nb.stream(since=4, wait_ms=1500, limit=20, types="state,note", level="warn")
+    assert res["ok"] is True and res["waited_ms"] == 1500 and res["events"][0]["seq"] == 5
+    assert res["events"][0]["event"] == "state" and res["events"][0]["data"] == {"cur_world": 42}
+    # wait_ms is clamped to the bridge limit
+    res2 = nb.stream(since=0, wait_ms=999999)
+    assert res2["waited_ms"] == 30000
+
+
+def test_watch_list_add_remove(fake_bridge):
+    wl = nb.watch_list()
+    assert wl["ok"] is True and wl["watches"][0]["name"] == "game" and wl["watches"][0]["data"]["edit"] is True
+    added = nb.watch_add("pos", "return {x=1}", interval_ms=200, timeout_ms=120)
+    assert added["ok"] is True and added["name"] == "pos" and added["interval_ms"] == 200
+    assert _FakeBridge.seen[-1] == {"path": "/watch", "name": "pos", "code": "return {x=1}",
+                                    "interval_ms": 200, "timeout_ms": 120}
+    rm = nb.watch_remove("pos")
+    assert rm["ok"] is True and rm["removed"] == 1
+    rm_all = nb.watch_remove(all_watches=True)
+    assert rm_all["ok"] is True and rm_all["removed"] == 32
+
+
+def test_wait_satisfied_timeout_error_and_empty(fake_bridge):
+    ok = nb.wait("return x > 1", timeout_ms=3000)
+    assert ok["ok"] is True and ok["satisfied"] is True and ok["attempts"] == 1 and ok["via"] == "native_bridge"
+    to = nb.wait("return never_true", timeout_ms=400, interval_ms=80)
+    assert to["ok"] is True and to["satisfied"] is False and to["timeout"] is True and to["last"]["results"] == [False]
+    err = nb.wait("error('boom')")
+    assert err["ok"] is False and err["stage"] == "runtime"
+    assert nb.wait("  ")["ok"] is False
+    # timeout_ms clamped into the bridge-supported range
+    res = nb.wait("return true", timeout_ms=10)
+    assert res["ok"] is True and _FakeBridge.seen[-1]["path"] == "/wait" and _FakeBridge.seen[-1]["timeout_ms"] == 100
+
+
+def test_stdlib_map_ops_dispatch(fake_bridge):
+    native_ops.ensure_stdlib()
+    maps = native_ops.dispatch("list_maps", {"filter": ""})
+    assert maps["ok"] is True and maps["maps"][0]["name"] == "ETO_文璃酱的玩法" and maps["cur_world"] == 0
+    ent = native_ops.dispatch("enter_map", {"worldid": 31024076992189, "confirm": True})
+    assert ent["ok"] is True and ent["method"] == "WorldArchiveMgr:requestEnterWorld"
+    st = native_ops.dispatch("game_state", {})
+    assert st["ok"] is True and st["state"]["lobby"] is True
 
 
 def test_logs_cursor_and_filters(fake_bridge):

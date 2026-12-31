@@ -7,11 +7,16 @@
 //   GET  /modules                -> loaded module list of this process
 //   GET  /capabilities           -> protocol + endpoint/feature self-description
 //   GET  /logs?since&limit&level&event -> queryable in-memory operation log ring (seq cursor)
+//   GET  /stream?since&wait_ms&limit&types&level -> long-poll event stream (watcher state changes included)
 //   GET  /api?path=&prefix=&depth=&limit= -> reflect Lua globals/tables (API discovery without 7800)
 //   POST /lua    {"code":"...","session":"repl","timeout_ms":5000}
 //   POST /batch  {"items":[{"code":"...","label":".."}],"session":"..","timeout_ms":..}
 //   POST /session/reset {"session":"name"} | {"all":true}
 //   POST /log    {"level":"info","event":"note","msg":"..","detail":".."}  -> append agent log entry
+//   GET  /watch  -> list state probes + current snapshots
+//   POST /watch  {"name":"player","code":"return {...}","interval_ms":500,"timeout_ms":300}
+//   POST /unwatch {"name":"player"} | {"all":true}
+//   POST /wait   {"code":"return cond","timeout_ms":8000,"interval_ms":150} -> block until truthy
 //
 // The lua_State* is captured by IAT-hooking lua51.dll imports (lua_pcall / luaL_loadstring /
 // luaL_loadbuffer / lua_resume / lua_gettop) in every loaded module that links the LuaJIT DLL.
@@ -28,6 +33,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cctype>
 #include <cstdarg>
 #include <cstdint>
@@ -39,6 +46,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -123,7 +131,7 @@ static fn_lua_rawset p_lua_rawset = nullptr;
 static fn_lua_settable p_lua_settable = nullptr;
 static fn_lua_rawgeti p_lua_rawgeti = nullptr;
 
-static const char* BRIDGE_VERSION = "2.0";
+static const char* BRIDGE_VERSION = "2.1";
 
 static HMODULE g_self = nullptr;
 static std::atomic<lua_State*> g_L{nullptr};
@@ -176,8 +184,10 @@ struct LogEntry {
     std::string msg;
     std::string detail;
     double elapsed_ms = -1.0;
+    std::string data;  // optional raw JSON payload (state stream samples)
 };
 static std::mutex g_evt_mu;
+static std::condition_variable g_evt_cv;
 static std::deque<LogEntry> g_evt;
 static long long g_evt_seq = 0;
 
@@ -203,7 +213,8 @@ static const char* level_name(int lvl) {
 static std::string json_escape(const std::string& s);
 
 static long long record_event(int level, const std::string& event, const std::string& msg,
-                              const std::string& detail = "", double elapsed_ms = -1.0) {
+                              const std::string& detail = "", double elapsed_ms = -1.0,
+                              const std::string& data = "") {
     LogEntry e;
     e.ts_ms = now_epoch_ms();
     e.level = level;
@@ -211,6 +222,7 @@ static long long record_event(int level, const std::string& event, const std::st
     e.msg = msg;
     e.detail = detail;
     e.elapsed_ms = elapsed_ms;
+    e.data = data;
     long long seq = 0;
     {
         std::lock_guard<std::mutex> lk(g_evt_mu);
@@ -219,6 +231,7 @@ static long long record_event(int level, const std::string& event, const std::st
         g_evt.push_back(e);
         while (g_evt.size() > MAX_EVENT_RING) g_evt.pop_front();
     }
+    g_evt_cv.notify_all();
     std::string line = "[" + event + "/" + level_name(level) + "] " + msg;
     if (!detail.empty()) line += " | " + detail;
     if (line.size() > 900) line.resize(900);
@@ -248,6 +261,10 @@ static std::string log_entry_json(const LogEntry& e) {
         snprintf(b, sizeof(b), "%.2f", e.elapsed_ms);
         s += ",\"elapsed_ms\":";
         s += b;
+    }
+    if (!e.data.empty()) {
+        s += ",\"data\":";
+        s += e.data;  // already valid JSON
     }
     s += "}";
     return s;
@@ -775,6 +792,7 @@ static void __cdecl lua_timeout_hook(lua_State* L, void* /*ar*/) {
 struct ExecOutcome {
     std::string json;
     bool ok = false;
+    bool truthy = false;  // first return value is truthy (used by /wait)
     std::string summary;
 };
 
@@ -841,6 +859,7 @@ static ExecOutcome run_lua_ex(lua_State* L, const std::string& code, const std::
     }
     int nres = p_lua_gettop(L) - top;
     if (nres < 0) nres = 0;
+    oc.truthy = nres > 0 && p_lua_toboolean(L, top + 1) != 0;
     char hdr[96];
     snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"count\":%d,\"results\":[", nres);
     std::string out = hdr;
@@ -999,6 +1018,418 @@ static ExecOutcome exec_lua(const std::string& code, const std::string& session,
     oc.json = res;
     oc.summary = (res == TIMEOUT_JSON) ? "ui thread wait timeout" : "exec failed";
     return oc;
+}
+
+// ---------------------------------------------------------------- state stream (watchers + long-poll)
+static int query_int(const std::map<std::string, std::string>& q, const char* k, int def);
+static std::string query_str(const std::map<std::string, std::string>& q, const char* k, const std::string& def = "");
+
+struct WatchDef {
+    std::string name;
+    std::string code;
+    int interval_ms = 500;
+    int timeout_ms = 300;
+    bool builtin = false;
+    unsigned long long last_run_ms = 0;
+    unsigned long long last_ts_ms = 0;
+    unsigned long long last_change_ms = 0;
+    long long samples = 0;
+    long long changes = 0;
+    long long last_seq = 0;
+    bool ok = false;
+    std::string last_data;   // last probe payload (unwrapped value, truncated for transport)
+    std::string last_snap;   // untruncated copy used for change detection
+    std::string last_error;
+};
+static std::mutex g_watch_mu;
+static std::vector<std::shared_ptr<WatchDef>> g_watches;
+static const size_t MAX_WATCHES = 32;
+static const size_t MAX_WATCH_DATA = 16000;
+static const size_t MAX_WATCH_NAME = 24;
+
+static bool valid_watch_name(const std::string& s) {
+    if (s.empty() || s.size() > MAX_WATCH_NAME) return false;
+    for (char c : s) {
+        if (!(isalnum((unsigned char)c) || c == '_' || c == '-')) return false;
+    }
+    return true;
+}
+
+static const char* DEFAULT_GAME_WATCH_CODE =
+    "local function T(f) local ok, r = pcall(f); if ok then return r end; return nil end\n"
+    "local st = {}\n"
+    "st.lobby = T(function() return IsMiniLobbyShown() end) and true or false\n"
+    "st.edit = T(function() return IsUGCEditMode() end) and true or false\n"
+    "st.editing = T(function() return IsUGCEditing() end) and true or false\n"
+    "st.running = T(function() return IsUGCRunning() end) and true or false\n"
+    "st.cur_world = T(function() return WorldArchiveMgr:getCurWorldId() end)\n"
+    "st.world = type(rawget(_G, 'World'))\n"
+    "st.player = type(rawget(_G, 'Player'))\n"
+    "local g = rawget(_G, 'ClientGameMgr')\n"
+    "if g then local lg = T(function() return g:getLoadingGame() end); st.loading = (type(lg) == 'userdata') end\n"
+    "return st\n";
+
+static void ensure_default_watch() {
+    std::lock_guard<std::mutex> lk(g_watch_mu);
+    for (auto& w : g_watches) if (w->name == "game") return;
+    if (g_watches.size() >= MAX_WATCHES) return;
+    auto w = std::make_shared<WatchDef>();
+    w->name = "game";
+    w->code = DEFAULT_GAME_WATCH_CODE;
+    w->interval_ms = 500;
+    w->timeout_ms = 300;
+    w->builtin = true;
+    g_watches.push_back(w);
+}
+
+// Registers (or replaces) a named state probe. Caller must validate.
+static bool register_watch(const std::string& name, const std::string& code, int interval_ms,
+                           int timeout_ms, bool builtin, bool& replaced) {
+    replaced = false;
+    if (!valid_watch_name(name) || code.empty()) return false;
+    std::lock_guard<std::mutex> lk(g_watch_mu);
+    for (auto& w : g_watches) {
+        if (w->name == name) {
+            w->code = code;
+            w->interval_ms = interval_ms;
+            w->timeout_ms = timeout_ms;
+            w->builtin = builtin;
+            w->last_data.clear();
+            w->last_snap.clear();
+            w->last_error.clear();
+            w->last_change_ms = 0;
+            w->last_run_ms = 0;
+            w->samples = 0;
+            w->changes = 0;
+            w->last_seq = 0;
+            w->ok = false;
+            replaced = true;
+            return true;
+        }
+    }
+    if (g_watches.size() >= MAX_WATCHES) return false;
+    auto w = std::make_shared<WatchDef>();
+    w->name = name;
+    w->code = code;
+    w->interval_ms = interval_ms;
+    w->timeout_ms = timeout_ms;
+    w->builtin = builtin;
+    g_watches.push_back(w);
+    return true;
+}
+
+// A probe returns a single value; unwrap the {ok,count,results} envelope so `data` is the value itself.
+static std::string unwrap_probe_snapshot(const ExecOutcome& oc) {
+    if (!oc.ok) return oc.json;
+    static const std::string kPre = "{\"ok\":true,\"count\":1,\"results\":[";
+    const std::string& j = oc.json;
+    if (j.size() > kPre.size() + 2 && j.compare(0, kPre.size(), kPre) == 0 &&
+        j[j.size() - 2] == ']' && j[j.size() - 1] == '}') {
+        return j.substr(kPre.size(), j.size() - kPre.size() - 2);
+    }
+    return j;
+}
+
+static void probe_watch(const std::shared_ptr<WatchDef>& w) {
+    if (!w || !g_L.load()) return;
+    auto holder = std::make_shared<ExecOutcome>();
+    std::string res = exec_on_ui([w, holder](lua_State* L) -> std::string {
+        *holder = run_lua_ex(L, w->code, "__watch", w->timeout_ms);
+        return holder->json;
+    }, w->timeout_ms + 2500);
+    std::string payload = holder->json.empty() ? res : holder->json;
+    bool ok = holder->json.empty() ? false : holder->ok;
+    std::string snap = holder->json.empty() ? res : unwrap_probe_snapshot(*holder);
+    bool changed = false;
+    std::string emit_data;
+    unsigned long long now = now_epoch_ms();
+    {
+        std::lock_guard<std::mutex> lk(g_watch_mu);
+        bool active = false;
+        for (auto& x : g_watches) if (x.get() == w.get()) { active = true; break; }
+        if (!active) return;
+        w->last_ts_ms = now;
+        w->samples++;
+        w->ok = ok;
+        if (snap != w->last_snap) {
+            w->last_snap = snap.size() <= 65536 ? snap : snap.substr(0, 65536);
+            if (snap.size() <= MAX_WATCH_DATA) w->last_data = snap;
+            else w->last_data = "{\"truncated\":true,\"bytes\":" + std::to_string(snap.size()) + "}";
+            w->last_error = ok ? "" : trunc_str(payload, 500);
+            w->last_change_ms = now;
+            w->changes++;
+            changed = true;
+            emit_data = w->last_data;
+        }
+    }
+    if (changed) {
+        std::string msg = "watch '" + w->name + "' " + (ok ? "changed" : "probe error");
+        long long seq = record_event(ok ? LVL_INFO : LVL_WARN, "state", msg, "", -1.0, emit_data);
+        std::lock_guard<std::mutex> lk(g_watch_mu);
+        for (auto& x : g_watches) if (x.get() == w.get()) { w->last_seq = seq; break; }
+    }
+}
+
+static DWORD WINAPI state_watch_thread(LPVOID) {
+    ensure_default_watch();
+    for (;;) {
+        Sleep(40);
+        if (!g_L.load()) continue;
+        std::vector<std::shared_ptr<WatchDef>> due;
+        unsigned long long now = GetTickCount64();
+        {
+            std::lock_guard<std::mutex> lk(g_watch_mu);
+            for (auto& w : g_watches) {
+                if (w->last_run_ms == 0 || now - w->last_run_ms >= (unsigned long long)w->interval_ms) {
+                    w->last_run_ms = now;
+                    due.push_back(w);
+                }
+            }
+        }
+        for (auto& w : due) probe_watch(w);
+    }
+    return 0;
+}
+
+static std::string watch_list_json() {
+    std::vector<std::shared_ptr<WatchDef>> snap;
+    {
+        std::lock_guard<std::mutex> lk(g_watch_mu);
+        snap = g_watches;
+    }
+    std::string s = "{\"ok\":true,\"count\":" + std::to_string(snap.size()) + ",\"watches\":[";
+    for (size_t i = 0; i < snap.size(); ++i) {
+        if (i) s += ",";
+        const WatchDef& w = *snap[i];
+        std::lock_guard<std::mutex> lk(g_watch_mu);
+        s += "{\"name\":\"" + json_escape(w.name) + "\",\"builtin\":";
+        s += w.builtin ? "true" : "false";
+        s += ",\"interval_ms\":" + std::to_string(w.interval_ms);
+        s += ",\"timeout_ms\":" + std::to_string(w.timeout_ms);
+        s += ",\"samples\":" + std::to_string(w.samples);
+        s += ",\"changes\":" + std::to_string(w.changes);
+        s += ",\"last_ts\":" + std::to_string(w.last_ts_ms);
+        s += ",\"last_change_ts\":" + std::to_string(w.last_change_ms);
+        s += ",\"last_seq\":" + std::to_string(w.last_seq);
+        s += ",\"ok\":" + std::string(w.ok ? "true" : "false");
+        if (!w.last_error.empty()) s += ",\"error\":\"" + json_escape(w.last_error) + "\"";
+        s += ",\"data\":";
+        if (w.last_data.empty()) s += "null"; else s += w.last_data;
+        s += "}";
+    }
+    s += "]}";
+    return s;
+}
+
+static void handle_watch_post(const std::string& body, std::string& out, int& status) {
+    JVal j;
+    if (!parse_json(body, j) || j.type != JVal::OBJ) {
+        status = 400;
+        out = make_error_json("request", "invalid json body");
+        return;
+    }
+    std::string name = j.s("name");
+    std::string code = j.s("code");
+    int interval_ms = clamp_int(j.i("interval_ms", 500), 50, 60000);
+    int timeout_ms = clamp_int(j.i("timeout_ms", 300), 50, 5000);
+    if (!valid_watch_name(name)) {
+        status = 400;
+        out = make_error_json("request", "invalid watch name (allowed: [A-Za-z0-9_-]{1,24})");
+        return;
+    }
+    if (code.empty()) {
+        status = 400;
+        out = make_error_json("request", "missing code string");
+        return;
+    }
+    if (code.size() > 64 * 1024) {
+        status = 400;
+        out = make_error_json("request", "code too large (max 64KB)");
+        return;
+    }
+    bool replaced = false;
+    if (!register_watch(name, code, interval_ms, timeout_ms, false, replaced)) {
+        status = 400;
+        out = make_error_json("request", "watch limit reached (max 32)");
+        return;
+    }
+    out = std::string("{\"ok\":true,\"name\":\"") + json_escape(name) + "\",\"interval_ms\":" + std::to_string(interval_ms) +
+          ",\"timeout_ms\":" + std::to_string(timeout_ms) + ",\"replaced\":" + (replaced ? "true" : "false") + "}";
+    record_event(LVL_INFO, "watch", "registered watch '" + name + "' interval_ms=" + std::to_string(interval_ms));
+}
+
+static void handle_unwatch(const std::string& body, std::string& out, int& status) {
+    JVal j;
+    if (!parse_json(body, j) || j.type != JVal::OBJ) {
+        status = 400;
+        out = make_error_json("request", "invalid json body");
+        return;
+    }
+    std::string name = j.s("name");
+    bool all = j.flag("all", false);
+    if (!all && name.empty()) {
+        status = 400;
+        out = make_error_json("request", "provide name or all=true");
+        return;
+    }
+    int removed = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_watch_mu);
+        for (auto it = g_watches.begin(); it != g_watches.end();) {
+            if (all || (*it)->name == name) { it = g_watches.erase(it); removed++; }
+            else ++it;
+        }
+    }
+    out = "{\"ok\":true,\"removed\":" + std::to_string(removed) + "}";
+    if (removed > 0) {
+        record_event(LVL_INFO, "watch", all ? "all watches removed" : ("watch '" + name + "' removed"));
+    }
+}
+
+static bool stream_has_match_locked(long long since, const std::set<std::string>& types, int min_lvl) {
+    for (const auto& e : g_evt) {
+        if (e.seq <= since) continue;
+        if (e.level < min_lvl) continue;
+        if (!types.empty() && !types.count(e.event)) continue;
+        return true;
+    }
+    return false;
+}
+
+static void handle_stream(const std::map<std::string, std::string>& q, std::string& out) {
+    long long since = 0;
+    auto si = q.find("since");
+    if (si != q.end() && !si->second.empty()) since = atoll(si->second.c_str());
+    if (since < 0) since = 0;
+    int wait_ms = clamp_int(query_int(q, "wait_ms", 0), 0, 30000);
+    int limit = clamp_int(query_int(q, "limit", 100), 1, 500);
+    std::string level = query_str(q, "level");
+    int min_lvl = LVL_DEBUG;
+    if (level == "warn") min_lvl = LVL_WARN;
+    else if (level == "error") min_lvl = LVL_ERROR;
+    std::set<std::string> types;
+    auto ti = q.find("types");
+    if (ti != q.end() && !ti->second.empty()) {
+        std::string raw = ti->second;
+        size_t pos = 0;
+        while (pos <= raw.size()) {
+            size_t comma = raw.find(',', pos);
+            std::string t = raw.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+            while (!t.empty() && (t.front() == ' ' || t.front() == '\t')) t.erase(t.begin());
+            while (!t.empty() && (t.back() == ' ' || t.back() == '\t')) t.pop_back();
+            if (!t.empty()) types.insert(t);
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    }
+    unsigned long long t0 = GetTickCount64();
+    std::vector<LogEntry> picked;
+    long long cursor = since, oldest = 0, next_seq = 0;
+    bool truncated = false, more = false;
+    {
+        std::unique_lock<std::mutex> lk(g_evt_mu);
+        if (wait_ms > 0) {
+            bool already_lost = !g_evt.empty() && since > 0 && since < g_evt.front().seq - 1;
+            if (!already_lost) {
+                auto pred = [&]() {
+                    if (stream_has_match_locked(since, types, min_lvl)) return true;
+                    if (!g_evt.empty() && since > 0 && since < g_evt.front().seq - 1) return true;
+                    return false;
+                };
+                g_evt_cv.wait_until(lk, std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms), pred);
+            }
+        }
+        next_seq = g_evt_seq;
+        if (!g_evt.empty()) oldest = g_evt.front().seq;
+        if (!g_evt.empty() && since > 0 && since < oldest - 1) truncated = true;
+        for (const auto& e : g_evt) {
+            if (e.seq <= since) continue;
+            bool match = e.level >= min_lvl && (types.empty() || types.count(e.event));
+            if (!match) { cursor = e.seq; continue; }
+            if ((int)picked.size() >= limit) { more = true; break; }
+            picked.push_back(e);
+            cursor = e.seq;
+        }
+        if (!more) cursor = g_evt_seq;
+    }
+    unsigned long long waited = GetTickCount64() - t0;
+    std::string s = "{\"ok\":true,\"next\":" + std::to_string(more ? cursor : next_seq);
+    s += ",\"oldest\":" + std::to_string(oldest);
+    s += ",\"count\":" + std::to_string(picked.size());
+    s += ",\"truncated\":" + std::string(truncated ? "true" : "false");
+    s += ",\"more\":" + std::string(more ? "true" : "false");
+    s += ",\"waited_ms\":" + std::to_string(waited);
+    s += ",\"events\":[";
+    for (size_t i = 0; i < picked.size(); ++i) {
+        if (i) s += ",";
+        s += log_entry_json(picked[i]);
+    }
+    s += "]}";
+    out = s;
+}
+
+static void handle_wait(const std::string& body, std::string& out, int& status) {
+    JVal j;
+    if (!parse_json(body, j) || j.type != JVal::OBJ) {
+        status = 400;
+        out = make_error_json("request", "invalid json body");
+        return;
+    }
+    std::string code = j.s("code");
+    if (code.empty()) {
+        status = 400;
+        out = make_error_json("request", "missing code string");
+        return;
+    }
+    if (code.size() > 64 * 1024) {
+        status = 400;
+        out = make_error_json("request", "code too large (max 64KB)");
+        return;
+    }
+    std::string session = j.s("session");
+    if (!session.empty() && !valid_session_name(session)) {
+        status = 400;
+        out = make_error_json("request", "invalid session name");
+        return;
+    }
+    int timeout_ms = clamp_int(j.i("timeout_ms", 8000), 100, 60000);
+    int interval_ms = clamp_int(j.i("interval_ms", 150), 20, 5000);
+    unsigned long long t0 = GetTickCount64();
+    unsigned long long deadline = t0 + (unsigned long long)timeout_ms;
+    int attempts = 0;
+    ExecOutcome last;
+    for (;;) {
+        attempts++;
+        unsigned long long now = GetTickCount64();
+        int remaining = now >= deadline ? 0 : (int)(deadline - now);
+        int budget = clamp_int(remaining > 1000 ? 1000 : remaining, 100, 1000);
+        last = exec_lua(code, session, budget);
+        if (!last.ok) {
+            // load / runtime / timeout error: surface it instead of pretending "not satisfied"
+            record_event(LVL_WARN, "wait", "condition error after " + std::to_string(attempts) + " attempt(s)",
+                         code_digest(code, 120), (double)(GetTickCount64() - t0));
+            out = last.json;
+            return;
+        }
+        now = GetTickCount64();
+        if (last.truthy) {
+            std::string s = last.json;
+            if (!s.empty() && s.back() == '}') s.pop_back();
+            s += ",\"satisfied\":true,\"waited_ms\":" + std::to_string(now - t0) +
+                 ",\"attempts\":" + std::to_string(attempts) + "}";
+            out = s;
+            record_event(LVL_INFO, "wait", "condition satisfied after " + std::to_string(attempts) + " attempt(s)",
+                         code_digest(code, 120), (double)(now - t0));
+            return;
+        }
+        if (now >= deadline) break;
+        int nap = (int)(deadline - now);
+        if (nap > interval_ms) nap = interval_ms;
+        if (nap > 0) Sleep((DWORD)nap);
+    }
+    long long waited = (long long)(GetTickCount64() - t0);
+    out = "{\"ok\":true,\"satisfied\":false,\"timeout\":true,\"waited_ms\":" + std::to_string(waited) +
+          ",\"attempts\":" + std::to_string(attempts) + ",\"last\":" + last.json + "}";
 }
 
 // ---------------------------------------------------------------- lua API reflection
@@ -1194,21 +1625,28 @@ static std::string capabilities_json() {
     s += reflect ? "true" : "false";
     s += ",\"logs\":true,\"lua_timeout\":";
     s += timeout_guard ? "true" : "false";
-    s += ",\"stdio\":false}";
+    s += ",\"stream\":true,\"watch\":true,\"wait\":true,\"stdio\":false}";
     s += ",\"limits\":{\"log_events\":" + std::to_string((int)MAX_EVENT_RING);
-    s += ",\"batch_items\":32,\"lua_timeout_ms_max\":120000,\"lua_result_depth\":4,\"lua_result_items_per_table\":80}";
+    s += ",\"batch_items\":32,\"lua_timeout_ms_max\":120000,\"lua_result_depth\":4,\"lua_result_items_per_table\":80";
+    s += ",\"watches\":32,\"watch_interval_ms_min\":50,\"watch_timeout_ms_max\":5000";
+    s += ",\"stream_wait_ms_max\":30000,\"wait_timeout_ms_max\":60000}";
     s += ",\"endpoints\":[";
     s += "{\"method\":\"GET\",\"path\":\"/health\",\"desc\":\"service status, counters and features\"},";
     s += "{\"method\":\"GET\",\"path\":\"/state\",\"desc\":\"lua_State capture status\"},";
     s += "{\"method\":\"GET\",\"path\":\"/modules\",\"desc\":\"loaded modules of the game process\"},";
     s += "{\"method\":\"GET\",\"path\":\"/capabilities\",\"desc\":\"this self-description\"},";
     s += "{\"method\":\"GET\",\"path\":\"/logs\",\"desc\":\"query operation log ring: since, limit, level, event\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/stream\",\"desc\":\"long-poll event stream: since, wait_ms, limit, types, level\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/watch\",\"desc\":\"list state probes and their current snapshots\"},";
     s += "{\"method\":\"GET\",\"path\":\"/api\",\"desc\":\"reflect lua globals/tables: path, prefix, depth, limit\"},";
     s += "{\"method\":\"POST\",\"path\":\"/lua\",\"desc\":\"run lua: {code, session?, timeout_ms?} -> {ok, count, results}\"},";
     s += "{\"method\":\"POST\",\"path\":\"/batch\",\"desc\":\"run many snippets in one round trip: {items:[{code,label?,session?}]}\"},";
     s += "{\"method\":\"POST\",\"path\":\"/session/reset\",\"desc\":\"drop session environments: {session} or {all:true}\"},";
     s += "{\"method\":\"POST\",\"path\":\"/log\",\"desc\":\"append an agent log entry: {level, event, msg, detail}\"},";
-    s += "{\"method\":\"POST\",\"path\":\"/logs/clear\",\"desc\":\"clear the in-memory operation log ring\"}";
+    s += "{\"method\":\"POST\",\"path\":\"/logs/clear\",\"desc\":\"clear the in-memory operation log ring\"},";
+    s += "{\"method\":\"POST\",\"path\":\"/watch\",\"desc\":\"register/replace a state probe: {name, code, interval_ms, timeout_ms}\"},";
+    s += "{\"method\":\"POST\",\"path\":\"/unwatch\",\"desc\":\"remove a state probe: {name} or {all:true}\"},";
+    s += "{\"method\":\"POST\",\"path\":\"/wait\",\"desc\":\"block until lua code returns truthy: {code, timeout_ms, interval_ms, session?}\"}";
     s += "]}";
     return s;
 }
@@ -1241,15 +1679,20 @@ static std::string health_json() {
     s += sessions ? "true" : "false";
     s += ",\"batch\":true,\"api_reflect\":true,\"logs\":true,\"lua_timeout\":";
     s += timeout_guard ? "true" : "false";
-    s += "}}";
+    s += ",\"stream\":true,\"watch\":true,\"wait\":true}}";
     return s;
 }
 
 static std::string state_json() {
-    char b[256];
-    snprintf(b, sizeof(b), "{\"ok\":true,\"lua_state\":%s,\"captures\":%d,\"lua_calls\":%ld,\"hwnd\":\"0x%llx\",\"log_seq\":%lld}",
+    size_t wn = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_watch_mu);
+        wn = g_watches.size();
+    }
+    char b[320];
+    snprintf(b, sizeof(b), "{\"ok\":true,\"lua_state\":%s,\"captures\":%d,\"lua_calls\":%ld,\"hwnd\":\"0x%llx\",\"log_seq\":%lld,\"watches\":%d,\"stream\":true}",
              g_L.load() ? "true" : "false", g_capture_count.load(), (long)g_lua_calls,
-             (unsigned long long)(uintptr_t)g_hwnd.load(), g_evt_seq);
+             (unsigned long long)(uintptr_t)g_hwnd.load(), g_evt_seq, (int)wn);
     return b;
 }
 
@@ -1286,7 +1729,7 @@ static int query_int(const std::map<std::string, std::string>& q, const char* k,
     return atoi(it->second.c_str());
 }
 
-static std::string query_str(const std::map<std::string, std::string>& q, const char* k, const std::string& def = "") {
+static std::string query_str(const std::map<std::string, std::string>& q, const char* k, const std::string& def) {
     auto it = q.find(k);
     return it == q.end() ? def : it->second;
 }
@@ -1626,12 +2069,22 @@ static void handle_client(SOCKET s) {
         out = capabilities_json();
     } else if (method == "GET" && path == "/logs") {
         handle_logs(query, out);
+    } else if (method == "GET" && path == "/stream") {
+        handle_stream(query, out);
+    } else if (method == "GET" && path == "/watch") {
+        out = watch_list_json();
     } else if (method == "GET" && path == "/api") {
         handle_api(query, out, status);
     } else if (method == "POST" && path == "/lua") {
         handle_lua(body, out, status);
     } else if (method == "POST" && path == "/batch") {
         handle_batch(body, out, status);
+    } else if (method == "POST" && path == "/watch") {
+        handle_watch_post(body, out, status);
+    } else if (method == "POST" && path == "/unwatch") {
+        handle_unwatch(body, out, status);
+    } else if (method == "POST" && path == "/wait") {
+        handle_wait(body, out, status);
     } else if (method == "POST" && path == "/log") {
         handle_log_post(body, out, status);
     } else if (method == "POST" && path == "/session/reset") {
@@ -1820,6 +2273,11 @@ static DWORD WINAPI init_thread(LPVOID) {
     if (!g_L.load()) {
         HANDLE wt = CreateThread(nullptr, 0, watch_thread, nullptr, 0, nullptr);
         if (wt) CloseHandle(wt);
+    }
+    ensure_default_watch();
+    {
+        HANDLE st = CreateThread(nullptr, 0, state_watch_thread, nullptr, 0, nullptr);
+        if (st) CloseHandle(st);
     }
     server_thread(nullptr);
     return 0;

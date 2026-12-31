@@ -56,6 +56,11 @@ mcp = FastMCP(
         "mw_player_* / mw_notify / mw_block_place_blocks / mw_model_* / mw_item_* / mw_probe_* 走原生桥通道（无需 7800）；"
         "mw_native_session 是持久变量 REPL，mw_native_batch 一次往返执行多段 Lua，mw_native_api 反射枚举 _G/World 等接口（替代 7800 自省）；"
         "mw_native_logs / mw_mcp_audit_log 查询可观测日志（游戏侧操作时间线 + MCP 工具调用审计），mw_native_log_event 可写自定义标记；"
+        "【状态流（不是静态反馈）】内置 game 探针每 500ms 采样 lobby/edit/editing/running/cur_world/world/player/loading，"
+        "变化时发 state 事件；用 mw_game_state 读当前快照，mw_native_stream(since, wait_ms, types='state') 长轮询等待下一次变化，"
+        "mw_native_wait(code, timeout_ms) 阻塞直到 Lua 条件为真，mw_native_watch(action='add'|'list'|'remove') 订阅任意自定义 Lua 状态；"
+        "【无需点 UI 打开地图】mw_local_maps 列出本机地图（WorldArchiveMgr:getMyWorldList），mw_open_map(worldid 或 index 或 name_contains, confirm=true) "
+        "直接调用 WorldArchiveMgr:requestEnterWorld 进入地图并等待 IsUGCEditMode/cur_world 确认；"
         "mw_native_capabilities 查看桥版本与能力。"
         "【补充通道：游戏内置 7800 官方 MCP（非官方公开端口，可能随版本更新变化，仅作编辑器数据模型补充）】"
         "http://127.0.0.1:7800/mcp：状态用 mw_7800_status；资源/脚本清单用 mw_7800_resources；"
@@ -1101,6 +1106,211 @@ def mw_native_api(path: str = "_G", prefix: str = "", depth: int = 1, limit: int
     不依赖 7800 即可发现可调用的游戏接口，再配合 mw_native_lua / mw_native_batch 批量试探。"""
     _native_auto("mw_native_api")
     return _safe_call("mw_native_api", native_bridge.api, path=path, prefix=prefix, depth=depth, limit=limit)
+
+
+# ============================================================================
+# 7.7b 原生桥状态流（探针 / 长轮询事件流 / 条件等待）与无 UI 打开本地地图
+# ============================================================================
+@mcp.tool(annotations=RO)
+def mw_native_stream(since: int = 0, wait_ms: int = 0, limit: int = 100, types: str = "", level: str = "") -> Any:
+    """【状态流 · 长轮询】读取原生桥事件流（seq 游标，与 mw_native_logs 同源，但支持阻塞等待新事件，不必轮询）。
+    事件类型 event：lua / capture / net / bridge / api / note / watch / wait / state；
+    其中 state 事件由状态探针在状态变化时产生，data 字段就是变化后的状态快照 JSON（如
+    {"lobby":false,"edit":true,"cur_world":31024076992189,"world":"table",...}），change 前的值请查上一条。
+    参数：since=上次返回的 next（首次 0）；wait_ms>0 时最多阻塞 wait_ms（≤30000）直到出现匹配事件；
+    types 逗号分隔过滤事件类型（如 "state,note"）；level=warn|error 只看异常。
+    返回 {ok, next, oldest, count, truncated, more, waited_ms, events:[{seq,ts,level,event,msg,detail?,data?}]}。
+    典型用法：先 mw_native_stream(since=0, limit=1) 取基线游标，再 mw_native_stream(since=next, wait_ms=20000, types="state")
+    等待下一次状态变化（例如确认地图加载完成、角色进入世界、自定义探针条件翻转）。"""
+    _native_auto("mw_native_stream")
+    return _safe_call("mw_native_stream", native_bridge.stream, since=since, wait_ms=wait_ms, limit=limit,
+                      types=types, level=level)
+
+
+@mcp.tool(annotations=RW)
+def mw_native_watch(action: str = "list", name: str = "", code: str = "", interval_ms: int = 500,
+                    timeout_ms: int = 300, confirm: bool = False) -> Any:
+    """【状态探针 · 可订阅的游戏状态】管理原生桥后台探针：每个探针每 interval_ms 在游戏 UI 线程执行一次 Lua，
+    把首返回值（表/数字/字符串等）与上次快照比较，变化时自动发出 state 事件（data=新快照），
+    供 mw_native_stream 长轮询或 mw_native_logs(event="state") 查询。
+    action=list: 列出所有探针及当前快照 data / samples / changes / last_seq（内置 game 探针采样
+      lobby / edit / editing / running / cur_world / world / player / loading）；
+    action=add: 注册或替换探针（需 confirm=true；name 匹配 [A-Za-z0-9_-]{1,24}，最多 32 个；
+      interval_ms 50..60000，timeout_ms 50..5000）。code 示例：return {x=..., y=..., z=...} 或
+      return GameState 之类的自定义状态表；
+    action=remove: 删除指定 name 探针；action=clear: 删除全部探针（含内置 game）。"""
+    act = str(action or "list").lower()
+    if act == "list":
+        _native_auto("mw_native_watch")
+        return _safe_call("mw_native_watch", native_bridge.watch_list)
+    if act == "add":
+        if not confirm:
+            return _respond("mw_native_watch", {"ok": False, "success": False,
+                                                "error": _err("CONFIRM_REQUIRED", "注册探针会周期性执行 Lua 代码，请确认代码安全后传 confirm=true", retryable=False)})
+        if not str(name).strip() or not str(code).strip():
+            return _respond("mw_native_watch", {"ok": False, "success": False,
+                                                "error": _err("INVALID_PARAMS", "action=add 需要 name 与 code")})
+        _native_auto("mw_native_watch")
+        return _safe_call("mw_native_watch", native_bridge.watch_add, name=name, code=code,
+                          interval_ms=interval_ms, timeout_ms=timeout_ms)
+    if act in ("remove", "unwatch"):
+        if not str(name).strip():
+            return _respond("mw_native_watch", {"ok": False, "success": False,
+                                                "error": _err("INVALID_PARAMS", "action=remove 需要 name")})
+        return _safe_call("mw_native_watch", native_bridge.watch_remove, name=name)
+    if act == "clear":
+        return _safe_call("mw_native_watch", native_bridge.watch_remove, all_watches=True)
+    return _respond("mw_native_watch", {"ok": False, "success": False,
+                                        "error": _err("INVALID_PARAMS", "action 必须是 list / add / remove / clear")})
+
+
+@mcp.tool(annotations=LUA_EXEC)
+def mw_native_wait(code: str, timeout_ms: int = 8000, interval_ms: int = 150, session: str = "",
+                   confirm: bool = False) -> Any:
+    """【条件等待 · 阻塞直到 Lua 条件成立】在游戏 UI 线程按 interval_ms 轮询执行 code，首个返回值 truthy 立即返回；
+    比“sleep 后再查”更准确，适合等待地图加载完成（return IsUGCEditMode() == true）、等待世界/角色就绪、
+    等待某变量/背包/方块状态满足条件等。返回值：满足时 {ok:true, satisfied:true, waited_ms, attempts, results:[...]}；
+    超时 {ok:true, satisfied:false, timeout:true, waited_ms, attempts, last}；条件代码自身报错会立即返回错误结果。
+    timeout_ms 100..60000，interval_ms 20..5000；session 可选（在命名会话环境里求值，变量持久）。高权限能力，需 confirm=true。"""
+    if not confirm:
+        return _respond("mw_native_wait", {"ok": False, "success": False,
+                                           "error": _err("CONFIRM_REQUIRED", "mw_native_wait 会在游戏内执行任意 Lua 代码，请确认代码安全后传 confirm=true", retryable=False)})
+    _native_auto("mw_native_wait")
+    return _safe_call("mw_native_wait", native_bridge.wait, code, timeout_ms=timeout_ms, interval_ms=interval_ms,
+                      session=(session or None))
+
+
+@mcp.tool(annotations=RO)
+def mw_local_maps(name_contains: str = "") -> Any:
+    """【本地地图列表】通过原生桥 Lua 枚举本机地图存档（WorldArchiveMgr:getMyWorldList）：
+    每项含 index / worldid / name / worldtype / gameLabel / owneruin 等，并返回当前世界 cur_world（大厅为 0）。
+    name_contains 可按名称或 worldid 子串过滤。全程在游戏进程内查询，不点击任何 UI；
+    拿到的 worldid 可直接交给 mw_open_map 无 UI 进入地图。"""
+    _native_auto("mw_local_maps")
+    try:
+        res = native_ops.dispatch("list_maps", {"filter": name_contains or ""}, timeout_ms=6000)
+    except native_ops.NativeBridgeUnavailable as e:
+        return _respond("mw_local_maps", {"ok": False, "success": False,
+                                          "error": _err("NATIVE_BRIDGE_UNAVAILABLE", str(e), retryable=True)})
+    res.setdefault("ok", bool(res.get("success", True)))
+    return _respond("mw_local_maps", res)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def mw_open_map(worldid: int | None = None, index: int | None = None, name_contains: str = "",
+                confirm: bool = False, wait_enter: bool = True, timeout_ms: int = 10000) -> Any:
+    """【无需点 UI · 直接打开本地地图】在游戏进程内调用 WorldArchiveMgr:requestEnterWorld(worldid) 进入地图
+    （不经过大厅菜单、不移动/点击鼠标；从大厅或其它地图直接切到目标地图的编辑态）。
+    目标地图三选一：worldid（mw_local_maps 返回的 id）、index（列表下标，0 起）、name_contains（名称子串，需唯一匹配）。
+    wait_enter=true 时随后用条件等待确认进入完成（当前世界 id 变为目标 或 IsUGCEditMode()==true），返回
+    {ok, worldid, name, accepted, entered, waited_ms, attempts, cur_world_before, method}；
+    若受理但超时未确认：ok=true 且 entered=false, timeout=true（可继续用 mw_native_wait / mw_game_state 观察）。
+    会离开当前地图，需 confirm=true。"""
+    started = time.monotonic()
+    if not confirm:
+        return _respond("mw_open_map", {"ok": False, "success": False,
+                                        "error": _err("CONFIRM_REQUIRED", "打开地图会离开当前世界，请确认后传 confirm=true", retryable=False)}, started=started)
+    _native_auto("mw_open_map")
+    try:
+        listing = native_ops.dispatch("list_maps", {"filter": "" if worldid is not None else (name_contains or "")}, timeout_ms=6000)
+    except native_ops.NativeBridgeUnavailable as e:
+        return _respond("mw_open_map", {"ok": False, "success": False,
+                                        "error": _err("NATIVE_BRIDGE_UNAVAILABLE", str(e), retryable=True)}, started=started)
+    maps = listing.get("maps") or []
+    target: dict[str, Any] | None = None
+    if worldid is not None:
+        for m in maps:
+            if str(m.get("worldid")) == str(worldid):
+                target = m
+                break
+    elif index is not None:
+        if 0 <= int(index) < len(maps):
+            target = maps[int(index)]
+    else:
+        needle = str(name_contains or "").lower()
+        hits = [m for m in maps if needle and needle in str(m.get("name") or "").lower()] if needle else []
+        if len(hits) == 1:
+            target = hits[0]
+        elif len(hits) > 1:
+            return _respond("mw_open_map", {"ok": False, "success": False,
+                                            "error": _err("INVALID_PARAMS", f"name_contains 匹配到 {len(hits)} 张地图，请改用 worldid"),
+                                            "candidates": [{"worldid": m.get("worldid"), "name": m.get("name")} for m in hits[:10]]}, started=started)
+    if target is None and worldid is not None:
+        # allow entering a known worldid even if it is not in the local list
+        target = {"worldid": worldid, "name": ""}
+    if target is None or target.get("worldid") is None:
+        return _respond("mw_open_map", {"ok": False, "success": False,
+                                        "error": _err("NOT_FOUND", "未找到匹配的本地地图（先用 mw_local_maps 查看）"),
+                                        "available": [{"index": m.get("index"), "worldid": m.get("worldid"), "name": m.get("name")} for m in maps[:30]]}, started=started)
+    wid = target.get("worldid")
+    try:
+        res = native_ops.dispatch("enter_map", {"worldid": wid, "confirm": True}, timeout_ms=6000)
+    except native_ops.NativeBridgeUnavailable as e:
+        return _respond("mw_open_map", {"ok": False, "success": False,
+                                        "error": _err("NATIVE_BRIDGE_UNAVAILABLE", str(e), retryable=True)}, started=started)
+    if not (res.get("success") or res.get("ok")):
+        res["ok"] = False
+        res["success"] = False
+        res["target"] = target
+        return _respond("mw_open_map", res, started=started)
+    out: dict[str, Any] = {
+        "ok": True, "success": True, "worldid": wid, "name": target.get("name"), "accepted": True,
+        "method": res.get("method"), "cur_world_before": res.get("cur_world"),
+    }
+    if wait_enter:
+        tmo = max(500, min(int(timeout_ms), 30000))
+        # "entered" means the target world is active AND we are actually in a play/edit mode:
+        # getCurWorldId() can flip to the target while still on the home/download screen.
+        cond = (
+            "local ok, cur = pcall(function() return WorldArchiveMgr:getCurWorldId() end) "
+            f"if not (ok and cur ~= nil and tostring(cur) == tostring({int(wid)})) then return false end "
+            "local e = pcall(function() return IsUGCEditMode() end) "
+            "local d = pcall(function() return IsUGCEditing() end) "
+            "local r = pcall(function() return IsUGCRunning() end) "
+            "return (e or d or r) and true or false"
+        )
+        try:
+            wres = native_bridge.wait(cond, timeout_ms=tmo, interval_ms=200)
+        except Exception as e:  # noqa: BLE001
+            wres = {"ok": False, "stage": "transport", "error": str(e)}
+        entered = bool(wres.get("satisfied"))
+        out["entered"] = entered
+        out["waited_ms"] = wres.get("waited_ms")
+        out["attempts"] = wres.get("attempts")
+        if not entered:
+            out["timeout"] = True
+            out["wait_detail"] = wres
+            out["note"] = "进入请求已受理但未在超时内确认进入；可稍后用 mw_game_state / mw_native_wait 继续确认，避免重复调用。"
+    else:
+        out["entered"] = None
+    return _respond("mw_open_map", out, started=started)
+
+
+@mcp.tool(annotations=RO)
+def mw_game_state() -> Any:
+    """【当前游戏状态快照】读取状态探针的当前采样：lobby(是否在大厅) / edit(是否 UGC 编辑模式) / editing / running /
+    cur_world(当前世界 id) / world / player / loading，以及 samples / changes / last_change_ts / last_seq（对应状态流游标）。
+    优先读内置 game 探针缓存；探针不可用时回退为一次性采集。需要更实时追踪时用 mw_native_stream 长轮询 state 事件。"""
+    _native_auto("mw_game_state")
+    try:
+        wl = native_bridge.watch_list()
+    except Exception:  # noqa: BLE001
+        wl = None
+    if isinstance(wl, dict):
+        for w in wl.get("watches") or []:
+            if w.get("name") == "game":
+                return _respond("mw_game_state", {
+                    "ok": True, "via": "native_bridge", "source": "watch:game",
+                    **{k: w.get(k) for k in ("data", "samples", "changes", "last_change_ts", "last_seq", "ok")},
+                })
+    try:
+        res = native_ops.dispatch("game_state", {}, timeout_ms=4000)
+    except native_ops.NativeBridgeUnavailable as e:
+        return _respond("mw_game_state", {"ok": False, "success": False,
+                                          "error": _err("NATIVE_BRIDGE_UNAVAILABLE", str(e), retryable=True)})
+    state = res.get("state")
+    return _respond("mw_game_state", {"ok": bool(res.get("success", True)), "via": "native_bridge",
+                                      "source": "one_shot", "data": state})
 
 
 # ============================================================================

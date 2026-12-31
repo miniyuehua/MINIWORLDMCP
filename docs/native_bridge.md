@@ -11,11 +11,11 @@
 
 | 组件 | 位置 | 职责 |
 |---|---|---|
-| 原生桥 DLL | `minworld_mcp/native/mw_bridge.cpp` → `minworld_mcp/native/mw_bridge.dll`（随包资源） | 协议 **v2**：IAT hook 捕获 `lua_State*`；子类化主窗口 WndProc + `WM_APP` 消息把 Lua 执行调回游戏 UI 线程；每连接一线程 + 任务队列；内存日志环、命名会话、批处理、API 反射、Lua 超时保护；HTTP 服务只绑 `127.0.0.1:7801`，请求需 `X-MW-Token`；导出 `MwBridgeHookProc` 与 `MwBridgeSetConfig` |
+| 原生桥 DLL | `minworld_mcp/native/mw_bridge.cpp` → `minworld_mcp/native/mw_bridge.dll`（随包资源） | 协议 **v2.1**：IAT hook 捕获 `lua_State*`；子类化主窗口 WndProc + `WM_APP` 消息把 Lua 执行调回游戏 UI 线程；每连接一线程 + 任务队列；内存日志环、命名会话、批处理、API 反射、Lua 超时保护；**状态流**（事件长轮询 `/stream`、后台状态探针 `/watch` `/unwatch`、条件等待 `/wait`）；HTTP 服务只绑 `127.0.0.1:7801`，请求需 `X-MW-Token`；导出 `MwBridgeHookProc` 与 `MwBridgeSetConfig` |
 | 提权注入助手 | `minworld_mcp/native_helper.py`（由 `tools/start_native_bridge_admin.bat` 启动；pip 安装后由 `launchers.py` 生成到 `<runtime>/tools`） | 管理员权限 TCP 服务（白名单操作）；执行三级注入链；通过 `MwBridgeSetConfig` 传入配置路径；自更新 `reload`；诊断 `modules/probe/hijack` |
-| 客户端 | `minworld_mcp/native_bridge.py` | 读 `runtime/native_bridge.json`（端口 + 随机 token），访问全部 v2 端点；`health/capabilities/logs/api/lua/batch/reset_session/log_event/clear_logs` |
-| 高层动作层 | `minworld_mcp/native_ops.py` + `resources/native_stdlib.lua` | Python 动作（玩家/传送/方块/模型/道具/通知/探测）→ 隔离会话 `__mw` 中的 `__MW.dispatch(op, params)`；会话丢失自动重部署重试；方块分块任务 `job_status` |
-| MCP 工具 | `minworld_mcp/server.py` | 原生桥工具 12 个：`mw_native_status` / `mw_native_inject` / `mw_native_modules` / `mw_native_lua` / `mw_native_capabilities` / `mw_native_session` / `mw_native_batch` / `mw_native_logs` / `mw_native_clear_logs` / `mw_native_log_event` / `mw_native_api` / `mw_mcp_audit_log`；既有玩法工具（`mw_ping` / `mw_player_*` / `mw_block_place_blocks` / `mw_model_*` / `mw_item_*` / `mw_notify` / `mw_spawn_prefab` / `mw_probe_*`）在桥在线时优先走原生通道 |
+| 客户端 | `minworld_mcp/native_bridge.py` | 读 `runtime/native_bridge.json`（端口 + 随机 token），访问全部 v2.1 端点；`health/capabilities/logs/stream/watch_list/watch_add/watch_remove/wait/api/lua/batch/reset_session/log_event/clear_logs` |
+| 高层动作层 | `minworld_mcp/native_ops.py` + `resources/native_stdlib.lua` | Python 动作（玩家/传送/方块/模型/道具/通知/探测/本地地图列表 `list_maps`/进入地图 `enter_map`/状态快照 `game_state`）→ 隔离会话 `__mw` 中的 `__MW.dispatch(op, params)`；会话丢失自动重部署重试；方块分块任务 `job_status` |
+| MCP 工具 | `minworld_mcp/server.py` | 原生桥工具 18 个：`mw_native_status` / `mw_native_inject` / `mw_native_modules` / `mw_native_lua` / `mw_native_capabilities` / `mw_native_session` / `mw_native_batch` / `mw_native_logs` / `mw_native_clear_logs` / `mw_native_log_event` / `mw_native_api` / `mw_native_stream` / `mw_native_watch` / `mw_native_wait` / `mw_local_maps` / `mw_open_map` / `mw_game_state` / `mw_mcp_audit_log`；既有玩法工具（`mw_ping` / `mw_player_*` / `mw_block_place_blocks` / `mw_model_*` / `mw_item_*` / `mw_notify` / `mw_spawn_prefab` / `mw_probe_*`）在桥在线时优先走原生通道 |
 
 DLL 构建（本机 `C:\msys64\ucrt64\bin\clang++.exe`，产物仅依赖系统 DLL）：
 
@@ -69,7 +69,7 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 
 ---
 
-## 3. DLL 能力（协议 v2）
+## 3. DLL 能力（协议 v2.1）
 
 - **捕获 `lua_State*`**：对每个加载了 `lua51.dll` / `luajit.dll` 的模块做 IAT hook（`lua_pcall`、`luaL_loadstring`、
   `luaL_loadbuffer`、`lua_resume`、`lua_gettop`），首次调用即记录 `lua_State*`。注入后 `watch_thread` 每 500ms 重试安装 hooks（最长 5 分钟、幂等跳过已挂钩槽位），
@@ -103,9 +103,46 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 | POST | `/session/reset` | `{"session":"name"}` 或 `{"all":true}` |
 | POST | `/log` | `{"level","event","msg","detail"}` 写智能体日志 |
 | POST | `/logs/clear` | 清空日志环（`log_seq` 归 1） |
+| GET | `/stream?since=&wait_ms=&limit=&types=&level=` | **长轮询事件流**：返回 `seq>since` 的事件；`wait_ms`（≤30000）内阻塞直到出现匹配事件（条件变量唤醒）或超时；`types` 逗号分隔精确过滤事件类型（如 `state,note`）、`level` 最低级别；返回 `{ok,next,oldest,count,truncated,more,waited_ms,events}` |
+| GET | `/watch` | 列出状态探针与当前快照：`{ok,count,watches:[{name,builtin,interval_ms,timeout_ms,samples,changes,last_ts,last_change_ts,last_seq,ok,error?,data}]}` |
+| POST | `/watch` | 注册/替换探针：`{name,code,interval_ms(50..60000),timeout_ms(50..5000)}`；name 匹配 `[A-Za-z0-9_-]{1,24}`、code≤64KB、最多 32 个；返回 `{ok,name,interval_ms,timeout_ms,replaced}` |
+| POST | `/unwatch` | 删除探针：`{name}` 或 `{all:true}`；返回 `{ok,removed}` |
+| POST | `/wait` | **条件等待**：`{code,timeout_ms(100..60000),interval_ms(20..5000),session?}` 循环在 UI 线程执行 Lua 直到首返回值 truthy；满足返回原 `/lua` 结果 + `satisfied:true,waited_ms,attempts`；超时返回 `{ok:true,satisfied:false,timeout:true,waited_ms,attempts,last}`；条件报错直接返回该错误 |
 
 - **注入自检**：`/modules` 显示游戏进程加载的全部模块；手动映射的 DLL 不会出现在该列表，属预期。
-- **协议兼容**：`version="2.0"`、`protocol=2`；`features` 可逐项探测（`sessions/batch/api_reflect/logs/lua_timeout`），客户端对旧版 v1 DLL 会降级（缺日志/反射能力时相应工具返回结构化错误，不影响 `/lua`）。
+- **状态流（v2.1，不是一次性静态查询）**：
+  - **内置 `game` 探针**（`builtin=true`，500ms）：每次采样 `{lobby, edit, editing, running, cur_world, world, player, loading}`（来自 `IsMiniLobbyShown()` / `IsUGCEditMode()` / `IsUGCEditing()` / `IsUGCRunning()` / `WorldArchiveMgr:getCurWorldId()` / `type(World)` / `type(Player)` / `ClientGameMgr:getLoadingGame()`，全部 `pcall` 包裹）；采样值变化时写入 `state` 事件（`msg="watch 'game' changed"`，`data` = 变化后的快照 JSON），并唤醒所有在 `/stream` 上等待的客户端。
+  - **自定义探针**：`POST /watch` 注册任意 Lua 代码（如 `return {x=..., y=..., z=...}`），后台 `state_watch_thread` 按 `interval_ms` 到期串行执行（UI 线程、独立会话 `__watch`、超时 `timeout_ms`）；首返回值（自动拆掉 `{ok,count,results}` 外壳，`data` 即返回值本身）与上次快照比较，仅变化时发 `state` 事件；`/watch` 列表返回 `data/samples/changes/last_seq`；探针报错时 `ok=false, error=...` 并发 `warn` 级 `state` 事件。
+  - **长轮询 `/stream`**：日志环与探针事件共用同一条 `seq` 游标；`since` 之后没有匹配事件时在条件变量上等待，事件写入即 `notify_all` 唤醒（实测异步事件 0.6s 产生、`waited_ms≈600` 即返回）；`more=true` 表示本页被 `limit` 截断、`next` 指向最后一条已返回事件；`since` 早于 `oldest` 时 `truncated=true`。
+  - **条件等待 `/wait`**：每次尝试是一段带指令预算的 Lua 执行，两次尝试间 `Sleep(interval_ms)`，期间其他 `/lua`、`/health` 请求照常处理（实测等待中被另一连接置位的 `_G` 标记唤醒、会话变量 `counter` 跨尝试递减生效）。
+  - **可观测性**：注册/删除探针写 `watch` 事件，`/wait` 成功/报错写 `wait` 事件（含 `elapsed_ms`），`mw_native_logs` 与 `mw_native_stream` 可回放整条状态时间线。
+- **协议兼容**：`version="2.1"`、`protocol=2`；`features` 可逐项探测（`sessions/batch/api_reflect/logs/lua_timeout/stream/watch/wait`），`limits` 增加 `watches:32, watch_interval_ms_min:50, watch_timeout_ms_max:5000, stream_wait_ms_max:30000, wait_timeout_ms_max:60000`；客户端对旧版 DLL 会降级（缺日志/反射/状态流能力时相应工具返回结构化错误，不影响 `/lua`）。
+
+---
+
+## 3.5 无需 UI 直接打开本地地图（真机验证，v2.1）
+
+游戏 C++ 托管的 Lua 对象 `WorldArchiveMgr` 全局可见（类表在 `debug.getregistry().WorldArchiveMgr`）：
+
+- `WorldArchiveMgr:getMyWorldList()` → worldlist（`wl:getNumWorld()`、`wl:getWorldDesc(i)` 返回 worlddesc：`worldid` / `worldname` / `owneruin` / `realowneruin` / `worldtype` / `gameLabel` / `fromowid`，另有 `wl:getWorldGameLabel(i)`）；
+- `WorldArchiveMgr:getCurWorldId()` → 当前世界 id（大厅为 0）；
+- `WorldArchiveMgr:requestEnterWorld(worldid)` → 请求进入地图（替代 `MainMenuStage_Enter` / `MyModsEditorFrameStartGameBtn_OnClick` 等界面路径）。
+
+实测：在大厅（`IsMiniLobbyShown()=true`、`curWorldId=0`）调用 `requestEnterWorld(31024076992189)` 返回 `true`，约 2.4s 后 `IsUGCEditMode()=true`、`getCurWorldId()==31024076992189`、`IsMiniLobbyShown()=false`，**全程零鼠标/键盘事件**（本机 28 张本地地图均可枚举）。
+
+MCP 封装：
+
+- `mw_local_maps(name_contains="")` → 原生桥 stdlib op `list_maps`：`{ok, count, total, cur_world, maps:[{index, worldid, name, worldtype, gameLabel, owneruin, ...}]}`；
+- `mw_open_map(worldid | index | name_contains, confirm=true, wait_enter=true, timeout_ms=10000)`：
+  1. 先 `list_maps` 定位目标（`worldid` 直接匹配；`index` 取列表下标；`name_contains` 需唯一匹配，多匹配返回候选列表让调用方改用 worldid；本地列表里没有的 worldid 也允许直接尝试）；
+  2. stdlib op `enter_map`（`confirm=true` 才执行）：`WorldArchiveMgr:requestEnterWorld(worldid)`，返回 `accepted / method / cur_world_before`；
+  3. `wait_enter=true` 时用 `/wait` 轮询 `cur_world == worldid 且 (IsUGCEditMode() 或 IsUGCEditing() 或 IsUGCRunning())`（注意 `getCurWorldId()` 可能在地图下载/加载阶段就变为目标 id，所以必须同时要求真正进入编辑/运行态），返回 `entered / waited_ms / attempts`；超时则 `ok=true, entered=false, timeout=true, wait_detail=...`，提示用 `mw_game_state` / `mw_native_wait` 继续确认而不是重复调用。
+- `mw_game_state()` → 读内置 `game` 探针缓存（`data` = `{lobby, edit, editing, running, cur_world, world, player, loading}` + `samples / changes / last_seq`），探针不可用时回退一次性 stdlib op `game_state`。
+
+
+> 前置条件：需已在游戏大厅（`IsMiniLobbyShown()=true`，本机地图列表已加载）中；在登录/标题页（`IsShowHomePage()=true` 且 `getMyWorldList():getNumWorld()==0`）时 `requestEnterWorld` 会返回 `false`（此时 `mw_local_maps` 为空、`mw_open_map` 返回 `requestEnterWorld returned false`，属预期）。地图下载/加载期间 `cur_world` 可能先变化而 `IsUGCEditMode()` 仍为 false，`mw_open_map(wait_enter=true)` 会等到真正进入编辑/运行态或超时。
+
+> 注意：进入地图会离开当前世界，`mw_open_map` 标注为 destructive，必须 `confirm=true`；`enter_map` 在 Lua 侧也再次校验 `confirm`。
 
 ---
 
@@ -137,6 +174,8 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
    - 分步调试：`mw_native_session(code, confirm=True)`（REPL 持久变量、`reset=True` 重置）；
    - 批量往返：`mw_native_batch(codes=[...], confirm=True)`（≤32 段，一次往返）；
    - 可观测性：`mw_native_logs(since=next)`（游戏侧操作时间线）、`mw_native_log_event("开始放置")`（写标记）、`mw_mcp_audit_log(only_failed=True)`（MCP 工具调用审计）。
+   - 状态流：`mw_game_state()`（当前快照）→ `mw_native_stream(since=next, wait_ms=20000, types='state')`（阻塞等待下一次状态变化）→ `mw_native_watch(action='add', name='pos', code='return {x=...}', confirm=True)`（自定义探针）→ `mw_native_wait('return IsUGCEditMode() and true or false', timeout_ms=8000, confirm=True)`（条件等待）。
+   - 打开地图：`mw_local_maps()` → `mw_open_map(worldid=..., confirm=True)`。
    - 能力探测：`mw_native_capabilities()`。
 
 **实测样例**
@@ -166,6 +205,7 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 
 > 端到端验证：在链接真实 `lua51.dll` 的测试宿主中已验证日志环游标/过滤、会话持久与隔离、批处理、API 反射（含前缀/深度/非法路径 400）、
 > 超时保护（`while true do end` 0.6s 内返回 `stage:"timeout"` 且桥仍存活）、慢 Lua 期间 `/health` 2ms 响应、鉴权 401、`native_ops` 全链路（含会话丢失自动重部署）。
+> v2.1 状态流 25 项新断言全部通过：内置 `game` 探针采样与变化事件（`data` 为解包后的状态表）、`POST /watch` 自定义探针、`/stream` 长轮询被异步 `note` 事件唤醒（`waited_ms≈600`）、游标/类型过滤/等待超时、`/unwatch`、`/wait` 立即满足/超时/报错透传/异步条件满足/会话变量跨尝试持久、`logs` 中 `state`/`watch`/`wait` 事件；真机上 `WorldArchiveMgr:requestEnterWorld` 无 UI 进入地图已验证（见 §3.5）。
 
 ---
 

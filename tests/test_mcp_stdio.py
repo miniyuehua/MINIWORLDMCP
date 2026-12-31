@@ -49,6 +49,8 @@ async def _run_client_test(tmp_dir: Path):
                 "mw_native_status", "mw_native_inject", "mw_native_modules", "mw_native_lua",
                 "mw_native_capabilities", "mw_native_session", "mw_native_batch",
                 "mw_native_logs", "mw_native_clear_logs", "mw_native_log_event", "mw_native_api",
+                "mw_native_stream", "mw_native_watch", "mw_native_wait",
+                "mw_local_maps", "mw_open_map", "mw_game_state",
                 "mw_mcp_audit_log", "mw_job_status",
             }
             missing = expected - names

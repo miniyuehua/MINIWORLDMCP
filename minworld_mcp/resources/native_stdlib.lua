@@ -9,7 +9,7 @@
 
 __MW = {}
 local M = __MW
-M.version = "1.0"
+M.version = "1.1"
 M.ops = {}
 local ops = M.ops
 
@@ -345,6 +345,112 @@ function ops.item_del_part(p)
     local key = p.part_name or p.index or 1
     local ok, ret = pcall(function() return Item:DeleteSubModelPart(instId, key) end)
     return { success = ok and ret ~= false, accepted = ok and ret ~= false }
+end
+
+-- ---------------------------------------------------------------------------
+-- local world archives: list maps and enter a map without touching the UI
+-- (C++ hosted WorldArchiveMgr; verified: requestEnterWorld goes from lobby to edit mode)
+-- ---------------------------------------------------------------------------
+local function world_mgr()
+    local ok, m = pcall(function() return WorldArchiveMgr end)
+    if ok and m ~= nil then return m end
+    return nil
+end
+
+local function cur_world_id()
+    local mgr = world_mgr()
+    if not mgr then return nil end
+    local ok, v = pcall(function() return mgr:getCurWorldId() end)
+    if ok then return v end
+    ok, v = pcall(function() return mgr.getCurWorldId(mgr) end)
+    if ok then return v end
+    return nil
+end
+
+local function field_of(obj, names)
+    for _, n in ipairs(names) do
+        local ok, v = pcall(function() return obj[n] end)
+        if ok and v ~= nil and type(v) ~= "function" then return v end
+    end
+    return nil
+end
+
+function ops.list_maps(p)
+    local mgr = world_mgr()
+    if not mgr then return { success = false, error = "WorldArchiveMgr not available" } end
+    local okw, wl = pcall(function() return mgr:getMyWorldList() end)
+    if (not okw or wl == nil) then okw, wl = pcall(function() return mgr.getMyWorldList(mgr) end) end
+    if not okw or wl == nil then
+        return { success = false, error = "getMyWorldList failed: " .. tostring(wl) }
+    end
+    local okn, n = pcall(function() return wl:getNumWorld() end)
+    if (not okn or type(n) ~= "number") then okn, n = pcall(function() return wl.getNumWorld(wl) end) end
+    if not okn or type(n) ~= "number" then
+        return { success = false, error = "getNumWorld failed: " .. tostring(n) }
+    end
+    local needle = type(p.filter) == "string" and string.lower(p.filter) or ""
+    local maps = {}
+    for i = 0, n - 1 do
+        local okd, d = pcall(function() return wl:getWorldDesc(i) end)
+        if okd and d ~= nil then
+            local e = { index = i }
+            e.worldid = field_of(d, { "worldid", "worldId", "id" })
+            e.name = field_of(d, { "worldname", "worldName", "name" })
+            e.worldtype = field_of(d, { "worldtype", "worldType" })
+            e.gameLabel = field_of(d, { "gameLabel", "gamelabel" })
+            e.owneruin = field_of(d, { "owneruin", "ownerUin" })
+            e.realowneruin = field_of(d, { "realowneruin", "realOwnerUin" })
+            e.fromowid = field_of(d, { "fromowid", "fromOwid" })
+            if e.gameLabel == nil then
+                local okl, lv = pcall(function() return wl:getWorldGameLabel(i) end)
+                if okl then e.gameLabel = lv end
+            end
+            local hit = needle == ""
+                or (e.name ~= nil and string.find(string.lower(tostring(e.name)), needle, 1, true) ~= nil)
+                or (e.worldid ~= nil and string.find(tostring(e.worldid), needle, 1, true) ~= nil)
+            if hit then table.insert(maps, e) end
+        end
+    end
+    return { success = true, count = #maps, total = n, cur_world = cur_world_id(), maps = maps }
+end
+
+function ops.enter_map(p)
+    local mgr = world_mgr()
+    if not mgr then return { success = false, error = "WorldArchiveMgr not available" } end
+    local wid = p.worldid
+    if wid == nil or tostring(wid) == "" then return { success = false, error = "worldid required" } end
+    if p.confirm ~= true then return { success = false, error = "confirm required to enter a map" } end
+    local before = cur_world_id()
+    local ok, ret = pcall(function() return mgr:requestEnterWorld(wid) end)
+    if not ok then ok, ret = pcall(function() return mgr.requestEnterWorld(mgr, wid) end) end
+    if not ok then
+        return { success = false, error = "requestEnterWorld failed: " .. tostring(ret), cur_world = before }
+    end
+    if ret == false then
+        return { success = false, error = "requestEnterWorld returned false", worldid = wid, cur_world = before }
+    end
+    return {
+        success = true, accepted = true, method = "WorldArchiveMgr:requestEnterWorld",
+        worldid = wid, cur_world = before, ret = (ret == nil) and true or ret,
+    }
+end
+
+function ops.game_state(p)
+    local function T(f) local ok, r = pcall(f); if ok then return r end; return nil end
+    local st = {}
+    st.lobby = T(function() return IsMiniLobbyShown() end) and true or false
+    st.edit = T(function() return IsUGCEditMode() end) and true or false
+    st.editing = T(function() return IsUGCEditing() end) and true or false
+    st.running = T(function() return IsUGCRunning() end) and true or false
+    st.cur_world = T(function() return WorldArchiveMgr:getCurWorldId() end)
+    st.world = type(rawget(_G, "World"))
+    st.player = type(rawget(_G, "Player"))
+    local g = rawget(_G, "ClientGameMgr")
+    if g then
+        local lg = T(function() return g:getLoadingGame() end)
+        st.loading = (type(lg) == "userdata")
+    end
+    return { success = true, state = st }
 end
 
 -- ---------------------------------------------------------------------------
