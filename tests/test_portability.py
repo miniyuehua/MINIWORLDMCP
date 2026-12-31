@@ -8,17 +8,22 @@ import subprocess
 import sys
 from pathlib import Path
 
-from minworld_mcp import config, launchers, native_helper as nh, script_bootstrap as sb
+from minworld_mcp import config, launchers, native_helper as nh, native_ops, script_bootstrap as sb
 
 REPO = Path(__file__).resolve().parent.parent
 
 
 def test_resources_are_inside_package():
     pkg = Path(config.__file__).resolve().parent
-    for path in (config.LUA_TEMPLATE_PATH, config.PROFILE_PATH, sb.DEFAULT_RECIPE_PATH, nh.DLL_PATH):
+    for path in (config.LUA_TEMPLATE_PATH, config.PROFILE_PATH, sb.DEFAULT_RECIPE_PATH, nh.DLL_PATH,
+                 native_ops.STDLIB_PATH):
         assert path.exists(), f"missing bundled resource: {path}"
         assert pkg in path.resolve().parents, f"resource must live inside the package: {path}"
     assert nh.DLL_PATH.suffix.lower() == ".dll"
+    assert native_ops.STDLIB_PATH.suffix.lower() == ".lua"
+    assert native_ops.stdlib_version() == "1.0"
+    src = native_ops.stdlib_source()
+    assert "function M.dispatch" in src and "M.ops" in src
 
 
 def test_dll_exports_injector_config_hook():

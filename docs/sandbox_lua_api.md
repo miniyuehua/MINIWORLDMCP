@@ -5,8 +5,9 @@
 > 结论全部来自真机运行结果（通过 `Chat:SendSystemMsg` 把探测结果发回屏幕读取）。
 >
 > **2026-12-31 更新**：基于 `Chat:SendSystemMsg` + 截屏 OCR 的「聊天读回桥」已**退役并删除**（`lua_eval.py` / `lua_runner.py` / `test_lua_eval.py` 与 `rapidocr-onnxruntime` 依赖已移除）。
-> 现在 IO 主通道是游戏内置 `http://127.0.0.1:7800/mcp` 的结构化 JSON 调用（见 `docs/7800_io_bridge.md`）；
-> `mw_lua_run` 只做「7800 写脚本并触发执行」的提交，不再回读任何值。
+> 现在 **主 IO 通道是注入式原生桥**（`mw_bridge.dll`，`127.0.0.1:7801`，协议 v2：同步 Lua 结果回读 / 日志环 / 会话 / 批处理 / API 反射 / 超时保护，见 `docs/native_bridge.md`），
+> 游戏内置 `http://127.0.0.1:7800/mcp` 的 JSON 调用作为**编辑器数据模型的补充通道**（见 `docs/7800_io_bridge.md`）；
+> `mw_lua_run` 优先走原生桥同步回读，仅桥不在线时回退「7800 写脚本并触发执行」的提交。
 
 ## 1. 沙盒里真正可用的东西
 

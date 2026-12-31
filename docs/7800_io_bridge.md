@@ -1,5 +1,9 @@
 # 7800 作为 IO：高层编排层设计与边界
 
+> **定位更新（协议 v2）**：7800 是游戏内置的**非官方公开端口**，可能随版本更新不可用。现在**主 IO 通道是原生注入桥**（`127.0.0.1:7801`，`mw_bridge.dll`，协议 v2：同步 Lua、日志环、会话、批处理、API 反射、超时保护），
+> 玩法动作由 `native_ops.py` + `resources/native_stdlib.lua` 直接在游戏 Lua 状态执行，`lua_State*` 由 IAT hook 自动捕获，**不再依赖 7800 触发**。
+> 本文描述的 7800 层保留为**补充通道**：仅在需要编辑器数据模型（资源 / 预制体节点组件 / UI 工程 / 蓝图 / 脚本组件写入）时使用，缺失时不影响原生桥功能。
+>
 > 2026-12-31 实装。目标：**用 7800 官方 MCP 的纯 JSON 结构化调用取代"聊天窗口截图 + OCR"读回**，
 > 并参考 [qingxinzhu/MiniMCP](https://github.com/qingxinzhu/MiniMCP) 的「进程内 HTTP 桥 + 少量稳定工具」思路。
 
@@ -21,7 +25,7 @@
 AI 外壳（WorkBuddy / Claude Desktop / Cursor…）
         │  MCP stdio / streamable-http
         ▼
-minworld_mcp/server.py  ── 61 个 MCP 工具（ToolAnnotations + 审计 + confirm 守卫）
+minworld_mcp/server.py  ── 73 个 MCP 工具（ToolAnnotations + 审计 + confirm 守卫）
         │
         ├─ mw_7800_*（9 个）→  minworld_mcp/official_bridge.py（高层编排、参数收敛、紧凑返回）
         │                              │  JSON over HTTP（urllib）
@@ -86,4 +90,11 @@ minworld_mcp/server.py  ── 61 个 MCP 工具（ToolAnnotations + 审计 + co
 7800 的读回边界（只暴露编辑器数据模型）已由原生桥解决：`minworld_mcp/native/mw_bridge.dll`（随包资源） 通过「手动映射 + 劫持 UI 线程」进入游戏进程，
 IAT hook 捕获 `lua_State*`，在 `127.0.0.1:7801` 上提供结构化 Lua 执行与完整结果回读。现在 `mw_lua_run` 优先走原生桥
 （同步返回 `{"ok":true,"count":n,"results":[...],"via":"native_bridge"}`），桥不在线时自动回退本文描述的 7800 提交式。
-详见 `docs/native_bridge.md`。
+
+## 后续（协议 v2）：进一步降低对 7800 的依赖
+
+- **状态捕获去 7800 化**：注入后由 `watch_thread` 后台重试 IAT hook（幂等），不再需要 7800 触发一次脚本执行；`ensure_injected` 仅在等待超时后才把 7800 作为可选兜底（`triggered_state_probe` 字段标注）。
+- **接口发现去 7800 化**：`GET /api` / `mw_native_api` 反射枚举游戏 Lua 全局与 `World/Player/Actor/Block` 等表成员。
+- **玩法动作去 7800 化**：`native_stdlib.lua` 15 个 op 部署在隔离会话 `__mw`，`mw_ping / mw_player_* / mw_block_place_blocks / mw_job_status / mw_spawn_prefab / mw_model_* / mw_item_* / mw_notify / mw_probe_*` 在线时全部走原生通道。
+- **可观测性**：`GET /logs` 游标分页日志环（2048 条）+ `POST /log` 智能体标记；MCP 侧 `mw_mcp_audit_log` 查询 `audit.jsonl`。
+- 因此即使某次更新移除了 7800，原生桥仍能独立完成：拉起后探测环境、执行 Lua、发现 API、玩家与方块/模型操作、日志回溯。详见 `docs/native_bridge.md`。

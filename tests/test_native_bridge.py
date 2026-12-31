@@ -5,16 +5,18 @@ import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
 from minworld_mcp import native_bridge as nb
 from minworld_mcp import native_helper as nh
+from minworld_mcp import native_ops
 
 
 class _FakeBridge(BaseHTTPRequestHandler):
     token = "t0ken"
-    state = {"reachable": True, "lua_state": True}
+    state = {"reachable": True, "lua_state": True, "stdlib": True}
     seen: list[dict] = []
 
     def log_message(self, *args):  # noqa: D401
@@ -32,10 +34,33 @@ class _FakeBridge(BaseHTTPRequestHandler):
         if self.headers.get("X-MW-Token") != self.token:
             self._send(401, {"ok": False, "error": "unauthorized"})
             return
-        if self.path == "/health":
+        u = urlparse(self.path)
+        if u.path == "/health":
             self._send(200, {"ok": True, "pid": 123, "port": self.server.server_address[1],
-                             "lua_state": self.state["lua_state"]})
-        elif self.path == "/modules":
+                             "lua_state": self.state["lua_state"],
+                             "version": "2.0", "protocol": 2,
+                             "features": {"sessions": True, "batch": True, "api_reflect": True,
+                                          "logs": True, "lua_timeout": True}})
+        elif u.path == "/capabilities":
+            self._send(200, {"ok": True, "name": "mw_bridge", "version": "2.0", "protocol": 2,
+                             "features": {"sessions": True, "batch": True, "api_reflect": True,
+                                          "logs": True, "lua_timeout": True},
+                             "limits": {"batch_items": 32, "log_events": 2048},
+                             "endpoints": [{"method": "GET", "path": "/logs"}]})
+        elif u.path == "/logs":
+            q = parse_qs(u.query)
+            since = int(q.get("since", ["0"])[0])
+            self._send(200, {"ok": True, "next": since + 1, "oldest": since + 1, "count": 1,
+                             "truncated": False,
+                             "logs": [{"seq": since + 1, "ts": 1, "level": q.get("level", ["info"])[0],
+                                       "event": q.get("event", ["note"])[0], "msg": "m", "detail": "",
+                                       "elapsed_ms": -1}]})
+        elif u.path == "/api":
+            q = parse_qs(u.query)
+            self._send(200, {"ok": True, "path": q.get("path", ["_G"])[0], "count": 2,
+                             "items": [{"path": "print", "type": "function"},
+                                       {"path": "string", "type": "table"}]})
+        elif u.path == "/modules":
             self._send(200, {"ok": True, "modules": [{"name": "lua51.dll", "base": "0x1", "size": 10}]})
         else:
             self._send(404, {"ok": False, "error": "not found"})
@@ -47,23 +72,58 @@ class _FakeBridge(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(n).decode("utf-8"))
         type(self).seen.append({"path": self.path, **body})
+        path = urlparse(self.path).path
         code = body.get("code", "")
-        if "boom" in code:
-            self._send(200, {"ok": False, "stage": "runtime", "error": "boom"})
+        if path == "/log":
+            self._send(200, {"ok": True, "seq": 7})
+        elif path == "/logs/clear":
+            self._send(200, {"ok": True})
+        elif path == "/session/reset":
+            self._send(200, {"ok": True})
+        elif path == "/batch":
+            items = body.get("items") or []
+            results = []
+            all_ok = True
+            for it in items:
+                c = it.get("code", "") if isinstance(it, dict) else str(it)
+                if "boom" in c:
+                    all_ok = False
+                    results.append({"ok": False, "stage": "runtime", "error": c, "elapsed_ms": 0})
+                else:
+                    results.append({"ok": True, "count": 1, "results": [1], "elapsed_ms": 0})
+            self._send(200, {"ok": all_ok, "count": len(results), "results": results})
+        elif path == "/lua":
+            if "boom" in code:
+                self._send(200, {"ok": False, "stage": "runtime", "error": "boom"})
+            elif 'M.version = "1.0"' in code:
+                type(self).state["stdlib"] = True
+                self._send(200, {"ok": True, "count": 1, "results": ["1.0"]})
+            elif "__MW.dispatch" in code:
+                if not type(self).state["stdlib"]:
+                    self._send(200, {"ok": True, "count": 1, "results": ["__MW_LIB_MISSING__"]})
+                elif "place_batch" in code:
+                    self._send(200, {"ok": True, "count": 1,
+                                     "results": [{"success": True, "done": code.count('["x"]='), "failed": 0}]})
+                else:
+                    self._send(200, {"ok": True, "count": 1, "results": [{"success": True, "pong": True}]})
+            else:
+                self._send(200, {"ok": True, "count": 1, "results": ["hi"]})
         else:
-            self._send(200, {"ok": True, "count": 1, "results": ["hi"]})
+            self._send(404, {"ok": False, "error": "not found"})
 
 
 @pytest.fixture()
 def fake_bridge(tmp_path, monkeypatch):
     srv = HTTPServer(("127.0.0.1", 0), _FakeBridge)
     _FakeBridge.seen = []
+    _FakeBridge.state.update({"reachable": True, "lua_state": True, "stdlib": True})
     t = threading.Thread(target=srv.serve_forever, daemon=True)
     t.start()
     cfg = {"port": srv.server_address[1], "token": _FakeBridge.token}
     cfg_path = tmp_path / "native_bridge.json"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", cfg_path)
+    native_ops.reset_stdlib_cache()
     yield srv
     srv.shutdown()
     srv.server_close()
@@ -150,3 +210,89 @@ def test_helper_requires_admin(tmp_path, monkeypatch):
     with pytest.raises(nh.HelperError) as ei:
         nh.inject(pid=None)
     assert ei.value.code == "NOT_ADMIN"
+
+
+# ---------------------------------------------------------------------------- v2: logs / api / batch / session
+def test_capabilities_and_status_expose_features(fake_bridge):
+    caps = nb.capabilities()
+    assert caps["ok"] and caps["version"] == "2.0" and caps["features"]["logs"] is True
+    st = nb.status()
+    assert st["ready"] is True and st["capabilities"]["version"] == "2.0"
+    assert st["capabilities"]["features"]["batch"] is True
+
+
+def test_logs_cursor_and_filters(fake_bridge):
+    lg = nb.logs(since=4, limit=10, level="warn", event="note")
+    assert lg["ok"] and lg["next"] == 5 and lg["logs"][0]["seq"] == 5
+
+
+def test_api_reflect(fake_bridge):
+    r = nb.api(path="string", prefix="string.", depth=2, limit=50)
+    assert r["ok"] and r["path"] == "string" and r["count"] == 2
+    assert nb.api(path="_G")["items"][0]["path"] == "print"
+
+
+def test_batch_and_session_reset_and_log_event(fake_bridge):
+    b = nb.batch(["return 1", {"code": "error('boom')", "label": "bad"}, "return 2"], session="repl")
+    assert b["ok"] is False and b["count"] == 3 and b["results"][1]["ok"] is False
+    assert b["results"][2]["results"] == [1] and b["via"] == "native_bridge"
+    assert nb.reset_session(session="repl")["ok"] is True
+    assert nb.reset_session(all_sessions=True)["ok"] is True
+    assert nb.log_event("marker", level="warn", event="note", detail="d")["ok"] is True
+    assert nb.clear_logs()["ok"] is True
+    lr = nb.lua("return 1", session="repl")
+    assert lr["ok"] is True and lr["via"] == "native_bridge"
+
+
+def test_ensure_injected_uses_bridge_captured_state(fake_bridge):
+    res = nb.ensure_injected()
+    assert res["ok"] is True and res["lua_state"] is True and res["injected_now"] is False
+
+
+# ---------------------------------------------------------------------------- native_ops / stdlib
+def test_lua_literal_encoding():
+    assert native_ops._lua_literal({"a": 1, "b": [True, None, "x"]}) == '{["a"]=1,["b"]={true,nil,"x"}}'
+    assert native_ops._lua_literal('he"llo\n') == '"he\\"llo\\n"'
+    assert native_ops._lua_literal({1: "x"}) == '{[1]="x"}'
+
+
+def test_ensure_stdlib_deploys_once_and_recovers(fake_bridge):
+    r1 = native_ops.ensure_stdlib()
+    assert r1["ok"] and r1["deployed"] is True and r1["version"] == native_ops.stdlib_version()
+    r2 = native_ops.ensure_stdlib()
+    assert r2["ok"] and r2["deployed"] is False and r2["cached"] is True
+    # session lost (e.g. map reload) -> guard returns MISSING_MARK -> automatic redeploy + retry
+    _FakeBridge.state["stdlib"] = False
+    out = native_ops.dispatch("ping", {})
+    assert out["ok"] is True and out["via"] == "native_bridge"
+    assert _FakeBridge.state["stdlib"] is True
+
+
+def test_dispatch_unavailable_raises(fake_bridge, monkeypatch):
+    monkeypatch.setattr(nb, "health", lambda timeout=1.0: {"reachable": False, "error": "down"})
+    with pytest.raises(native_ops.NativeBridgeUnavailable):
+        native_ops.dispatch("ping", {})
+    monkeypatch.setattr(nb, "health", lambda timeout=1.0: {"reachable": True, "lua_state": False})
+    assert native_ops.available() is False
+    with pytest.raises(native_ops.NativeBridgeUnavailable):
+        native_ops.dispatch("ping", {})
+
+
+def test_place_blocks_chunks_and_job_status(fake_bridge):
+    native_ops.ensure_stdlib()
+    _FakeBridge.seen.clear()
+    blocks = [{"x": i, "y": 0, "z": 0} for i in range(45)]
+    res = native_ops.place_blocks(blocks=blocks, batch_per_tick=20)
+    assert res["ok"] is True and res["total"] == 45 and res["done"] == 45 and res["failed"] == 0
+    place_calls = [s for s in _FakeBridge.seen if s.get("path") == "/lua" and "place_batch" in s.get("code", "")]
+    assert len(place_calls) == 3  # 20 + 20 + 5
+    st = native_ops.job_status(res["job_id"])
+    assert st["ok"] and st["found"] is True and st["finished"] is True and st["done"] == 45
+    assert native_ops.job_status("nope")["found"] is False
+
+
+def test_native_ops_missing_bridge_is_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", tmp_path / "none.json")
+    assert native_ops.available() is False
+    with pytest.raises(native_ops.NativeBridgeUnavailable):
+        native_ops.ensure_stdlib()

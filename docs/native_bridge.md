@@ -11,17 +11,18 @@
 
 | 组件 | 位置 | 职责 |
 |---|---|---|
-| 原生桥 DLL | `minworld_mcp/native/mw_bridge.cpp` → `minworld_mcp/native/mw_bridge.dll`（随包资源） | IAT hook 捕获 `lua_State*`；子类化主窗口 WndProc + `WM_APP` 消息把 Lua 执行调回游戏 UI 线程；HTTP 服务只绑 `127.0.0.1:7801`，请求需 `X-MW-Token`；导出 `MwBridgeHookProc` 与 `MwBridgeSetConfig` |
+| 原生桥 DLL | `minworld_mcp/native/mw_bridge.cpp` → `minworld_mcp/native/mw_bridge.dll`（随包资源） | 协议 **v2**：IAT hook 捕获 `lua_State*`；子类化主窗口 WndProc + `WM_APP` 消息把 Lua 执行调回游戏 UI 线程；每连接一线程 + 任务队列；内存日志环、命名会话、批处理、API 反射、Lua 超时保护；HTTP 服务只绑 `127.0.0.1:7801`，请求需 `X-MW-Token`；导出 `MwBridgeHookProc` 与 `MwBridgeSetConfig` |
 | 提权注入助手 | `minworld_mcp/native_helper.py`（由 `tools/start_native_bridge_admin.bat` 启动；pip 安装后由 `launchers.py` 生成到 `<runtime>/tools`） | 管理员权限 TCP 服务（白名单操作）；执行三级注入链；通过 `MwBridgeSetConfig` 传入配置路径；自更新 `reload`；诊断 `modules/probe/hijack` |
-| 客户端 | `minworld_mcp/native_bridge.py` | 读 `runtime/native_bridge.json`（端口 + 随机 token），访问 `/health` `/state` `/modules` `POST /lua`；`mw_lua_run` 优先走这里 |
-| MCP 工具 | `minworld_mcp/server.py` | `mw_native_status` / `mw_native_inject` / `mw_native_modules` / `mw_native_lua` |
+| 客户端 | `minworld_mcp/native_bridge.py` | 读 `runtime/native_bridge.json`（端口 + 随机 token），访问全部 v2 端点；`health/capabilities/logs/api/lua/batch/reset_session/log_event/clear_logs` |
+| 高层动作层 | `minworld_mcp/native_ops.py` + `resources/native_stdlib.lua` | Python 动作（玩家/传送/方块/模型/道具/通知/探测）→ 隔离会话 `__mw` 中的 `__MW.dispatch(op, params)`；会话丢失自动重部署重试；方块分块任务 `job_status` |
+| MCP 工具 | `minworld_mcp/server.py` | 原生桥工具 12 个：`mw_native_status` / `mw_native_inject` / `mw_native_modules` / `mw_native_lua` / `mw_native_capabilities` / `mw_native_session` / `mw_native_batch` / `mw_native_logs` / `mw_native_clear_logs` / `mw_native_log_event` / `mw_native_api` / `mw_mcp_audit_log`；既有玩法工具（`mw_ping` / `mw_player_*` / `mw_block_place_blocks` / `mw_model_*` / `mw_item_*` / `mw_notify` / `mw_spawn_prefab` / `mw_probe_*`）在桥在线时优先走原生通道 |
 
 DLL 构建（本机 `C:\msys64\ucrt64\bin\clang++.exe`，产物仅依赖系统 DLL）：
 
 ```bash
 # 在仓库根目录执行（产物随包分发，由 setuptools package-data 一并打包进 wheel）
 clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -static \
-  -o minworld_mcp/native/mw_bridge.dll minworld_mcp/native/mw_bridge.cpp -lws2_32 -luser32 -lpsapi
+  -o minworld_mcp/native/mw_bridge.dll minworld_mcp/native/mw_bridge.cpp -lws2_32 -lpsapi
 ```
 
 ---
@@ -68,16 +69,43 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 
 ---
 
-## 3. DLL 能力
+## 3. DLL 能力（协议 v2）
 
 - **捕获 `lua_State*`**：对每个加载了 `lua51.dll` / `luajit.dll` 的模块做 IAT hook（`lua_pcall`、`luaL_loadstring`、
-  `luaL_loadbuffer`、`lua_resume`、`lua_gettop`），首次调用即记录 `lua_State*`。
-- **线程安全执行**：捕获到主窗口后子类化 `WndProc`；`POST /lua` 通过 `WM_APP` 消息把请求投递到游戏 UI 线程执行
-  `loadbuffer` + `pcall`，结果序列化为 JSON（多返回值、表递归深度≤3/表项≤50、`userdata/function` 转类型名）。
+  `luaL_loadbuffer`、`lua_resume`、`lua_gettop`），首次调用即记录 `lua_State*`。注入后 `watch_thread` 每 500ms 重试安装 hooks（最长 5 分钟、幂等跳过已挂钩槽位），
+  因此**不再需要用 7800 触发一次脚本执行**即可自动捕获状态（`ensure_injected` 仅在等待超时后把 7800 作为可选兜底）。
+- **线程安全执行**：捕获到主窗口后子类化 `WndProc`；`POST /lua` 通过任务队列 + `WM_APP` 把请求投递到游戏 UI 线程执行
+  `luaL_loadbuffer` + `pcall`。HTTP 服务为**每连接一线程**，Lua 运行期间 `/health`、`/logs` 等只读端点仍可毫秒级响应（实测慢 Lua 期间 2ms）。
+- **结果 JSON 化**：多返回值；表递归深度 ≤4、每表最多 80 项；**键恰好为 1..n 连续整数的表输出为 JSON 数组**（混合/键值表保持对象，不丢键）；`userdata/function` 转类型名。
+- **Lua 超时保护**：执行前设置 `lua_sethook` 指令计数 hook（每 20000 条指令检查一次墙钟 deadline），超时抛出
+  `mw_bridge: lua execution timeout`，返回 `stage:"timeout"`，不会卡死游戏；仅当此前无 hook 时才安装，避免覆盖游戏自身 hook；执行结束立即卸载。
+- **命名会话（隔离环境）**：`session` 参数指定环境名，环境表存于 Lua registry（`__MW_SESSIONS[name]`，元表 `__index=_G`），
+  变量/函数跨调用持久、会话间隔离、**不写入 `_G`/地图存档**。
+- **批处理**：`POST /batch` 一次往返在同一 UI 线程调度内顺序执行最多 32 段 Lua，逐条返回 `{label?, ok, count, results, elapsed_ms}`；单条失败不影响后续。
+- **日志环（可查询）**：内存保留最近 2048 条操作记录，`seq` 递增游标分页；每条 `{seq, ts(ms), level, event, msg, detail, elapsed_ms}`。
+  事件类型：`bridge`（启动）、`net`（监听/绑定）、`capture`（lua_State 捕获）、`lua`（每次执行：结果摘要/错误/代码摘要/耗时）、
+  `api`（反射调用）、`note`（智能体通过 `POST /log` 写入的自定义标记）、`logs`（清空）。同步写入磁盘 `native_bridge.log`。
+- **API 反射**：`GET /api` 从 `_G` 或点分路径（`World`、`Player`、`Actor`…）枚举成员 `{path, type}`（按字母排序），
+  支持 `prefix` 前缀过滤（自动展开路径上的祖先表）、`depth` 0..3 展开子表（`lua_topointer` 防循环）、`limit` 1..1000；
+  路径只允许 `[A-Za-z0-9_]` 点分标识符（非法返回 HTTP 400）。用于替代 7800 自省发现可调用接口。
+- **并发**：Lua 任务串行在 UI 线程执行（队列 + 互斥），慢请求不阻塞其他连接的 `/health` 与日志查询。
 - **HTTP 端点**（只监听 `127.0.0.1:7801`，除 `/health` 外均需 `X-MW-Token`）：
-  - `GET /health` → `{ok, pid, port, lua_state, lua_calls, hwnd, uptime_ms, token_required}`
-  - `GET /state`、`GET /modules`、`POST /lua {"code": "...", "timeout_ms": 5000}`
-- **注入自检**：`/modules` 显示游戏进程加载的 193 个模块；手动映射的 DLL 不会出现在该列表，属预期。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/health` | `{ok, pid, port, lua_state, lua_calls, lua_errors, requests, hwnd, uptime_ms, log_seq, token_required, version, protocol, features{...}}` |
+| GET | `/capabilities` | 自描述：`version/protocol/pid/port/features/limits/endpoints` |
+| GET | `/modules` | 游戏进程已加载模块列表（注入诊断） |
+| GET | `/logs?since=&limit=&level=&event=` | 日志环游标分页；`level` 为最低级别过滤（debug<info<warn<error），`event` 精确匹配；返回 `{ok, next, oldest, count, truncated, logs}` |
+| GET | `/api?path=&prefix=&depth=&limit=` | Lua API 反射 |
+| POST | `/lua` | `{"code","session"?,"timeout_ms"?}` → `{ok, count, results, via}` |
+| POST | `/batch` | `{"items":[str|{code,label,session,timeout_ms}...max 32],"session"?,"timeout_ms"?}` |
+| POST | `/session/reset` | `{"session":"name"}` 或 `{"all":true}` |
+| POST | `/log` | `{"level","event","msg","detail"}` 写智能体日志 |
+| POST | `/logs/clear` | 清空日志环（`log_seq` 归 1） |
+
+- **注入自检**：`/modules` 显示游戏进程加载的全部模块；手动映射的 DLL 不会出现在该列表，属预期。
+- **协议兼容**：`version="2.0"`、`protocol=2`；`features` 可逐项探测（`sessions/batch/api_reflect/logs/lua_timeout`），客户端对旧版 v1 DLL 会降级（缺日志/反射能力时相应工具返回结构化错误，不影响 `/lua`）。
 
 ---
 
@@ -94,12 +122,19 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 
 ## 5. 使用流程
 
-1. 启动游戏（开发者/编辑模式，打开地图进入编辑态），确认 `mw_7800_status` 可达。
+1. 启动游戏（开发者/编辑模式，打开地图进入编辑态）。**7800 不再是前置条件**（若只做编辑器数据模型操作才需要它）。
 2. 双击 `tools/start_native_bridge_admin.bat`（或 `mw_native_status()` 错误提示中给出的生成路径），UAC 点“是”（每会话一次；`mw_native_status().helper.running == true`）。
-3. 调用 `mw_native_inject()`（或 `mw_native_status()` 看 `ready`）：助手执行 ①②③④ 链并返回结果。
+3. 调用 `mw_native_inject()`（或 `mw_native_status()` 看 `ready`）：助手执行 ①②③④ 链并返回结果；DLL 自动捕获 `lua_State*`。
 4. `mw_native_status()` → `bridge.lua_state == true` 即就绪：
    - `mw_native_lua("return World ~= nil", confirm=True)`
    - `mw_lua_run(code, confirm=True)` 自动走原生桥同步读回；桥不在线时回退 7800 提交式。
+5. 之后全部动作可只依赖原生桥（127.0.0.1:7801）：
+   - 玩法动作：`mw_player_get_pos` / `mw_player_teleport` / `mw_block_place_blocks` / `mw_job_status` / `mw_spawn_prefab` / `mw_model_*` / `mw_item_*` / `mw_notify` / `mw_probe_*`（原生桥在线即走 `native_ops`，离线回退旧 FileBridge）；
+   - 探索接口：`mw_native_api(path="World", prefix="World.", depth=1)`；
+   - 分步调试：`mw_native_session(code, confirm=True)`（REPL 持久变量、`reset=True` 重置）；
+   - 批量往返：`mw_native_batch(codes=[...], confirm=True)`（≤32 段，一次往返）；
+   - 可观测性：`mw_native_logs(since=next)`（游戏侧操作时间线）、`mw_native_log_event("开始放置")`（写标记）、`mw_mcp_audit_log(only_failed=True)`（MCP 工具调用审计）。
+   - 能力探测：`mw_native_capabilities()`。
 
 **实测样例**
 
@@ -112,9 +147,22 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 // mw_lua_run("return 1+1, 'hello', {a=2}", confirm=True)
 {"ok": true, "count": 3, "results": [2, "hello", {"a": 2}], "via": "native_bridge", "success": true}
 
-// mw_native_lua("local c=0 for k in pairs(World) do c=c+1 end return c", confirm=True)
-{"ok": true, "count": 1, "results": [461], "via": "native_bridge"}
+// 数组化返回：mw_native_lua("return {10,20,30}", confirm=True)
+{"ok": true, "count": 1, "results": [[10, 20, 30]], "via": "native_bridge"}
+
+// mw_native_api(path="_G", depth=0)
+{"ok": true, "path": "_G", "count": 39, "items": [{"path": "print", "type": "function"}, {"path": "string", "type": "table"}, ...]}
+
+// mw_native_logs(since=0, event="lua", limit=2)
+{"ok": true, "next": 14, "oldest": 1, "count": 2, "truncated": false,
+ "logs": [{"seq": 13, "ts": 1798712398766, "level": "info", "event": "lua", "msg": "ok count=1", "detail": "code_digest=...", "elapsed_ms": 0.4}, ...]}
+
+// mw_native_session("x = 41; function bump() return x + 1 end", confirm=True) → 下一次 "return bump(), x"
+{"ok": true, "count": 2, "results": [42, 41], "session": "repl", "via": "native_bridge", "success": true}
 ```
+
+> 端到端验证：在链接真实 `lua51.dll` 的测试宿主中已验证日志环游标/过滤、会话持久与隔离、批处理、API 反射（含前缀/深度/非法路径 400）、
+> 超时保护（`while true do end` 0.6s 内返回 `stage:"timeout"` 且桥仍存活）、慢 Lua 期间 `/health` 2ms 响应、鉴权 401、`native_ops` 全链路（含会话丢失自动重部署）。
 
 ---
 

@@ -2,7 +2,7 @@
 
 这是一个**标准 Model Context Protocol（MCP）服务端**，可直接插入 WorkBuddy、Claude Desktop、Cursor 等任意兼容 MCP 的 AI 外壳（支持 `stdio` 与 `streamable-http`）。
 
-本工程以**游戏客户端内置的官方 HTTP MCP 服务器**（`http://127.0.0.1:7800/mcp`，`uprefab-mcp`，118 个工具）为**主 IO 通道**（纯 JSON over HTTP，结构化读写，无截屏、无 OCR、无需管理员）；开发者/编辑模式下可再启用**进程内原生桥**（随包 `mw_bridge.dll`，`127.0.0.1:7801`）恢复完整的 **Lua 运行时同步读回**，同时保留 Lua 脚本桥与输入小助手作为兼容/兜底，实现：
+本工程在开发者/编辑模式下以**进程内原生注入桥**（随包 `mw_bridge.dll`，协议 v2，`127.0.0.1:7801`）为**主 IO 通道**——同步 Lua 执行、可查询日志、REPL 会话、批处理、Lua API 反射全部走这条非官方私有端口的回环通道，**不依赖 7800**；游戏客户端内置的官方 HTTP MCP 服务器（`http://127.0.0.1:7800/mcp`，`uprefab-mcp`，118 个工具）作为**补充通道**（仅用于编辑器数据模型：资源/预制体/UI 工程/蓝图/脚本组件，非官方公开端口、可能随版本更新变化），同时保留 Lua 脚本桥与输入小助手作为兼容/兜底，实现：
 
 - **AI 自动拉起游戏与自动安装 Lua 桥（三条路径）**：
   1. **内置官方 MCP 无头注入（首选，免鼠标、免管理员）**：直接调用游戏自带的 `create_script_component`，把渲染后的 `bridge.lua` 源码写入地图资源、挂载世界节点并保存；同一 `uiid` 原地热更新，绝不重复创建组件；
@@ -10,7 +10,12 @@
   3. **剪贴板一键复制人工粘贴**兜底。
 - **游戏内置 118 个官方工具代理**：预制体/模型预制体/物品/方块/材质/特效/脚本/UI 工程/AI 行为树/技能时间轴创建、组件与属性修改、资源精确查询、蓝图摆放、验收测试与缩略图截图——纯 HTTP 调用，不依赖 Lua 桥在线，也不需要管理员权限（完整清单见 [`docs/official_mcp_7800.md`](docs/official_mcp_7800.md)）；
 - **7800 高层 IO 编排（`mw_7800_*` 9 个工具）**：把 118 个官方工具收束成稳定语义接口——状态/资源/预制体/节点/组件/属性/UI 工程/蓝图/脚本写入，全部纯 JSON 结构化调用，一次调用约 0.1~2 秒；参考 MiniMCP 的「进程内 HTTP 桥 + 少量稳定工具」设计（见 [`docs/7800_io_bridge.md`](docs/7800_io_bridge.md)）；
-- **Lua 执行（`mw_lua_run`）**：双通道自动选择——**原生桥在线时**直接在游戏自己的 LuaJIT 状态运行并同步返回结构化 JSON 结果（多返回值/表递归，毫秒级）；**桥不在线时**回退 7800 `create_script_component` 提交式（固定 `uiid=mw_mcp_runner` 原地触发 `OnStart`，只返回提交确认）。旧的「聊天窗口 `Chat:SendSystemMsg` → 截屏 → OCR」读回桥已退役删除（详见 [`docs/sandbox_lua_api.md`](docs/sandbox_lua_api.md)、[`docs/native_bridge.md`](docs/native_bridge.md)）；
+- **原生桥扩展能力（协议 v2，全面降低 7800 依赖）**：
+  - **可查询日志**：桥内内存日志环（2048 条、`seq` 游标分页）记录每次 Lua 执行的代码摘要/耗时/结果或错误、`lua_State` 捕获、端口事件与智能体自定义标记（`mw_native_logs` / `mw_native_log_event` / `mw_native_clear_logs`），另有 MCP 侧调用审计 `mw_mcp_audit_log`（`audit.jsonl`，支持 `tool` 与 `only_failed` 过滤）；
+  - **快速交互通道**：命名 REPL 会话 `mw_native_session`（变量跨调用持久、隔离在 Lua registry 不写入存档）、一次往返顺序执行 ≤32 段 Lua 的 `mw_native_batch`、指令计数 hook 强制超时保护（不会卡死游戏）；
+  - **接口自省**：`mw_native_api` 反射枚举 `_G`/`World`/`Player`/`Actor`/`Block` 等 Lua 表成员（替代 7800 自省），`mw_native_capabilities` 探测桥版本与特性；
+  - **玩法动作全面迁移**：`mw_player_get_pos` / `mw_player_teleport` / `mw_block_place_blocks` / `mw_job_status` / `mw_spawn_prefab` / `mw_model_*` / `mw_item_*` / `mw_notify` / `mw_probe_*` / `mw_ping` 在原生桥在线时直接走注入端口（随包 `native_stdlib.lua` 部署在隔离会话），离线才回退旧文件桥；`mw_lua_run` 的 `lua_State` 捕获不再需要 7800 触发（IAT hook 后台自动捕获，7800 仅作等待超时后的可选兜底）；
+- **Lua 执行（`mw_lua_run`）**：双通道自动选择——**原生桥在线时**直接在游戏自己的 LuaJIT 状态运行并同步返回结构化 JSON 结果（多返回值/连续数组转 JSON 数组/表递归，毫秒级）；**桥不在线时**回退 7800 `create_script_component` 提交式（固定 `uiid=mw_mcp_runner` 原地触发 `OnStart`，只返回提交确认）。旧的「聊天窗口 `Chat:SendSystemMsg` → 截屏 → OCR」读回桥已退役删除（详见 [`docs/sandbox_lua_api.md`](docs/sandbox_lua_api.md)、[`docs/native_bridge.md`](docs/native_bridge.md)）；
 - **引擎内 FGUI 界面驱动（Lua 桥在线后）**：按按钮文字语义查找控件、引擎底层 `simulateClick` 内部点击（绕过 Windows UIPI 且不移动鼠标）、输入框写入与事件派发；
 - **真实 3D 模型导入与挂载**：外部 `.glb` / `.obj` / `.fbx` 转换打包、导入编排、候选资源 ID 捕获与 `Actor:ChangeCustomModel` 自动验证、骨骼挂点拼装、动画播放、道具子部件；
 - **四套显式坐标体系**：`fgui` 引擎逻辑坐标 ↔ `client_px` Win32 客户区物理像素 ↔ `screen_px` 屏幕物理像素 ↔ `world/block` 三维世界与方块格坐标精确互转，三维投影与红绿蓝三色轴标定。
@@ -28,13 +33,14 @@
 ├── server.py                              # 兼容入口（等价于 python -m minworld_mcp，支持 --transport）
 ├── minworld_mcp/
 │   ├── __main__.py                        # python -m minworld_mcp 入口
-│   ├── server.py                          # FastMCP 定义：65 个工具 + ToolAnnotations + 审计 + HTTP 鉴权
+│   ├── server.py                          # FastMCP 定义：73 个工具 + ToolAnnotations + 审计 + HTTP 鉴权
 │   ├── config.py                          # 可移植路径解析（MW_RUNTIME_DIR / MW_MCP_ROOT / 环境变量优先）+ 配置校验
 │   ├── launchers.py                       # 便携 .bat 启动器生成（仓库内用 tools/，pip 安装后生成到 <runtime>/tools）
 │   ├── bridge.py                          # 文件桥：beacon 自定位、心跳联动、deadline_ms、原子写与重试
-│   ├── official_mcp.py                    # 游戏内置官方 HTTP MCP（:7800/mcp）客户端与无头脚本注入
+│   ├── official_mcp.py                    # 游戏内置官方 HTTP MCP（:7800/mcp）客户端与无头脚本注入（补充通道）
 │   ├── official_bridge.py                 # 7800 高层 IO 编排：状态/资源/预制体/节点组件/属性/UI/蓝图/脚本
-│   ├── native_bridge.py                   # 原生桥客户端（:7801，X-MW-Token）：status / lua / modules / 热重载助手
+│   ├── native_bridge.py                   # 原生桥客户端（:7801，X-MW-Token）：health/capabilities/logs/api/lua/batch/session
+│   ├── native_ops.py                      # 原生桥高层动作层：部署 native_stdlib.lua、分发 op、方块分块任务
 │   ├── native_helper.py                   # 提权注入助手（127.0.0.1 TCP + Token + 白名单）：手动映射、线程劫持执行、自更新
 │   ├── launcher.py                        # 微端/内层启动器自动探测（配置 → 注册表 → 常见目录）、自动拉起、窗口恢复
 │   ├── script_bootstrap.py                # 坐标配方引擎 + 全自动引导编排（幂等先查桥、无头优先、坐标兜底）
@@ -45,10 +51,11 @@
 │   ├── importer.py                        # 模型自动导入（FGUI 语义点击优先 + 精确 Win32 兜底）
 │   ├── resources/                         # 随包资源（不依赖仓库顶层目录）
 │   │   ├── bridge.lua                     # 游戏内 Lua 桥模板（FGUI 驱动、坐标转换、分帧方块、模型验证）
+│   │   ├── native_stdlib.lua              # 原生桥隔离会话助手库（__MW.dispatch 全量玩法 op）
 │   │   ├── resource_import.default.json   # 模型导入语义步骤模板
 │   │   └── script_bootstrap.default.json  # Lua 脚本注入屏幕坐标配方（2560x1494 编辑器实测标定）
 │   └── native/
-│       ├── mw_bridge.cpp                  # 原生桥 DLL 源码（x64，IAT hook 捕获 lua_State*，:7801 结构化端口）
+│       ├── mw_bridge.cpp                  # 原生桥 DLL 源码（x64，协议 v2：日志环/会话/批处理/API 反射/超时保护）
 │       └── mw_bridge.dll                  # 编译产物（clang++ mingw 静态链接，仅依赖系统 DLL）
 ├── tools/                                 # 仓库内的便携 .bat（按 %~dp0 定位，可放任意盘符）
 │   ├── start_input_helper_admin.bat
@@ -59,7 +66,7 @@
 │   ├── io_channel_feasibility.md          # mod 机制与高效 IO 通道可行性调研（实测）
 │   ├── 7800_io_bridge.md                  # 7800 高层 IO 架构、与 MiniMCP 的对比、运行时读回边界
 │   └── native_bridge.md                   # 原生桥：DLL 注入链、线程劫持执行、配置发现、安全边界与 UAC 流程
-└── tests/                                 # 55 项自动化测试（含可移植性守卫）
+└── tests/                                 # 65 项自动化测试（含可移植性守卫）
 ```
 
 `runtime/` 存放桥文件、截图、脚本组件 ID 缓存、标定配置与 `logs/audit.jsonl`（已被 `.gitignore` 忽略，不入库）。默认位于仓库根目录；pip 安装后默认落在 `%LOCALAPPDATA%\MiniWorldMCP\runtime`（或 `~/.local/share/MiniWorldMCP/runtime`），可用 `MW_RUNTIME_DIR` 覆盖。
@@ -198,9 +205,11 @@ HTTP 服务自带 **Bearer Token 鉴权 + Host 头白名单**。
 ### 3.4 方式三：手动粘贴一次（最经典兜底）
 调用 `mw_bridge_get_script`（自动复制到剪贴板并写入 `runtime/mw_bridge_rendered.lua`），粘贴到地图世界节点 Lua 脚本并保存运行。通信具备 beacon 自定位、心跳掉线快速失败、`deadline_ms` 过期指令丢弃。
 
-### 3.5 7800 高层 IO：`mw_7800_*` 与提交式 `mw_lua_run`（取代聊天读回桥）
+### 3.5 7800 高层 IO：`mw_7800_*` 与提交式 `mw_lua_run`（补充通道）
 
-**聊天窗口读回桥已退役**（2026-12-31）：旧的 `Chat:SendSystemMsg` → 截屏 → RapidOCR 链路存在 16 字节上限、过滤星号、OCR 误读、3~20 秒延迟与一定失败率，且代码与依赖（`rapidocr-onnxruntime`、`lua_eval.py`、`lua_runner.py`、`test_lua_eval.py`）已一并移除。现在所有 IO 都走 `http://127.0.0.1:7800/mcp` 的结构化 JSON：
+> **定位**：7800 是游戏内置的**非官方公开端口**，可能随版本更新消失或改变协议；因此它只作为**编辑器数据模型补充通道**——运行态 Lua、日志、玩家/方块/模型等玩法动作都优先走原生桥（§3.6），只有需要操作编辑器资源/预制体/UI 工程/蓝图时才用 7800。
+>
+> **聊天窗口读回桥已退役**（2026-12-31）：旧的 `Chat:SendSystemMsg` → 截屏 → RapidOCR 链路存在 16 字节上限、过滤星号、OCR 误读、3~20 秒延迟与一定失败率，且代码与依赖（`rapidocr-onnxruntime`、`lua_eval.py`、`lua_runner.py`、`test_lua_eval.py`）已一并移除。现在所有 IO 都走结构化 JSON：
 
 | 工具 | 底层 7800 工具 | 用途 |
 |---|---|---|
@@ -226,20 +235,29 @@ HTTP 服务自带 **Bearer Token 鉴权 + Host 头白名单**。
 - 仍需 `confirm=true`（高权限操作），否则返回 `CONFIRM_REQUIRED`。
 - 预制体类工具首次调用会自动 `init_session(owid)`；`owid` 可用配置 `official_owid` 指定，默认取数据目录下最近修改的 `w<数字>` 地图目录。
 
-### 3.6 原生桥：进程内 DLL + 结构化端口（恢复完整 Lua 运行时读回）
+### 3.6 原生桥：进程内 DLL + 结构化端口（主 IO 通道，协议 v2）
 
-7800 只暴露编辑器数据模型，读不到 Lua 运行时状态。为恢复完整读回能力，仓库内置随包 `minworld_mcp/native/mw_bridge.dll`（x64，clang++ 静态链接，仅依赖系统 DLL），仅用于开发者/编辑模式：
+7800 只暴露编辑器数据模型且是私有端口。仓库内置随包 `minworld_mcp/native/mw_bridge.dll`（x64，clang++ 静态链接，仅依赖系统 DLL），**只用于开发者/编辑模式**，是当前首选 IO 通道：
 
 - **注入链路（真机实测，游戏进程内有 ACE 反作弊 `ace-base64.dll` / `vmprotectsdk64.dll` 守护）**：
   1. `LoadLibraryW` 远程线程 → 被 ACE 拦截，线程退出码 `0xFFFFFFFF`；
   2. `ntdll!LdrLoadDll` 远程 stub → 被 ACE 伪造成功，返回占位句柄 `0xDEADC0DE`；
   3. `SetWindowsHookEx(WH_GETMESSAGE)` 窗口钩子 → 返回成功但游戏模块表无新增，DLL 未被加载；
-  4. **手动映射 + 线程劫持（最终方案，实测可用）**：提权助手在游戏进程内分配内存、写入 PE 映像（重定位/导入表/TLS 回调），再挂起游戏 UI 线程并用 `SetThreadContext` 把 RIP 指到 stub；stub 保存全部寄存器与标志，执行 TLS 回调与 `DllMainCRTStartup`，随后恢复寄存器并跳回原 RIP。全程不经过任何加载器 API，也绕开了 ACE 对远程线程的拦截（`CreateRemoteThread` 在游戏里同样被替换为 `0xDEADC0DE` 直接退出）。
-- **配置零写死**：手动映射的 DLL 不在加载器链表内，无法用 `GetModuleFileNameA` 定位自身。助手在调用入口点前先把配置路径写入 DLL 的静态缓冲（导出函数 `MwBridgeSetConfig`，无 CRT 依赖）；DLL 侧按「显式路径 → `MW_BRIDGE_CONFIG` → DLL 同目录 → 宿主 EXE 目录 → `%LOCALAPPDATA%\MiniWorldMCP` → 当前目录」顺序发现配置。DLL 二进制中不再编译进任何机器路径。
-- **DLL 能力**：对加载了 `lua51.dll` 的模块做 IAT hook 捕获游戏自己的 `lua_State*`；子类化主窗口 WndProc + `WM_APP` 消息把 Lua 执行调度回游戏 UI 线程；`POST /lua` 同步返回结构化 JSON（多返回值、表递归深度≤3/表项≤50），`GET /health|/state|/modules` 供诊断。只监听 `127.0.0.1:7801`，请求必须携带随机 `X-MW-Token`。
-- **安全边界**：助手由 `tools/start_native_bridge_admin.bat`（按 `%~dp0` 相对定位，可随仓库放到任意盘符；pip 安装后由 `launchers.py` 生成到 `<runtime>/tools`）经 UAC 启动（每会话仅一次）；只监听 `127.0.0.1`、操作白名单（`ping/status/inject/shutdown/modules/reload/probe/hijack`）；`inject` 仅允许注入固定的随包 `minworld_mcp/native/mw_bridge.dll`（SHA-256 随结果返回）且目标必须是 `MiniGameApp.exe`；`reload` 由提权父进程直接派生新助手继承管理员令牌（后续更新助手无需再点 UAC）。仅限开发者/编辑模式使用。
-- **真机验证**：`mw_native_status()` → `bridge.lua_state=true`；`mw_lua_run("return 1+1, 'hello', {a=2}", confirm=True)` → `{"ok":true,"count":3,"results":[2,"hello",{"a":2}],"via":"native_bridge"}`；`World` 为含 461 个键的 table，`_G` 全量枚举正常。
-- **策略**：`mw_lua_run` 优先走原生桥（同步读回完整结果），桥不在线时自动回退 7800 提交式；原生专用工具为 `mw_native_status` / `mw_native_inject` / `mw_native_modules` / `mw_native_lua`。详见 [`docs/native_bridge.md`](docs/native_bridge.md)。
+  4. **手动映射 + 线程劫持（最终方案，实测可用）**：提权助手在游戏进程内分配内存、写入 PE 映像（重定位/导入表/TLS 回调），再挂起游戏 UI 线程并用 `SetThreadContext` 把 RIP 指到 stub；stub 保存全部寄存器与标志，执行 TLS 回调与 `DllMainCRTStartup`，随后恢复寄存器并跳回原 RIP。全程不经过任何加载器 API，也绕开了 ACE 对远程线程的拦截。
+- **配置零写死**：助手在调用入口点前通过导出函数 `MwBridgeSetConfig` 写入配置路径（无 CRT 依赖）；DLL 按「显式路径 → `MW_BRIDGE_CONFIG` → DLL 同目录 → 宿主 EXE 目录 → `%LOCALAPPDATA%\MiniWorldMCP` → 当前目录」发现配置，二进制中不含任何机器路径。
+- **DLL 能力（协议 v2，`version="2.0"`，`protocol=2`）**：
+  - **状态自动捕获**：IAT hook `lua_pcall` / `luaL_loadstring` / `luaL_loadbuffer` / `lua_resume` / `lua_gettop`；后台 `watch_thread` 每 500ms 重试安装（幂等），**不需要 7800 触发**即可捕获 `lua_State*`；
+  - **同步 Lua + 超时保护**：每连接一线程 + 任务队列 → `WM_APP` 投递到游戏 UI 线程执行；`lua_sethook` 指令计数 + 墙钟 deadline，`while true do end` 也会在 `timeout_ms` 内返回 `stage:"timeout"` 且桥保持存活；结果 JSON 化（多返回值、表深度≤4/表项≤80、连续 1..n 键表自动转 JSON 数组）；慢 Lua 期间 `/health` 仍毫秒级响应；
+  - **会话**：`session` 命名环境（存 Lua registry，`__index=_G`），变量函数跨调用持久、互不污染 `_G`；
+  - **批处理**：`POST /batch` 一次往返顺序执行 ≤32 段 Lua，逐条返回结果；
+  - **日志环**：最近 2048 条事件（`seq` 游标），记录每次 Lua 的代码摘要/耗时/成败、捕获、端口、智能体自定义 `note`；同步写 `native_bridge.log`；
+  - **API 反射**：`GET /api?path=&prefix=&depth=&limit=` 枚举 `_G` / `World` / `Player` / `Actor` / `Block` … 成员与类型（合法路径校验，防循环）；
+  - **能力自描述**：`GET /capabilities` 返回版本、特性与限制。
+- **MCP 工具（12 个）**：`mw_native_status`、`mw_native_inject`、`mw_native_modules`、`mw_native_lua`、`mw_native_capabilities`、`mw_native_session`（REPL，`reset=true` 清会话）、`mw_native_batch`（≤32 段）、`mw_native_logs`（`since/limit/level/event` 过滤游标分页）、`mw_native_clear_logs`、`mw_native_log_event`、`mw_native_api`、`mw_mcp_audit_log`（MCP 侧 `audit.jsonl`，`tool`/`only_failed` 过滤）。
+- **高层动作层（`native_ops.py` + `native_stdlib.lua`）**：`ping / probe / probe_import_bindings / player_pos / teleport / notify / place_batch / set_model / attach_model / remove_model_part / play_anim / recover_model / spawn_prefab / item_add_part / item_del_part` 共 15 个 op 部署到隔离会话 `__mw`，`dispatch(op, params)` 每次调用带版本守卫，会话丢失自动重部署重试；`mw_block_place_blocks` 分块执行并维护 `job_id`（`mw_job_status` 查询进度）。已迁移至原生优先的工具：`mw_ping`、`mw_probe_environment`、`mw_probe_lua_import_bindings`、`mw_player_get_pos`、`mw_player_teleport`、`mw_spawn_prefab`、`mw_block_place_blocks`、`mw_model_set/recover/attach/remove_part/play_anim`、`mw_item_add_part/del_part`、`mw_notify`；原生桥不可用时自动回退旧文件桥/7800（返回体带 `via` 标注）。
+- **安全边界**：助手由 `tools/start_native_bridge_admin.bat`（按 `%~dp0` 相对定位，可放任意盘符；pip 安装后由 `launchers.py` 生成到 `<runtime>/tools`）经 UAC 启动（每会话仅一次）；只监听 `127.0.0.1`、操作白名单（`ping/status/inject/shutdown/modules/reload/probe/hijack`）；`inject` 仅允许注入随包 `minworld_mcp/native/mw_bridge.dll`（SHA-256 随结果返回）且目标必须是 `MiniGameApp.exe`；DLL 只绑定回环、全部请求需随机 `X-MW-Token`（错误返回 401）、不做文件外连；`mw_native_lua/session/batch` 需 `confirm=true`；`reload` 直接派生新助手继承管理员令牌（后续更新助手无需再点 UAC）。仅限开发者/编辑模式使用。
+- **真机验证**：`mw_native_status()` → `bridge.lua_state=true`；`mw_lua_run("return 1+1, 'hello', {a=2}", confirm=True)` → `{"ok":true,"count":3,"results":[2,"hello",{"a":2}],"via":"native_bridge"}`；`World` 为含 461 个键的 table，`_G` 全量枚举正常。v2 新端点已在链接真实 `lua51.dll` 的测试宿主中端到端验证（详见 [`docs/native_bridge.md`](docs/native_bridge.md)）。
+- **策略**：`mw_lua_run` 优先走原生桥（同步读回完整结果），桥不在线时才回退 7800 提交式。详见 [`docs/native_bridge.md`](docs/native_bridge.md)。
 
 ---
 
@@ -291,22 +309,22 @@ Lua 桥内部也有一个 `mw_official_tool` 工具：那是在 Lua 运行时内
 
 ## 7. 结果契约、权限与安全规则
 
-- 全部 **65 个工具**声明 `ToolAnnotations`；权威数据在 `structuredContent`，超长文本自动转摘要。
+- 全部 **73 个工具**声明 `ToolAnnotations`；权威数据在 `structuredContent`，超长文本自动转摘要。
 - 业务失败 `isError=false` + `error{code,message,outcome,retryable}`；`TIMEOUT` 为 `isError=true, outcome="unknown", retryable=false`。
-- `confirm=true` 守卫：`mw_lua_exec`、`mw_lua_run`、`mw_7800_node(action=remove)`、`mw_7800_component(action=remove)`、`mw_7800_ui(action=remove)`、`mw_model_recover`、FGUI 敏感按钮、内置 MCP 删除类工具。
+- `confirm=true` 守卫：`mw_lua_exec`、`mw_lua_run`、`mw_native_lua`、`mw_native_session`、`mw_native_batch`、`mw_7800_node(action=remove)`、`mw_7800_component(action=remove)`、`mw_7800_ui(action=remove)`、`mw_model_recover`、FGUI 敏感按钮、内置 MCP 删除类工具。
 - `mw_update_config` 白名单键：`bridge_dir`、`poll_interval`、`command_timeout`、`batch_per_tick`、`window_title`、`window_process_names`、`game_data_dir`、`game_install_dir`、`profile_path`、`http_token`、`audit_log`、`result_summary_chars`、`script_recipe_path`、`input_helper_idle_timeout`、`official_mcp_url`；环境变量（`MW_*`，见 §1 表）始终优先于磁盘 `runtime/config.json`。
-- 审计日志：`runtime/logs/audit.jsonl`（`audit_log=false` 可关）。
+- 审计日志：`runtime/logs/audit.jsonl`（`audit_log=false` 可关）；失败调用自动记录 `detail.error_code`，可用 `mw_mcp_audit_log(tool=..., only_failed=True)` 查询；游戏侧操作时间线用 `mw_native_logs` / `mw_native_log_event`。
 - 游戏内嵌编辑器实时背景图：`mw_editor_live_view` 读取 `<游戏数据目录>/data/ugc/ScriptEditor/WebViewBG.png`（即使主窗口最小化也能查看脚本编辑器背景帧，附 `age_seconds` 新鲜度）。
 
 ---
 
-## 8. 全部 65 个 MCP 工具分类速查
+## 8. 全部 73 个 MCP 工具分类速查
 
 - **桥接与环境（7）**：`mw_bridge_status`、`mw_bridge_get_script`、`mw_ping`、`mw_lua_exec`、`mw_lua_run`、`mw_probe_environment`、`mw_probe_lua_import_bindings`
 - **游戏拉起与 Lua 桥自动安装（8）**：`mw_game_status`、`mw_game_launch`、`mw_input_helper`、`mw_editor_live_view`、`mw_script_recipe`、`mw_script_auto_install`、`mw_script_inject_official`、`mw_official_mcp_status`
 - **内置官方 118 工具代理（1）**：`mw_official_mcp_call`
-- **7800 高层 IO 编排（9）**：`mw_7800_status`、`mw_7800_resources`、`mw_7800_prefabs`、`mw_7800_node`、`mw_7800_component`、`mw_7800_property_set`、`mw_7800_ui`、`mw_7800_blueprints`、`mw_7800_script_set`
-- **原生注入桥（4）**：`mw_native_status`、`mw_native_inject`、`mw_native_modules`、`mw_native_lua`
+- **7800 高层 IO 编排（9，补充通道）**：`mw_7800_status`、`mw_7800_resources`、`mw_7800_prefabs`、`mw_7800_node`、`mw_7800_component`、`mw_7800_property_set`、`mw_7800_ui`、`mw_7800_blueprints`、`mw_7800_script_set`
+- **原生注入桥（12，主 IO 通道）**：`mw_native_status`、`mw_native_inject`、`mw_native_modules`、`mw_native_lua`、`mw_native_capabilities`、`mw_native_session`、`mw_native_batch`、`mw_native_logs`、`mw_native_clear_logs`、`mw_native_log_event`、`mw_native_api`、`mw_mcp_audit_log`
 - **FGUI 引擎内 UI（5）**：`mw_fgui_probe`、`mw_fgui_snapshot`、`mw_fgui_find`、`mw_fgui_hit`、`mw_fgui_act`
 - **视觉与坐标转换（4）**：`mw_ui_screenshot`、`mw_ui_shot`、`mw_ui_coord_convert`、`mw_world_to_screen`
 - **三维坐标与建造（7）**：`mw_player_get_pos`、`mw_player_teleport`、`mw_spawn_prefab`、`mw_block_place_blocks`、`mw_job_status`、`mw_world_coords`、`mw_axis_marker`
@@ -314,7 +332,7 @@ Lua 桥内部也有一个 `mw_official_tool` 工具：那是在 Lua 运行时内
 - **外部模型导入与 Lua 官方模块（5）**：`mw_model_prepare_package`、`mw_model_import_auto`、`mw_model_discover_candidates`、`mw_save_import_profile`、`mw_official_tool`
 - **Win32 交互与配置（8）**：`mw_ui_click`、`mw_ui_hotkey`、`mw_ui_type_text`、`mw_ui_fill_file_dialog`、`mw_ui_list_windows`、`mw_notify`、`mw_get_config`、`mw_update_config`
 
-（合计：7 + 8 + 1 + 9 + 4 + 5 + 4 + 7 + 7 + 5 + 8 = **65**。）
+（合计：7 + 8 + 1 + 9 + 12 + 5 + 4 + 7 + 7 + 5 + 8 = **73**。）
 
 ---
 
@@ -325,12 +343,13 @@ cd <repo>
 .venv\Scripts\python.exe -m pytest tests -p no:faulthandler -v
 ```
 
-当前 **55 项测试全部通过**：
+当前 **65 项测试全部通过**：
 - Lua 5.1 / LuaJIT 2.1 双 VM 运行 `bridge.lua`（基础指令、分帧方块、沙盒路径重定向 beacon 自定位、FGUI 内部点击与 `STALE_REF`、坐标换算闭环、三维投影与轴标定、指令过期丢弃）；
-- 真实 MCP stdio 跨目录握手、65 个工具注解校验、`dry_run` 规划验证；
+- 真实 MCP stdio 跨目录握手、73 个工具注解校验、`dry_run` 规划验证、MCP 侧审计日志查询；
 - 7800 高层 IO 编排（`tests/test_official_bridge.py`，15 项，假客户端离线验证）：状态与离线错误映射、工具错误分类、资源列表/脚本过滤、`init_session` 自动登录与 owid 推断、节点/组件/属性/变换、UI、蓝图、脚本写入时的语法校验与 `uiid` 复用、`lua_run` 仅提交不回读；
-- 原生桥离线验证（`tests/test_native_bridge.py`，9 项）：伪原生桥 HTTP 服务与 Token 鉴权、`try_lua` 在线优先/离线回退、助手缺失报错、操作白名单（含 `modules/reload/probe/hijack`）、ACE 占位返回值（`0xFFFFFFFF` / `0xDEADC0DE`）识别、非白名单 DLL 拒绝、便携配置镜像；
-- 可移植性守卫（`tests/test_portability.py`，7 项）：资源全部位于包内、DLL 导出 `MwBridgeHookProc` / `MwBridgeSetConfig`、随包源码/脚本无写死的本机路径、默认配置无硬编码安装目录、`.bat` 启动器便携生成、仓库外 cwd + 隔离 `MW_RUNTIME_DIR` 独立运行、模块入口与打包配置声明；
+- 原生桥离线验证（`tests/test_native_bridge.py`，17 项）：伪原生桥 HTTP 服务与 Token 鉴权、`try_lua` 在线优先/离线回退、助手缺失报错、操作白名单（含 `modules/reload/probe/hijack`）、ACE 占位返回值（`0xFFFFFFFF` / `0xDEADC0DE`）识别、非白名单 DLL 拒绝、便携配置镜像；v2 的 `capabilities`/`logs`/`api`/`batch`/`session/reset`/`log` 客户端、`native_ops` 字面量编码、`ensure_stdlib` 缓存与丢失后自动重部署、`dispatch` 不可用抛出 `NativeBridgeUnavailable`、`place_blocks` 分块（20+20+5）与 `job_status`；
+- 可移植性守卫（`tests/test_portability.py`，7 项）：资源全部位于包内（含 `native_stdlib.lua`）、DLL 导出 `MwBridgeHookProc` / `MwBridgeSetConfig`、随包源码/脚本无写死的本机路径、默认配置无硬编码安装目录、`.bat` 启动器便携生成、仓库外 cwd + 隔离 `MW_RUNTIME_DIR` 独立运行、模块入口与打包配置声明；
 - 坐标配方比例换算/参数校验/隔离读写、引导幂等性（已在线不触碰鼠标与进程）、优先官方无头注入分支；
 - 输入小助手真实本地 TCP 服务通信、错误 Token 拒绝、非白名单操作拒绝、干净关闭；
 - 内置官方 MCP 客户端封装、`uiid` 原地复用与 `confirm` 守卫、HTTP Bearer 鉴权与原生文件对话框测试。
+- 另有链接真实 `lua51.dll` 的临时宿主端到端验证（不入仓库）覆盖 DLL 协议 v2 全部端点：会话持久/隔离/重置、批处理（单段失败不影响后续）、API 反射（前缀/深度/非法路径 400）、日志环（游标/级别/事件过滤/清空）、数组化输出、超时保护（0.6s 中止后桥存活）、慢 Lua 并发下 `/health` 2ms 响应、Token 401。

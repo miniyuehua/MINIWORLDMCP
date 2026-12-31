@@ -3,11 +3,17 @@
 Flow:
 1. native_helper.py (elevated, started once per session via tools/start_native_bridge_admin.bat)
    injects the bundled mw_bridge.dll into MiniGameApp.exe.
-2. The DLL listens on 127.0.0.1:<port> with a random token and exposes:
-     GET  /health   GET /modules   GET /state
-     POST /lua      {"code": "return 1+1"}  -> {"ok": true, "count": 1, "results": [2]}
-3. Lua runs on the game's UI thread (WndProc subclass + WM_APP message), using the game's
-   own LuaJIT state captured by IAT hooks on lua51.dll imports.
+2. The DLL listens on 127.0.0.1:<port> with a random token and exposes (all JSON, token gated):
+     GET  /health  /state  /modules  /capabilities
+     GET  /logs?since=&limit=&level=&event=      queryable in-memory operation log ring
+     GET  /api?path=&prefix=&depth=&limit=       reflect Lua globals/tables (API discovery)
+     POST /lua     {"code": "...", "session": "repl", "timeout_ms": 5000}
+     POST /batch   {"items": [{"code": "..."}, ...]}
+     POST /session/reset {"session": "..."} | {"all": true}
+     POST /log     {"level": "info", "event": "note", "msg": "..."}
+3. Lua runs on the game's UI thread (WndProc subclass + WM_APP message jobs), using the game's
+   own LuaJIT state captured by IAT hooks on lua51.dll imports. A count hook enforces a wall-clock
+   deadline, and named sessions are isolated registry-backed environments (never written into _G).
 
 Developer / edit-mode only; no anti-cheat evasion is attempted and the port never binds
 anything other than loopback.
@@ -18,6 +24,7 @@ import json
 import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -119,13 +126,18 @@ def reload_helper(timeout: float = 25.0) -> dict[str, Any]:
     return helper_rpc({"op": "reload"}, timeout=timeout)
 
 
-def _http(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 8.0) -> dict[str, Any]:
+def _http(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 8.0,
+          params: dict[str, Any] | None = None) -> dict[str, Any]:
     cfg = _bridge_config()
     if not cfg.get("port"):
         raise NativeBridgeError("NO_BRIDGE_CONFIG", "未找到 runtime/native_bridge.json（尚未注入过或助手未启动）")
     port = int(cfg["port"])
     token = str(cfg.get("token", ""))
     url = f"http://127.0.0.1:{port}{path}"
+    if params:
+        clean = {k: v for k, v in params.items() if v is not None and v != ""}
+        if clean:
+            url += "?" + urllib.parse.urlencode(clean)
     data = None
     headers = {"X-MW-Token": token}
     if body is not None:
@@ -160,29 +172,94 @@ def health(timeout: float = 2.0) -> dict[str, Any]:
     return {"reachable": False, "error": "unexpected health response"}
 
 
+def capabilities(timeout: float = 3.0) -> dict[str, Any]:
+    """Bridge self-description: version, features, endpoints, limits."""
+    return _http("GET", "/capabilities", timeout=timeout)
+
+
 def modules(timeout: float = 4.0) -> dict[str, Any]:
     return _http("GET", "/modules", timeout=timeout)
 
 
-def lua(code: str, timeout_ms: int = 5000) -> dict[str, Any]:
-    """Evaluate Lua in the game's own LuaJIT state; returns {"ok":..., "count":..., "results":[...]}."""
+def logs(since: int = 0, limit: int = 100, level: str = "", event: str = "", timeout: float = 4.0) -> dict[str, Any]:
+    """Query the bridge's in-memory operation log ring (seq cursor based, newest last)."""
+    return _http("GET", "/logs", timeout=timeout,
+                 params={"since": int(since), "limit": int(limit), "level": level, "event": event})
+
+
+def api(path: str = "_G", prefix: str = "", depth: int = 1, limit: int = 200, timeout: float = 6.0) -> dict[str, Any]:
+    """Reflect Lua globals/tables: dotted path -> list of {path, type} (sorted)."""
+    return _http("GET", "/api", timeout=timeout,
+                 params={"path": path, "prefix": prefix, "depth": int(depth), "limit": int(limit)})
+
+
+def lua(code: str, timeout_ms: int = 5000, session: str | None = None) -> dict[str, Any]:
+    """Evaluate Lua in the game's own LuaJIT state; returns {"ok":..., "count":..., "results":[...]}.
+
+    session: optional named environment (isolated table with __index=_G, kept in the Lua registry).
+    """
     if not isinstance(code, str) or not code.strip():
         return {"ok": False, "stage": "request", "error": "code 不能为空"}
+    body: dict[str, Any] = {"code": code, "timeout_ms": int(timeout_ms)}
+    if session:
+        body["session"] = session
     try:
-        res = _http("POST", "/lua", {"code": code, "timeout_ms": int(timeout_ms)}, timeout=max(3.0, timeout_ms / 1000.0 + 3.0))
+        res = _http("POST", "/lua", body, timeout=max(3.0, timeout_ms / 1000.0 + 3.0))
     except NativeBridgeError as e:
         return {"ok": False, "stage": "transport", "error": str(e), "code": e.code}
     res["via"] = "native_bridge"
     return res
 
 
+def batch(items: list[Any], session: str = "", timeout_ms: int = 5000) -> dict[str, Any]:
+    """Run many snippets in one round trip. items: list of code strings or {code,label,session,timeout_ms} dicts."""
+    norm: list[dict[str, Any]] = []
+    for it in items:
+        if isinstance(it, str):
+            norm.append({"code": it})
+        elif isinstance(it, dict):
+            norm.append(it)
+    body: dict[str, Any] = {"items": norm, "timeout_ms": int(timeout_ms)}
+    if session:
+        body["session"] = session
+    try:
+        res = _http("POST", "/batch", body, timeout=max(5.0, timeout_ms / 1000.0 * max(1, len(norm)) + 3.0))
+    except NativeBridgeError as e:
+        return {"ok": False, "stage": "transport", "error": str(e), "code": e.code}
+    res["via"] = "native_bridge"
+    return res
+
+
+def reset_session(session: str = "", all_sessions: bool = False) -> dict[str, Any]:
+    """Drop one session environment or all of them."""
+    body: dict[str, Any] = {"all": True} if all_sessions else {"session": session}
+    return _http("POST", "/session/reset", body, timeout=5.0)
+
+
+def log_event(msg: str, level: str = "info", event: str = "note", detail: str = "") -> dict[str, Any]:
+    """Append an agent-written entry to the bridge log ring (queryable via mw_native_logs)."""
+    return _http("POST", "/log", {"level": level, "event": event, "msg": str(msg), "detail": str(detail)}, timeout=4.0)
+
+
+def clear_logs() -> dict[str, Any]:
+    """Clear the bridge's in-memory operation log ring (seq restarts at 1)."""
+    return _http("POST", "/logs/clear", {}, timeout=4.0)
+
+
 def status() -> dict[str, Any]:
     helper = helper_status()
     bridge = health()
+    caps: dict[str, Any] = {}
+    if bridge.get("reachable"):
+        try:
+            caps = capabilities(timeout=1.5)
+        except Exception:  # noqa: BLE001
+            caps = {}
     return {
         "ok": True,
         "helper": helper,
         "bridge": bridge,
+        "capabilities": {k: caps.get(k) for k in ("version", "protocol", "features", "limits") if k in caps} if caps else {},
         "bridge_config": {"path": str(BRIDGE_CONFIG_PATH), "exists": BRIDGE_CONFIG_PATH.exists(),
                           "port": _bridge_config().get("port")},
         "ready": bool(bridge.get("reachable")),
@@ -190,7 +267,11 @@ def status() -> dict[str, Any]:
 
 
 def ensure_injected(pid: int | None = None, trigger_state: bool = True, wait_s: float = 8.0) -> dict[str, Any]:
-    """Make sure the native bridge DLL is injected and the Lua state is captured."""
+    """Make sure the native bridge DLL is injected and the Lua state is captured.
+
+    The bridge captures lua_State* itself through IAT hooks (and retries in the background while
+    the game keeps running), so 7800 is only used as an optional last-resort trigger.
+    """
     cur = health(timeout=1.5)
     injected_now = False
     if not cur.get("reachable"):
@@ -220,23 +301,28 @@ def ensure_injected(pid: int | None = None, trigger_state: bool = True, wait_s: 
                                        "message": f"已注入但原生桥端口未就绪: {cur.get('error')}",
                                        "outcome": "unknown", "retryable": True}}
 
-    # Capture the game's lua_State if not yet captured: trigger one script execution via 7800.
+    # Wait for the bridge's own IAT hooks to capture lua_State (game calls lua every frame).
     state_captured = bool(cur.get("lua_state"))
     triggered = False
+    if not state_captured:
+        deadline = time.time() + wait_s
+        while time.time() < deadline and not state_captured:
+            time.sleep(0.3)
+            cur = health(timeout=1.5)
+            state_captured = bool(cur.get("lua_state"))
     if not state_captured and trigger_state:
+        # Optional last resort: poke the game's script runner via 7800 (private port, may be absent).
         try:
             from . import official_bridge
             official_bridge.lua_run("local _mw_state_probe = 1", validate=False)
             triggered = True
         except Exception:
-            pass
+            triggered = False
         deadline = time.time() + wait_s
-        while time.time() < deadline:
+        while time.time() < deadline and not state_captured:
             time.sleep(0.3)
             cur = health(timeout=1.5)
-            if cur.get("lua_state"):
-                state_captured = True
-                break
+            state_captured = bool(cur.get("lua_state"))
     return {
         "ok": True,
         "injected_now": injected_now,

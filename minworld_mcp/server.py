@@ -22,7 +22,7 @@ from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from . import fgui_client, input_helper, launcher, native_bridge, official_bridge, official_mcp, script_bootstrap, winops
+from . import fgui_client, input_helper, launcher, native_bridge, native_ops, official_bridge, official_mcp, script_bootstrap, winops
 from .bridge import BridgeError, BridgeOfflineError, BridgeTimeoutError, FileBridge
 from .config import RUNTIME_DIR, get_config, get_lua_script, update_config
 from .importer import load_profile, run_full_import, save_profile
@@ -49,12 +49,18 @@ mcp = FastMCP(
     "MiniWorld MCP",
     instructions=(
         "迷你世界 3D 模型与场景自动化标准 MCP。"
-        "【IO 主通道】优先走游戏内置官方 MCP（http://127.0.0.1:7800/mcp，118 个工具，纯 JSON、无截屏无 OCR）："
-        "状态用 mw_7800_status；资源/脚本清单用 mw_7800_resources；预制体/节点/组件/属性用 mw_7800_prefabs / mw_7800_node / mw_7800_component / mw_7800_property_set；"
+        "【主 IO 通道：注入式原生桥（127.0.0.1，不依赖 7800）】开发者/编辑模式下 mw_native_status 查看；"
+        "mw_native_inject 注入随包 mw_bridge.dll（需先运行 tools/start_native_bridge_admin.bat 一次 UAC）。"
+        "注入后：mw_lua_run / mw_native_lua 在游戏 LuaJIT 状态同步执行并返回结构化 JSON（毫秒级）；"
+        "mw_player_* / mw_notify / mw_block_place_blocks / mw_model_* / mw_item_* / mw_probe_* 走原生桥通道（无需 7800）；"
+        "mw_native_session 是持久变量 REPL，mw_native_batch 一次往返执行多段 Lua，mw_native_api 反射枚举 _G/World 等接口（替代 7800 自省）；"
+        "mw_native_logs / mw_mcp_audit_log 查询可观测日志（游戏侧操作时间线 + MCP 工具调用审计），mw_native_log_event 可写自定义标记；"
+        "mw_native_capabilities 查看桥版本与能力。"
+        "【补充通道：游戏内置 7800 官方 MCP（非官方公开端口，可能随版本更新变化，仅作编辑器数据模型补充）】"
+        "http://127.0.0.1:7800/mcp：状态用 mw_7800_status；资源/脚本清单用 mw_7800_resources；"
+        "预制体/节点/组件/属性用 mw_7800_prefabs / mw_7800_node / mw_7800_component / mw_7800_property_set；"
         "UI 工程用 mw_7800_ui；蓝图用 mw_7800_blueprints；写脚本用 mw_7800_script_set；未封装的原始工具用 mw_official_mcp_call。"
-        "【原生桥（Lua 读回）】开发者/编辑模式下可用 mw_native_status 查看；mw_native_inject 注入随包 mw_bridge.dll（需先运行 tools/start_native_bridge_admin.bat 一次）；"
-        "注入后 mw_lua_run / mw_native_lua 直接在游戏 LuaJIT 状态执行并返回结构化 JSON 结果（任意长度、毫秒级）；"
-        "未注入时 mw_lua_run 回退为 7800 提交式，只返回提交确认。"
+        "7800 不可用时 mw_lua_run 会回退为 7800 提交式（只返回提交确认）；原生桥始终是首选。"
         "旧的文件桥（Lua 桥）在当前客户端版本沙盒无 IO、已离线，仅保留兼容。"
         "【坐标体系约定】四套显式坐标空间，绝不混用："
         "1) fgui：FGUI 引擎根逻辑坐标（GRoot 宽高空间，不受 DPI 与窗口分辨率影响），优先用 mw_fgui_find(text=...) 按按钮文字定位，"
@@ -118,7 +124,9 @@ def _audit(tool_name: str, ok: bool, is_error: bool, elapsed_ms: float, extra: d
 def _respond(tool_name: str, data: dict[str, Any], is_error: bool = False, images: list[ImageContent] | None = None,
              started: float | None = None, audit_detail: dict[str, Any] | None = None) -> CallToolResult:
     elapsed = (time.monotonic() - started) * 1000.0 if started is not None else 0.0
-    _audit(tool_name, bool(data.get("ok", data.get("success", True))), is_error, elapsed, audit_detail)
+    if audit_detail is None and isinstance(data.get("error"), dict):
+        audit_detail = {"error_code": data["error"].get("code")}
+    _audit(tool_name, bool(data.get("ok", data.get("success", True))) and not is_error, is_error, elapsed, audit_detail)
     max_chars = int(get_config().get("result_summary_chars", 4000) or 4000)
     full_text = json.dumps(data, ensure_ascii=False, default=str)
     if len(full_text) > max_chars:
@@ -191,6 +199,19 @@ def _call_bridge(tool_name: str, action: str, params: dict[str, Any] | None = No
     return _respond(tool_name, data, is_error=False, started=started)
 
 
+def _native_or_bridge(tool_name: str, action: str, params: dict[str, Any] | None = None, timeout_ms: int = 5000,
+                      timeout: float | None = None) -> CallToolResult:
+    """Run a gameplay op through the injected native bridge first; fall back to the legacy file bridge offline."""
+    started = time.monotonic()
+    try:
+        res = native_ops.dispatch(action, params or {}, timeout_ms=timeout_ms)
+    except native_ops.NativeBridgeUnavailable:
+        return _call_bridge(tool_name, action, params, timeout=timeout)
+    data, _ = _normalize_biz_result(res)
+    data.setdefault("via", "native_bridge")
+    return _respond(tool_name, data, started=started)
+
+
 def _safe_call(tool_name: str, fn, *args, **kwargs) -> CallToolResult:
     started = time.monotonic()
     try:
@@ -260,8 +281,8 @@ def mw_bridge_get_script(auto_copy: bool = True, include_code: bool = False) -> 
 
 @mcp.tool(annotations=RO)
 def mw_ping() -> Any:
-    """测试游戏内 Lua 桥连通性，返回 Lua 端读写后端与主机 UIN（离线时返回 offline=true 的结构化指引）。"""
-    return _call_bridge("mw_ping", "ping", {}, timeout=10, health_check=True)
+    """测试游戏内 Lua 通道连通性：原生桥在线时返回 pong/host_uin（via=native_bridge）；离线时回退旧 Lua 文件桥并返回 offline=true 的结构化指引。"""
+    return _native_or_bridge("mw_ping", "ping", {}, timeout=10)
 
 
 @mcp.tool(annotations=LUA_EXEC)
@@ -277,10 +298,10 @@ def mw_lua_exec(code: str, timeout: float = 30.0, confirm: bool = False) -> Any:
 
 @mcp.tool(annotations=LUA_EXEC)
 def mw_lua_run(code: str, uiid: str = official_bridge.RUNNER_UIID, confirm: bool = False) -> Any:
-    """【Lua 执行】把一段 Lua 代码交给游戏执行并取回返回值。
+    """【Lua 执行 · 主通道】把一段 Lua 代码交给游戏执行并取回返回值。
 
     执行通道按优先级自动选择：
-    1) 原生桥（injected mw_bridge.dll，127.0.0.1 结构化端口）：直接在游戏自己的 LuaJIT 状态里运行，
+    1) 原生桥（injected mw_bridge.dll，127.0.0.1 结构化端口，**不依赖 7800**）：直接在游戏自己的 LuaJIT 状态里运行，
        **同步返回完整结果** {"ok":true,"count":n,"results":[...],"via":"native_bridge"}（任意长度、结构化 JSON、毫秒级）；
     2) 未注入时回退到 7800 提交式：create_script_component 原地重写脚本组件 mw_mcp_runner 触发 OnStart 执行，
        只返回提交确认（runtime_started 等），**不回读返回值**；需要读回请先调用 mw_native_inject。
@@ -301,14 +322,14 @@ def mw_lua_run(code: str, uiid: str = official_bridge.RUNNER_UIID, confirm: bool
 
 @mcp.tool(annotations=RO)
 def mw_probe_environment() -> Any:
-    """探测游戏 Lua 环境：文件 IO 后端、getStdioRoot 路径、关键全局/单例绑定。"""
-    return _call_bridge("mw_probe_environment", "probe", {}, timeout=15)
+    """探测游戏 Lua 环境：关键全局绑定类型（io/loadstring/World/Player/Actor/Block 等）与主机 UIN；原生桥在线时走原生通道。"""
+    return _native_or_bridge("mw_probe_environment", "probe", {}, timeout=15)
 
 
 @mcp.tool(annotations=RO)
 def mw_probe_lua_import_bindings() -> Any:
-    """探测当前客户端 Lua 沙盒是否暴露内部模型导入函数。"""
-    return _call_bridge("mw_probe_lua_import_bindings", "probe_import_bindings", {}, timeout=15)
+    """探测当前客户端 Lua 沙盒是否暴露内部模型导入函数绑定。"""
+    return _native_or_bridge("mw_probe_lua_import_bindings", "probe_import_bindings", {}, timeout=15)
 
 
 # ============================================================================
@@ -316,14 +337,14 @@ def mw_probe_lua_import_bindings() -> Any:
 # ============================================================================
 @mcp.tool(annotations=RO)
 def mw_player_get_pos(target: str = "host_player") -> Any:
-    """获取玩家/对象世界坐标（world 空间浮点，脚底位置）。"""
-    return _call_bridge("mw_player_get_pos", "player_pos", {"target": target})
+    """获取玩家/对象世界坐标（world 空间浮点，脚底位置）；原生桥在线时走原生通道（无需 7800）。"""
+    return _native_or_bridge("mw_player_get_pos", "player_pos", {"target": target})
 
 
 @mcp.tool(annotations=RW)
 def mw_player_teleport(x: float, y: float, z: float, target: str = "host_player") -> Any:
-    """传送玩家/对象到指定三维世界坐标 (x, y, z)。"""
-    return _call_bridge("mw_player_teleport", "teleport", {"x": x, "y": y, "z": z, "target": target})
+    """传送玩家/对象到指定三维世界坐标 (x, y, z)；原生桥在线时走原生通道。"""
+    return _native_or_bridge("mw_player_teleport", "teleport", {"x": x, "y": y, "z": z, "target": target})
 
 
 @mcp.tool(annotations=RW)
@@ -333,10 +354,10 @@ def mw_spawn_prefab(
     asset_id: str | None = None, world_id: int | None = None, trigger: bool = False,
 ) -> Any:
     """在世界坐标生成预制体/生物对象并返回 objids（非幂等，超时后重试前请先确认是否已生成）。"""
-    return _call_bridge("mw_spawn_prefab", "spawn_prefab", {
+    return _native_or_bridge("mw_spawn_prefab", "spawn_prefab", {
         "prefab_id": prefab_id, "object_type": object_type, "x": x, "y": y, "z": z,
         "num": num, "asset_id": asset_id, "world_id": world_id, "trigger": trigger,
-    }, timeout=40)
+    }, timeout_ms=8000, timeout=40)
 
 
 @mcp.tool(annotations=IDEM)
@@ -344,7 +365,15 @@ def mw_block_place_blocks(
     blocks: list[dict[str, Any]] | None = None, box: dict[str, int] | None = None,
     blockid: int | str = 605, color: int | None = None, face: int = 0, batch_per_tick: int = 150,
 ) -> Any:
-    """非阻塞分帧放置方块（block 整数格坐标空间；color 为 0xRRGGBB 整数，关闭触发器防卡顿）。"""
+    """分帧放置方块（block 整数格坐标空间；color 为 0xRRGGBB 整数）。原生桥在线时按批走原生通道并返回 job_id（用 mw_job_status 查询进度）；离线时回退旧 FileBridge。"""
+    started = time.monotonic()
+    try:
+        res = native_ops.place_blocks(blocks=blocks, box=box, blockid=blockid, color=color, face=face,
+                                      batch_per_tick=batch_per_tick)
+        res.setdefault("via", "native_bridge")
+        return _respond("mw_block_place_blocks", res, started=started)
+    except native_ops.NativeBridgeUnavailable:
+        pass
     return _call_bridge("mw_block_place_blocks", "place_blocks", {
         "blocks": blocks, "box": box, "blockid": blockid, "color": color,
         "face": face, "batch_per_tick": batch_per_tick,
@@ -353,14 +382,18 @@ def mw_block_place_blocks(
 
 @mcp.tool(annotations=RO)
 def mw_job_status(job_id: str) -> Any:
-    """查询批量方块任务进度（total/done/failed/finished）。"""
+    """查询批量方块任务进度（total/done/failed/finished）。原生桥任务在 MCP 进程内跟踪；找不到时回退旧 FileBridge。"""
+    started = time.monotonic()
+    js = native_ops.job_status(job_id)
+    if js.get("found"):
+        return _respond("mw_job_status", {**js, "via": "native_bridge"}, started=started)
     return _call_bridge("mw_job_status", "job_status", {"job_id": job_id})
 
 
 @mcp.tool(annotations=RW)
 def mw_notify(msg: str) -> Any:
     """在游戏内发送系统聊天消息。"""
-    return _call_bridge("mw_notify", "notify", {"msg": msg})
+    return _native_or_bridge("mw_notify", "notify", {"msg": msg})
 
 
 # ============================================================================
@@ -379,9 +412,9 @@ def mw_model_set(
         cand_list.extend(candidate_model_strings(asset_id))
     if not cand_list:
         return _respond("mw_model_set", {"ok": False, "success": False, "error": _err("INVALID_PARAMS", "请提供 model、candidates 或 asset_id 之一")})
-    return _call_bridge("mw_model_set", "set_model", {
+    return _native_or_bridge("mw_model_set", "set_model", {
         "target": target, "candidates": cand_list, "method": method, "enable_custom": enable_custom,
-    }, timeout=45)
+    }, timeout_ms=8000, timeout=45)
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
@@ -389,7 +422,7 @@ def mw_model_recover(target: str = "host_player", confirm: bool = False) -> Any:
     """恢复角色初始外观模型（会覆盖当前自定义外观，需 confirm=true）。"""
     if not confirm:
         return _respond("mw_model_recover", {"ok": False, "success": False, "error": _err("CONFIRM_REQUIRED", "恢复初始模型会覆盖当前外观，请传 confirm=true 确认")})
-    return _call_bridge("mw_model_recover", "recover_model", {"target": target})
+    return _native_or_bridge("mw_model_recover", "recover_model", {"target": target})
 
 
 @mcp.tool(annotations=RW)
@@ -404,13 +437,13 @@ def mw_model_attach(
         p.update({"bone_name": bone_name, "pos": pos, "scale": scale, "rotate": rotate, "part_name": part_name or None})
     else:
         p.update({"anchor_id": anchor_id if anchor_id is not None else 0})
-    return _call_bridge("mw_model_attach", "attach_model", p, timeout=30)
+    return _native_or_bridge("mw_model_attach", "attach_model", p, timeout_ms=8000, timeout=30)
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
 def mw_model_remove_part(target: str = "host_player", part_name: str = "", bone_name: str = "", index: int = 0) -> Any:
     """移除指定挂点子部件。"""
-    return _call_bridge("mw_model_remove_part", "remove_model_part", {
+    return _native_or_bridge("mw_model_remove_part", "remove_model_part", {
         "target": target, "part_name": part_name or None, "bone_name": bone_name or None, "index": index,
     })
 
@@ -418,7 +451,7 @@ def mw_model_remove_part(target: str = "host_player", part_name: str = "", bone_
 @mcp.tool(annotations=RW)
 def mw_model_play_anim(anim: str, speed: float = 1.0, loop: bool = False, target: str = "host_player") -> Any:
     """播放模型动画。"""
-    return _call_bridge("mw_model_play_anim", "play_anim", {"anim": anim, "speed": speed, "loop": loop, "target": target})
+    return _native_or_bridge("mw_model_play_anim", "play_anim", {"anim": anim, "speed": speed, "loop": loop, "target": target})
 
 
 @mcp.tool(annotations=RW)
@@ -427,7 +460,7 @@ def mw_item_add_part(
     offset: dict[str, float] | None = None, rot: dict[str, float] | None = None, scale: dict[str, float] | None = None,
 ) -> Any:
     """给道具实例动态添加模型子部件（Item:AddSubModelPart）。"""
-    return _call_bridge("mw_item_add_part", "item_add_part", {
+    return _native_or_bridge("mw_item_add_part", "item_add_part", {
         "inst_id": inst_id, "model": model, "part_name": part_name, "bone_name": bone_name,
         "offset": offset, "rot": rot, "scale": scale,
     })
@@ -436,7 +469,7 @@ def mw_item_add_part(
 @mcp.tool(annotations=DESTRUCTIVE)
 def mw_item_del_part(inst_id: int, part_name: str = "", index: int = 1) -> Any:
     """删除道具实例上的模型子部件。"""
-    return _call_bridge("mw_item_del_part", "item_del_part", {"inst_id": inst_id, "part_name": part_name or None, "index": index})
+    return _native_or_bridge("mw_item_del_part", "item_del_part", {"inst_id": inst_id, "part_name": part_name or None, "index": index})
 
 
 # ============================================================================
@@ -914,11 +947,12 @@ def mw_7800_script_set(code: str, name: str = official_bridge.RUNNER_NAME, uiid:
 
 # ============================================================================
 # 7.7 原生桥（提权注入 mw_bridge.dll，127.0.0.1 结构化端口，Lua 完整读回）
+#     主 IO 通道：日志查询 / API 反射 / 会话 / 批处理 / 高频动作，尽量不依赖 7800。
 # ============================================================================
 @mcp.tool(annotations=RO)
 def mw_native_status() -> Any:
     """查询原生桥状态：提权注入助手是否在线、mw_bridge.dll 的 127.0.0.1 端口是否可达、
-    游戏 Lua 状态（lua_State*）是否已捕获、桥进程 PID 与端口号。
+    游戏 Lua 状态（lua_State*）是否已捕获、桥进程 PID 与端口号，以及桥能力摘要（version/features/limits）。
     原生桥就绪后 mw_lua_run / mw_native_lua 会直接返回 Lua 运行结果（JSON，结构化、毫秒级），不再只是提交确认。"""
     return _safe_call("mw_native_status", native_bridge.status)
 
@@ -927,7 +961,8 @@ def mw_native_status() -> Any:
 def mw_native_inject(pid: int | None = None, trigger_state: bool = True) -> Any:
     """把随包 mw_bridge.dll 注入 MiniGameApp.exe 并等待端口就绪（开发者/编辑模式使用）。
     前置条件：先运行 tools/start_native_bridge_admin.bat（一次 UAC）启动提权注入助手（mw_native_status 可见 helper.running=true）。
-    注入后若 Lua 状态尚未捕获（lua_state=false），会通过 7800 触发一次脚本执行来捕获 lua_State*（trigger_state=true）。
+    注入后 Lua 状态由桥自身的 IAT hooks 自动捕获（游戏每帧调用 lua_pcall），无需 7800；
+    仅在等待超时后（trigger_state=true）才尝试用 7800 触发一次脚本执行作为兜底。
     返回 {ok, injected_now, lua_state, pid, port, health}；DLL 只监听 127.0.0.1 且需要随机 Token。"""
     return _safe_call("mw_native_inject", native_bridge.ensure_injected, pid=pid, trigger_state=trigger_state)
 
@@ -938,18 +973,161 @@ def mw_native_modules() -> Any:
     return _safe_call("mw_native_modules", native_bridge.modules)
 
 
+@mcp.tool(annotations=RO)
+def mw_native_capabilities() -> Any:
+    """原生桥自描述：版本、协议、已启用特性（sessions / batch / api_reflect / logs / lua_timeout）、端点清单与限制。
+    用于确认当前注入的 DLL 是否支持日志、会话、批处理与超时保护。"""
+    return _safe_call("mw_native_capabilities", native_bridge.capabilities)
+
+
 @mcp.tool(annotations=LUA_EXEC)
-def mw_native_lua(code: str, timeout_ms: int = 5000, confirm: bool = False) -> Any:
+def mw_native_lua(code: str, timeout_ms: int = 5000, session: str = "", confirm: bool = False) -> Any:
     """【原生桥 Lua · 完整结果回读】直接注入的游戏 LuaJIT 状态里执行一段 Lua，并同步返回结构化结果：
-    返回 {ok, count, results:[...], via:"native_bridge", ...}；任意长度返回值（数字/字符串/布尔/表转 JSON，深度≤3、表项≤50）。
-    在游戏 UI 线程执行（WndProc 消息调度），代码会自动包进 function()，支持 `return ...`（可多返回值）。
+    返回 {ok, count, results:[...], via:"native_bridge", ...}；任意长度返回值（数字/字符串/布尔/表转 JSON，深度≤4、表项≤80）。
+    在游戏 UI 线程执行（WndProc 消息调度），代码会自动包进 function()，支持 `return ...`（可多返回值）；
+    timeout_ms 由指令计数 hook 强制执行，超时返回 stage="timeout" 而不会卡死游戏。
+    可选 session：在该命名会话环境里执行（持久变量、__index=_G，存于 Lua registry，不写入 _G/存档）。
     高权限能力，需 confirm=true。若桥未注入请先调用 mw_native_inject。"""
     if not confirm:
         return _respond("mw_native_lua", {
             "ok": False, "success": False,
             "error": _err("CONFIRM_REQUIRED", "mw_native_lua 可在游戏进程内执行任意 Lua 代码，请确认代码安全后传 confirm=true 调用", retryable=False),
         })
-    return _safe_call("mw_native_lua", native_bridge.lua, code, timeout_ms=timeout_ms)
+    return _safe_call("mw_native_lua", native_bridge.lua, code, timeout_ms=timeout_ms, session=(session or None))
+
+
+@mcp.tool(annotations=LUA_EXEC)
+def mw_native_session(code: str, session: str = "repl", reset: bool = False, timeout_ms: int = 5000,
+                      confirm: bool = False) -> Any:
+    """【原生桥交互会话 · REPL】在命名会话环境里执行 Lua，变量在多次调用间持久（`x = 1` 后再 `return x` 得 1）。
+    环境表存于 Lua registry（__index=_G），不污染 _G/地图存档；reset=true 先清空该会话再执行（code 可留空）。
+    适合智能体分步探索：定义局部工具函数、缓存对象 id、逐次查询状态，减少重复代码与 7800 往返。需 confirm=true。"""
+    if not confirm:
+        return _respond("mw_native_session", {
+            "ok": False, "success": False,
+            "error": _err("CONFIRM_REQUIRED", "mw_native_session 可在游戏进程内执行任意 Lua 代码，请确认代码安全后传 confirm=true 调用", retryable=False),
+        })
+    started = time.monotonic()
+    out: dict[str, Any]
+    try:
+        if reset:
+            r = native_bridge.reset_session(session=session)
+            if not r.get("ok"):
+                return _respond("mw_native_session", {"ok": False, "success": False, "reset": r,
+                                                      "error": _err("EXEC_FAILED", f"会话重置失败: {r.get('error')}")}, started=started)
+        if not code.strip():
+            return _respond("mw_native_session", {"ok": True, "session": session, "reset": bool(reset)}, started=started)
+        res = native_bridge.lua(code, timeout_ms=timeout_ms, session=session)
+        res["session"] = session
+        res["success"] = bool(res.get("ok"))
+        if reset:
+            res["reset"] = True
+        return _respond("mw_native_session", res, started=started)
+    except Exception as e:  # noqa: BLE001
+        return _respond("mw_native_session", {"ok": False, "success": False,
+                                              "error": _err("INTERNAL_ERROR", f"{type(e).__name__}: {e}")}, started=started)
+
+
+@mcp.tool(annotations=LUA_EXEC)
+def mw_native_batch(codes: list[str] | None = None, session: str = "", timeout_ms: int = 5000,
+                    confirm: bool = False) -> Any:
+    """【原生桥批处理】一次往返连续执行多段 Lua（最多 32 段），逐条返回 {ok,count,results,elapsed_ms}。
+    同一 UI 线程调度内顺序执行，省去多次 HTTP/消息往返；任一段失败不影响后续段（顶层 ok=是否全部成功）。
+    session 可选（同会话共享持久环境）。高权限能力，需 confirm=true。"""
+    if not confirm:
+        return _respond("mw_native_batch", {
+            "ok": False, "success": False,
+            "error": _err("CONFIRM_REQUIRED", "mw_native_batch 可在游戏进程内执行任意 Lua 代码，请确认代码安全后传 confirm=true 调用", retryable=False),
+        })
+    items = [c for c in (codes or []) if isinstance(c, str) and c.strip()]
+    if not items:
+        return _respond("mw_native_batch", {"ok": False, "success": False,
+                                            "error": _err("INVALID_PARAMS", "codes 不能为空（最多 32 段 Lua 代码）")})
+    if len(items) > 32:
+        return _respond("mw_native_batch", {"ok": False, "success": False,
+                                            "error": _err("INVALID_PARAMS", f"一次最多 32 段，收到 {len(items)} 段")})
+    return _safe_call("mw_native_batch", native_bridge.batch, items, session=session, timeout_ms=timeout_ms)
+
+
+@mcp.tool(annotations=RO)
+def mw_native_logs(since: int = 0, limit: int = 50, level: str = "", event: str = "") -> Any:
+    """【可查询日志】读取原生桥内存日志环（最多保留 2048 条，seq 递增，游标分页）。
+    每条含 seq / ts(ms) / level(info|warn|error|debug) / event / msg / detail / elapsed_ms。
+    事件类型：lua(每次 Lua 执行：结果条数或错误+代码摘要+耗时)、capture(lua_State 捕获)、net(端口)、
+    bridge(启动)、api(反射调用)、note(智能体写入，见 mw_native_log_event)。
+    用法：首次 since=0 拉最近 N 条，之后传上次响应的 next 作为 since 只取新增；level="warn"|"error" 只看异常；
+    event="lua" 只看 Lua 执行。返回 {ok, next, oldest, count, truncated, logs:[...]}。"""
+    return _safe_call("mw_native_logs", native_bridge.logs, since=since, limit=limit, level=level, event=event)
+
+
+@mcp.tool(annotations=RW)
+def mw_native_clear_logs() -> Any:
+    """清空原生桥内存日志环（seq 重置为 0；磁盘日志 native_bridge.log 不受影响）。用于清理噪声后复现问题。"""
+    return _safe_call("mw_native_clear_logs", native_bridge.clear_logs)
+
+
+@mcp.tool(annotations=RW)
+def mw_native_log_event(msg: str, level: str = "info", event: str = "note", detail: str = "") -> Any:
+    """向原生桥日志环写入一条智能体自定义日志（event 默认 note），便于在游戏操作时间线上对齐标记（如“开始放置方块”）。"""
+    return _safe_call("mw_native_log_event", native_bridge.log_event, msg=msg, level=level, event=event, detail=detail)
+
+
+@mcp.tool(annotations=RO)
+def mw_native_api(path: str = "_G", prefix: str = "", depth: int = 1, limit: int = 200) -> Any:
+    """【Lua API 反射】枚举游戏 Lua 全局或指定表路径的成员（名称+类型，按字母排序，最多 limit 条）。
+    path 用点分标识符：_G / World / Player / Actor / GameObject / Block / Item / Mod 等；
+    prefix 按完整路径前缀过滤（如 "World.Add"）；depth=1 同时展开子表成员（最多 3 层，自动防循环）。
+    不依赖 7800 即可发现可调用的游戏接口，再配合 mw_native_lua / mw_native_batch 批量试探。"""
+    return _safe_call("mw_native_api", native_bridge.api, path=path, prefix=prefix, depth=depth, limit=limit)
+
+
+# ============================================================================
+# 7.8 MCP 侧审计日志查询（本地 audit.jsonl）
+# ============================================================================
+def _read_audit_tail(limit: int = 50, tool: str = "", only_failed: bool = False, max_bytes: int = 512 * 1024) -> list[dict[str, Any]]:
+    p = RUNTIME_DIR / "logs" / "audit.jsonl"
+    if not p.exists():
+        return []
+    try:
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if size > max_bytes:
+                f.seek(size - max_bytes)
+            data = f.read().decode("utf-8", errors="replace")
+    except Exception:
+        return []
+    lines = data.splitlines()
+    if size > max_bytes and lines:
+        lines = lines[1:]  # first line may be a partial record
+    out: list[dict[str, Any]] = []
+    for line in reversed(lines):
+        if len(out) >= limit:
+            break
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if tool and rec.get("tool") != tool:
+            continue
+        if only_failed and rec.get("ok", True) and not rec.get("isError"):
+            continue
+        out.append(rec)
+    out.reverse()
+    return out
+
+
+@mcp.tool(annotations=RO)
+def mw_mcp_audit_log(limit: int = 50, tool: str = "", only_failed: bool = False) -> Any:
+    """【可查询日志】查询 MCP 侧工具调用审计（runtime/logs/audit.jsonl）：每次工具调用的 ts / tool / ok / isError / elapsed_ms / detail(含 error_code)。
+    tool 过滤工具名；only_failed=true 只看失败调用；limit 1..500（返回最近 N 条，按时间升序）。"""
+    try:
+        lim = max(1, min(int(limit), 500))
+    except Exception:
+        lim = 50
+    recs = _read_audit_tail(limit=lim, tool=tool, only_failed=only_failed)
+    return _respond("mw_mcp_audit_log", {
+        "ok": True, "count": len(recs), "audit_path": str(RUNTIME_DIR / "logs" / "audit.jsonl"), "logs": recs,
+    })
 
 
 # ============================================================================

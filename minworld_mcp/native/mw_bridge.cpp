@@ -1,16 +1,24 @@
-// MiniWorld MCP native bridge (x64, dev-mode only)
-// Injected into MiniGameApp.exe to expose a localhost structured IO port:
-//   POST /lua      {"code":"..."}        -> run Lua in the game's own LuaJIT state, JSON results
-//   GET  /health                          -> status
-//   GET  /modules                         -> loaded module list
-//   GET  /windows                         -> top-level windows of this process
-//   GET  /state                           -> lua_State capture status
+// MiniWorld MCP native bridge (x64, dev-mode only) — v2
+// Injected into MiniGameApp.exe to expose a localhost structured IO port. Loopback only, token gated.
 //
-// The lua_State* is captured by IAT-hooking lua51.dll imports
-// (lua_pcall / luaL_loadstring / luaL_loadbuffer / lua_resume / lua_gettop) in every loaded
-// module that links the LuaJIT DLL. Execution is marshalled onto the game UI thread through
-// a subclassed WndProc (WM_APP message) so Lua is only touched by its owning thread; if no
-// window/message pump is available it falls back to a direct call.
+// Endpoints (all JSON):
+//   GET  /health                 -> bridge status / counters / features
+//   GET  /state                  -> lua_State capture status
+//   GET  /modules                -> loaded module list of this process
+//   GET  /capabilities           -> protocol + endpoint/feature self-description
+//   GET  /logs?since&limit&level&event -> queryable in-memory operation log ring (seq cursor)
+//   GET  /api?path=&prefix=&depth=&limit= -> reflect Lua globals/tables (API discovery without 7800)
+//   POST /lua    {"code":"...","session":"repl","timeout_ms":5000}
+//   POST /batch  {"items":[{"code":"...","label":".."}],"session":"..","timeout_ms":..}
+//   POST /session/reset {"session":"name"} | {"all":true}
+//   POST /log    {"level":"info","event":"note","msg":"..","detail":".."}  -> append agent log entry
+//
+// The lua_State* is captured by IAT-hooking lua51.dll imports (lua_pcall / luaL_loadstring /
+// luaL_loadbuffer / lua_resume / lua_gettop) in every loaded module that links the LuaJIT DLL.
+// Execution is marshalled onto the game UI thread through a subclassed WndProc (WM_APP message).
+// Sessions are isolated Lua environments kept in the Lua registry (metatable __index=_G), never in
+// _G, so deployed helper libraries do not leak into map save data. A count hook guards long-running
+// snippets with a wall-clock deadline (only while the bridge's own pcall is active).
 
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -18,17 +26,24 @@
 #include <windows.h>
 #include <psapi.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
-// ---------------------------------------------------------------- types
+// ---------------------------------------------------------------- lua types / api
 typedef struct lua_State lua_State;
 
 #define LUA_TNIL 0
@@ -42,6 +57,9 @@ typedef struct lua_State lua_State;
 #define LUA_TTHREAD 8
 
 #define LUA_MULTRET (-1)
+#define LUA_REGISTRYINDEX (-10000)
+#define LUA_GLOBALSINDEX (-10002)
+#define LUA_MASKCOUNT_ 8
 
 typedef int (*fn_lua_pcall)(lua_State*, int, int, int);
 typedef int (*fn_luaL_loadstring)(lua_State*, const char*);
@@ -57,6 +75,22 @@ typedef void (*fn_lua_pushnil)(lua_State*);
 typedef int (*fn_lua_next)(lua_State*, int);
 typedef int (*fn_lua_checkstack)(lua_State*, int);
 typedef const char* (*fn_lua_typename)(lua_State*, int);
+typedef void (*fn_lua_setfenv)(lua_State*, int);
+typedef int (*fn_lua_getfield)(lua_State*, int, const char*);
+typedef void (*fn_lua_setfield)(lua_State*, int, const char*);
+typedef void (*fn_lua_pushstring)(lua_State*, const char*);
+typedef void (*fn_lua_pushvalue)(lua_State*, int);
+typedef void (*fn_lua_createtable)(lua_State*, int, int);
+typedef void (*fn_lua_setmetatable)(lua_State*, int);
+typedef void (*fn_lua_sethook)(lua_State*, void*, int, int);
+typedef void* (*fn_lua_gethook)(lua_State*);
+typedef int (*fn_lua_error)(lua_State*);
+typedef void (*fn_lua_remove)(lua_State*, int);
+typedef const void* (*fn_lua_topointer)(lua_State*, int);
+typedef void (*fn_lua_rawget)(lua_State*, int);
+typedef void (*fn_lua_rawset)(lua_State*, int);
+typedef void (*fn_lua_settable)(lua_State*, int);
+typedef void (*fn_lua_rawgeti)(lua_State*, int, int);
 
 static fn_lua_pcall p_lua_pcall = nullptr;
 static fn_luaL_loadstring p_luaL_loadstring = nullptr;
@@ -72,14 +106,35 @@ static fn_lua_pushnil p_lua_pushnil = nullptr;
 static fn_lua_next p_lua_next = nullptr;
 static fn_lua_checkstack p_lua_checkstack = nullptr;
 static fn_lua_typename p_lua_typename = nullptr;
+static fn_lua_setfenv p_lua_setfenv = nullptr;
+static fn_lua_getfield p_lua_getfield = nullptr;
+static fn_lua_setfield p_lua_setfield = nullptr;
+static fn_lua_pushstring p_lua_pushstring = nullptr;
+static fn_lua_pushvalue p_lua_pushvalue = nullptr;
+static fn_lua_createtable p_lua_createtable = nullptr;
+static fn_lua_setmetatable p_lua_setmetatable = nullptr;
+static fn_lua_sethook p_lua_sethook = nullptr;
+static fn_lua_gethook p_lua_gethook = nullptr;
+static fn_lua_error p_lua_error = nullptr;
+static fn_lua_remove p_lua_remove = nullptr;
+static fn_lua_topointer p_lua_topointer = nullptr;
+static fn_lua_rawget p_lua_rawget = nullptr;
+static fn_lua_rawset p_lua_rawset = nullptr;
+static fn_lua_settable p_lua_settable = nullptr;
+static fn_lua_rawgeti p_lua_rawgeti = nullptr;
+
+static const char* BRIDGE_VERSION = "2.0";
 
 static HMODULE g_self = nullptr;
 static std::atomic<lua_State*> g_L{nullptr};
 static std::atomic<int> g_capture_count{0};
 static std::atomic<long> g_lua_calls{0};
+static std::atomic<long> g_lua_errors{0};
+static std::atomic<long> g_req_count{0};
 static unsigned __int64 g_started_ms = 0;
 static char g_config_path[MAX_PATH] = {0};
 static char g_log_path[MAX_PATH] = {0};
+static std::atomic<unsigned long long> g_lua_deadline_ms{0};
 
 // Optional explicit config path supplied by the injector before the entry point runs.
 // Manual-mapped DLLs are absent from the PEB loader list, so GetModuleFileNameA(g_self) fails;
@@ -88,6 +143,7 @@ extern "C" __declspec(dllexport) void MwBridgeSetConfig(const char* path) {
     if (path && *path) lstrcpynA(g_config_path, path, MAX_PATH);
 }
 
+// ---------------------------------------------------------------- file log + in-memory event ring
 static std::mutex g_log_mu;
 static void logf(const char* fmt, ...) {
     char line[1024];
@@ -109,30 +165,138 @@ static void logf(const char* fmt, ...) {
     OutputDebugStringA("\n");
 }
 
+enum { LVL_DEBUG = 0, LVL_INFO = 1, LVL_WARN = 2, LVL_ERROR = 3 };
+static const size_t MAX_EVENT_RING = 2048;
+
+struct LogEntry {
+    long long seq = 0;
+    unsigned long long ts_ms = 0;
+    int level = LVL_INFO;
+    std::string event;
+    std::string msg;
+    std::string detail;
+    double elapsed_ms = -1.0;
+};
+static std::mutex g_evt_mu;
+static std::deque<LogEntry> g_evt;
+static long long g_evt_seq = 0;
+
+static unsigned long long now_epoch_ms() {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u;
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    // 100ns ticks since 1601-01-01 -> unix epoch milliseconds
+    return (u.QuadPart / 10000ULL) - 11644473600000ULL;
+}
+
+static const char* level_name(int lvl) {
+    switch (lvl) {
+        case LVL_ERROR: return "error";
+        case LVL_WARN: return "warn";
+        case LVL_DEBUG: return "debug";
+        default: return "info";
+    }
+}
+
+static std::string json_escape(const std::string& s);
+
+static long long record_event(int level, const std::string& event, const std::string& msg,
+                              const std::string& detail = "", double elapsed_ms = -1.0) {
+    LogEntry e;
+    e.ts_ms = now_epoch_ms();
+    e.level = level;
+    e.event = event;
+    e.msg = msg;
+    e.detail = detail;
+    e.elapsed_ms = elapsed_ms;
+    long long seq = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_evt_mu);
+        e.seq = ++g_evt_seq;
+        seq = e.seq;
+        g_evt.push_back(e);
+        while (g_evt.size() > MAX_EVENT_RING) g_evt.pop_front();
+    }
+    std::string line = "[" + event + "/" + level_name(level) + "] " + msg;
+    if (!detail.empty()) line += " | " + detail;
+    if (line.size() > 900) line.resize(900);
+    logf("%s", line.c_str());
+    return seq;
+}
+
+static std::string log_entry_json(const LogEntry& e) {
+    std::string s = "{\"seq\":";
+    s += std::to_string(e.seq);
+    s += ",\"ts\":";
+    s += std::to_string(e.ts_ms);
+    s += ",\"level\":\"";
+    s += level_name(e.level);
+    s += "\",\"event\":\"";
+    s += json_escape(e.event);
+    s += "\",\"msg\":\"";
+    s += json_escape(e.msg);
+    s += "\"";
+    if (!e.detail.empty()) {
+        s += ",\"detail\":\"";
+        s += json_escape(e.detail);
+        s += "\"";
+    }
+    if (e.elapsed_ms >= 0) {
+        char b[32];
+        snprintf(b, sizeof(b), "%.2f", e.elapsed_ms);
+        s += ",\"elapsed_ms\":";
+        s += b;
+    }
+    s += "}";
+    return s;
+}
+
 // ---------------------------------------------------------------- lua capture (IAT hooks)
 extern "C" {
 static int __cdecl hook_lua_pcall(lua_State* L, int nargs, int nresults, int errfunc) {
-    if (L && g_L.load() != L) { g_L.store(L); g_capture_count++; logf("captured lua_State=%p via lua_pcall", (void*)L); }
+    if (L && g_L.load() != L) {
+        g_L.store(L);
+        g_capture_count++;
+        record_event(LVL_INFO, "capture", "lua_State captured via lua_pcall", "");
+    }
     g_lua_calls++;
     return p_lua_pcall(L, nargs, nresults, errfunc);
 }
 static int __cdecl hook_luaL_loadstring(lua_State* L, const char* s) {
-    if (L && g_L.load() != L) { g_L.store(L); g_capture_count++; logf("captured lua_State=%p via luaL_loadstring", (void*)L); }
+    if (L && g_L.load() != L) {
+        g_L.store(L);
+        g_capture_count++;
+        record_event(LVL_INFO, "capture", "lua_State captured via luaL_loadstring", "");
+    }
     g_lua_calls++;
     return p_luaL_loadstring(L, s);
 }
 static int __cdecl hook_luaL_loadbuffer(lua_State* L, const char* buff, size_t sz, const char* name) {
-    if (L && g_L.load() != L) { g_L.store(L); g_capture_count++; logf("captured lua_State=%p via luaL_loadbuffer", (void*)L); }
+    if (L && g_L.load() != L) {
+        g_L.store(L);
+        g_capture_count++;
+        record_event(LVL_INFO, "capture", "lua_State captured via luaL_loadbuffer", "");
+    }
     g_lua_calls++;
     return p_luaL_loadbuffer(L, buff, sz, name);
 }
 static int __cdecl hook_lua_resume(lua_State* L, lua_State* from, int nargs) {
-    if (L && g_L.load() != L) { g_L.store(L); g_capture_count++; logf("captured lua_State=%p via lua_resume", (void*)L); }
+    if (L && g_L.load() != L) {
+        g_L.store(L);
+        g_capture_count++;
+        record_event(LVL_INFO, "capture", "lua_State captured via lua_resume", "");
+    }
     g_lua_calls++;
     return p_lua_resume(L, from, nargs);
 }
 static int __cdecl hook_lua_gettop(lua_State* L) {
-    if (L && g_L.load() != L) { g_L.store(L); g_capture_count++; logf("captured lua_State=%p via lua_gettop", (void*)L); }
+    if (L && g_L.load() != L) {
+        g_L.store(L);
+        g_capture_count++;
+        record_event(LVL_INFO, "capture", "lua_State captured via lua_gettop", "");
+    }
     return p_lua_gettop(L);
 }
 }
@@ -162,13 +326,13 @@ static void patch_module_iat(HMODULE mod) {
             else if (!strcmp((const char*)ibn->Name, "luaL_loadbuffer") || !strcmp((const char*)ibn->Name, "luaL_loadbufferx")) repl = (void*)&hook_luaL_loadbuffer;
             else if (!strcmp((const char*)ibn->Name, "lua_resume")) repl = (void*)&hook_lua_resume;
             else if (!strcmp((const char*)ibn->Name, "lua_gettop")) repl = (void*)&hook_lua_gettop;
-            if (repl) {
-                DWORD old = 0;
-                if (VirtualProtect(thunk, sizeof(void*), PAGE_READWRITE, &old)) {
-                    thunk->u1.Function = (ULONG_PTR)repl;
-                    VirtualProtect(thunk, sizeof(void*), old, &old);
-                    logf("IAT patched %s!%s", dll, (const char*)ibn->Name);
-                }
+            if (!repl) continue;
+            if ((void*)thunk->u1.Function == repl) continue;  // already patched
+            DWORD old = 0;
+            if (VirtualProtect(thunk, sizeof(void*), PAGE_READWRITE, &old)) {
+                thunk->u1.Function = (ULONG_PTR)repl;
+                VirtualProtect(thunk, sizeof(void*), old, &old);
+                logf("IAT patched %s!%s in module %p", dll, (const char*)ibn->Name, (void*)mod);
             }
         }
     }
@@ -177,22 +341,41 @@ static void patch_module_iat(HMODULE mod) {
 static void install_hooks() {
     HMODULE lua = GetModuleHandleA("lua51.dll");
     if (!lua) lua = GetModuleHandleA("luajit.dll");
-    if (!lua) { logf("lua51.dll/luajit.dll not loaded"); return; }
-    p_lua_pcall = (fn_lua_pcall)GetProcAddress(lua, "lua_pcall");
-    p_luaL_loadstring = (fn_luaL_loadstring)GetProcAddress(lua, "luaL_loadstring");
-    p_luaL_loadbuffer = (fn_luaL_loadbuffer)GetProcAddress(lua, "luaL_loadbuffer");
-    p_lua_resume = (fn_lua_resume)GetProcAddress(lua, "lua_resume");
-    p_lua_gettop = (fn_lua_gettop)GetProcAddress(lua, "lua_gettop");
-    p_lua_settop = (fn_lua_settop)GetProcAddress(lua, "lua_settop");
-    p_lua_type = (fn_lua_type)GetProcAddress(lua, "lua_type");
-    p_lua_tolstring = (fn_lua_tolstring)GetProcAddress(lua, "lua_tolstring");
-    p_lua_tonumber = (fn_lua_tonumber)GetProcAddress(lua, "lua_tonumber");
-    p_lua_toboolean = (fn_lua_toboolean)GetProcAddress(lua, "lua_toboolean");
-    p_lua_pushnil = (fn_lua_pushnil)GetProcAddress(lua, "lua_pushnil");
-    p_lua_next = (fn_lua_next)GetProcAddress(lua, "lua_next");
-    p_lua_checkstack = (fn_lua_checkstack)GetProcAddress(lua, "lua_checkstack");
-    p_lua_typename = (fn_lua_typename)GetProcAddress(lua, "lua_typename");
-    logf("lua api resolved: pcall=%p loadstring=%p loadbuffer=%p", (void*)p_lua_pcall, (void*)p_luaL_loadstring, (void*)p_luaL_loadbuffer);
+    if (!lua) return;  // caller retries from watch_thread
+    if (!p_lua_pcall) {
+        p_lua_pcall = (fn_lua_pcall)GetProcAddress(lua, "lua_pcall");
+        p_luaL_loadstring = (fn_luaL_loadstring)GetProcAddress(lua, "luaL_loadstring");
+        p_luaL_loadbuffer = (fn_luaL_loadbuffer)GetProcAddress(lua, "luaL_loadbuffer");
+        p_lua_resume = (fn_lua_resume)GetProcAddress(lua, "lua_resume");
+        p_lua_gettop = (fn_lua_gettop)GetProcAddress(lua, "lua_gettop");
+        p_lua_settop = (fn_lua_settop)GetProcAddress(lua, "lua_settop");
+        p_lua_type = (fn_lua_type)GetProcAddress(lua, "lua_type");
+        p_lua_tolstring = (fn_lua_tolstring)GetProcAddress(lua, "lua_tolstring");
+        p_lua_tonumber = (fn_lua_tonumber)GetProcAddress(lua, "lua_tonumber");
+        p_lua_toboolean = (fn_lua_toboolean)GetProcAddress(lua, "lua_toboolean");
+        p_lua_pushnil = (fn_lua_pushnil)GetProcAddress(lua, "lua_pushnil");
+        p_lua_next = (fn_lua_next)GetProcAddress(lua, "lua_next");
+        p_lua_checkstack = (fn_lua_checkstack)GetProcAddress(lua, "lua_checkstack");
+        p_lua_typename = (fn_lua_typename)GetProcAddress(lua, "lua_typename");
+        p_lua_setfenv = (fn_lua_setfenv)GetProcAddress(lua, "lua_setfenv");
+        p_lua_getfield = (fn_lua_getfield)GetProcAddress(lua, "lua_getfield");
+        p_lua_setfield = (fn_lua_setfield)GetProcAddress(lua, "lua_setfield");
+        p_lua_pushstring = (fn_lua_pushstring)GetProcAddress(lua, "lua_pushstring");
+        p_lua_pushvalue = (fn_lua_pushvalue)GetProcAddress(lua, "lua_pushvalue");
+        p_lua_createtable = (fn_lua_createtable)GetProcAddress(lua, "lua_createtable");
+        p_lua_setmetatable = (fn_lua_setmetatable)GetProcAddress(lua, "lua_setmetatable");
+        p_lua_sethook = (fn_lua_sethook)GetProcAddress(lua, "lua_sethook");
+        p_lua_gethook = (fn_lua_gethook)GetProcAddress(lua, "lua_gethook");
+        p_lua_error = (fn_lua_error)GetProcAddress(lua, "lua_error");
+        p_lua_remove = (fn_lua_remove)GetProcAddress(lua, "lua_remove");
+        p_lua_topointer = (fn_lua_topointer)GetProcAddress(lua, "lua_topointer");
+        p_lua_rawget = (fn_lua_rawget)GetProcAddress(lua, "lua_rawget");
+        p_lua_rawset = (fn_lua_rawset)GetProcAddress(lua, "lua_rawset");
+        p_lua_settable = (fn_lua_settable)GetProcAddress(lua, "lua_settable");
+        p_lua_rawgeti = (fn_lua_rawgeti)GetProcAddress(lua, "lua_rawgeti");
+        logf("lua api resolved: pcall=%p loadbuffer=%p setfenv=%p sethook=%p",
+             (void*)p_lua_pcall, (void*)p_luaL_loadbuffer, (void*)p_lua_setfenv, (void*)p_lua_sethook);
+    }
     if (!p_lua_pcall || !p_luaL_loadstring) return;
 
     HMODULE mods[512];
@@ -222,53 +405,206 @@ static std::string json_escape(const std::string& s) {
     return out;
 }
 
-static bool json_extract_string(const std::string& body, const std::string& key, std::string& out) {
-    std::string pat = "\"" + key + "\"";
-    size_t p = body.find(pat);
-    if (p == std::string::npos) return false;
-    p = body.find(':', p + pat.size());
-    if (p == std::string::npos) return false;
-    p++;
-    while (p < body.size() && (body[p] == ' ' || body[p] == '\t' || body[p] == '\n' || body[p] == '\r')) p++;
-    if (p >= body.size() || body[p] != '"') return false;
-    p++;
-    out.clear();
-    while (p < body.size()) {
-        char c = body[p++];
-        if (c == '"') return true;
-        if (c != '\\') { out += c; continue; }
-        if (p >= body.size()) break;
-        char e = body[p++];
-        switch (e) {
-            case 'n': out += '\n'; break;
-            case 'r': out += '\r'; break;
-            case 't': out += '\t'; break;
-            case 'b': out += '\b'; break;
-            case 'f': out += '\f'; break;
-            case '"': out += '"'; break;
-            case '\\': out += '\\'; break;
-            case '/': out += '/'; break;
-            case 'u': {
-                if (p + 4 > body.size()) return false;
-                unsigned cp = 0;
-                for (int i = 0; i < 4; ++i) {
-                    char h = body[p + i];
-                    cp <<= 4;
-                    if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
-                    else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
-                    else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
-                    else return false;
-                }
-                p += 4;
-                if (cp < 0x80) out += (char)cp;
-                else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
-                else { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
-                break;
-            }
-            default: out += e;
+static std::string num2(double v) {
+    char b[32];
+    snprintf(b, sizeof(b), "%.2f", v);
+    return b;
+}
+
+static int clamp_int(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+static std::string trunc_str(const std::string& s, size_t max_len) {
+    if (s.size() <= max_len) return s;
+    return s.substr(0, max_len) + "...";
+}
+
+static std::string code_digest(const std::string& code, size_t max_len = 160) {
+    std::string out;
+    out.reserve(max_len + 4);
+    bool prev_space = false;
+    for (char c : code) {
+        if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+        if (c == ' ') {
+            if (prev_space) continue;
+            prev_space = true;
+        } else {
+            prev_space = false;
         }
+        out += c;
+        if (out.size() >= max_len) { out += "..."; break; }
     }
-    return false;
+    return out;
+}
+
+// ---------------------------------------------------------------- minimal JSON parser (request bodies)
+struct JVal {
+    enum Type { NUL = 0, BOOL, NUM, STR, ARR, OBJ } type = NUL;
+    bool b = false;
+    double num = 0;
+    std::string str;
+    std::vector<JVal> arr;
+    std::vector<std::pair<std::string, JVal>> obj;
+
+    const JVal* get(const char* k) const {
+        if (type != OBJ) return nullptr;
+        for (const auto& kv : obj) if (kv.first == k) return &kv.second;
+        return nullptr;
+    }
+    std::string s(const char* k, const std::string& def = "") const {
+        const JVal* v = get(k);
+        return (v && v->type == STR) ? v->str : def;
+    }
+    int i(const char* k, int def = 0) const {
+        const JVal* v = get(k);
+        return (v && v->type == NUM) ? (int)v->num : def;
+    }
+    bool flag(const char* k, bool def = false) const {
+        const JVal* v = get(k);
+        return (v && v->type == BOOL) ? v->b : def;
+    }
+};
+
+struct JsonParser {
+    const std::string& s;
+    size_t p = 0;
+    explicit JsonParser(const std::string& src) : s(src) {}
+    void ws() {
+        while (p < s.size() && (s[p] == ' ' || s[p] == '\t' || s[p] == '\n' || s[p] == '\r')) p++;
+    }
+    static void append_utf8(std::string& out, unsigned cp) {
+        if (cp < 0x80) out += (char)cp;
+        else if (cp < 0x800) { out += (char)(0xC0 | (cp >> 6)); out += (char)(0x80 | (cp & 0x3F)); }
+        else { out += (char)(0xE0 | (cp >> 12)); out += (char)(0x80 | ((cp >> 6) & 0x3F)); out += (char)(0x80 | (cp & 0x3F)); }
+    }
+    bool parse_string(std::string& out) {
+        if (p >= s.size() || s[p] != '"') return false;
+        p++;
+        out.clear();
+        while (p < s.size()) {
+            char c = s[p++];
+            if (c == '"') return true;
+            if (c != '\\') { out += c; continue; }
+            if (p >= s.size()) return false;
+            char e = s[p++];
+            switch (e) {
+                case 'n': out += '\n'; break;
+                case 'r': out += '\r'; break;
+                case 't': out += '\t'; break;
+                case 'b': out += '\b'; break;
+                case 'f': out += '\f'; break;
+                case '"': out += '"'; break;
+                case '\\': out += '\\'; break;
+                case '/': out += '/'; break;
+                case 'u': {
+                    if (p + 4 > s.size()) return false;
+                    unsigned cp = 0;
+                    for (int i = 0; i < 4; ++i) {
+                        char h = s[p + i];
+                        cp <<= 4;
+                        if (h >= '0' && h <= '9') cp |= (unsigned)(h - '0');
+                        else if (h >= 'a' && h <= 'f') cp |= (unsigned)(h - 'a' + 10);
+                        else if (h >= 'A' && h <= 'F') cp |= (unsigned)(h - 'A' + 10);
+                        else return false;
+                    }
+                    p += 4;
+                    // surrogate pair
+                    if (cp >= 0xD800 && cp <= 0xDBFF && p + 6 <= s.size() && s[p] == '\\' && s[p + 1] == 'u') {
+                        unsigned lo = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            char h = s[p + 2 + i];
+                            lo <<= 4;
+                            if (h >= '0' && h <= '9') lo |= (unsigned)(h - '0');
+                            else if (h >= 'a' && h <= 'f') lo |= (unsigned)(h - 'a' + 10);
+                            else if (h >= 'A' && h <= 'F') lo |= (unsigned)(h - 'A' + 10);
+                            else { lo = 0xFFFFFFFF; break; }
+                        }
+                        if (lo != 0xFFFFFFFF) {
+                            p += 6;
+                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        }
+                    }
+                    if (cp >= 0x10000) {
+                        append_utf8(out, 0xF0 | ((cp >> 18) & 0x07));
+                        out += (char)(0x80 | ((cp >> 12) & 0x3F));
+                        out += (char)(0x80 | ((cp >> 6) & 0x3F));
+                        out += (char)(0x80 | (cp & 0x3F));
+                    } else {
+                        append_utf8(out, cp);
+                    }
+                    break;
+                }
+                default: out += e;
+            }
+        }
+        return false;
+    }
+    bool value(JVal& out, int depth) {
+        if (depth > 40) return false;
+        ws();
+        if (p >= s.size()) return false;
+        char c = s[p];
+        if (c == '{') {
+            p++;
+            out.type = JVal::OBJ;
+            ws();
+            if (p < s.size() && s[p] == '}') { p++; return true; }
+            for (;;) {
+                ws();
+                std::string key;
+                if (!parse_string(key)) return false;
+                ws();
+                if (p >= s.size() || s[p] != ':') return false;
+                p++;
+                JVal v;
+                if (!value(v, depth + 1)) return false;
+                out.obj.emplace_back(std::move(key), std::move(v));
+                ws();
+                if (p >= s.size()) return false;
+                if (s[p] == ',') { p++; continue; }
+                if (s[p] == '}') { p++; return true; }
+                return false;
+            }
+        }
+        if (c == '[') {
+            p++;
+            out.type = JVal::ARR;
+            ws();
+            if (p < s.size() && s[p] == ']') { p++; return true; }
+            for (;;) {
+                JVal v;
+                if (!value(v, depth + 1)) return false;
+                out.arr.push_back(std::move(v));
+                ws();
+                if (p >= s.size()) return false;
+                if (s[p] == ',') { p++; continue; }
+                if (s[p] == ']') { p++; return true; }
+                return false;
+            }
+        }
+        if (c == '"') {
+            out.type = JVal::STR;
+            return parse_string(out.str);
+        }
+        if (s.compare(p, 4, "true") == 0) { p += 4; out.type = JVal::BOOL; out.b = true; return true; }
+        if (s.compare(p, 5, "false") == 0) { p += 5; out.type = JVal::BOOL; out.b = false; return true; }
+        if (s.compare(p, 4, "null") == 0) { p += 4; out.type = JVal::NUL; return true; }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            char* end = nullptr;
+            out.num = strtod(s.c_str() + p, &end);
+            if (end == s.c_str() + p) return false;
+            p = (size_t)(end - s.c_str());
+            out.type = JVal::NUM;
+            return true;
+        }
+        return false;
+    }
+};
+
+static bool parse_json(const std::string& body, JVal& out) {
+    JsonParser jp(body);
+    if (!jp.value(out, 0)) return false;
+    jp.ws();
+    return jp.p == body.size();
 }
 
 // ---------------------------------------------------------------- lua value -> json
@@ -295,9 +631,46 @@ static void json_value(lua_State* L, int idx, std::string& out, int depth) {
             break;
         }
         case LUA_TTABLE: {
-            if (depth >= 3) { out += "\"<table>\""; break; }
+            if (depth >= 4) { out += "\"<table>\""; break; }
             int absidx = idx < 0 ? (p_lua_gettop(L) + idx + 1) : idx;
+            // Emit tables whose keys are exactly 1..n as JSON arrays (LLM-friendly for lists).
+            // Mixed/keyed tables stay JSON objects so no data is silently dropped.
+            int total = 0, maxk = 0;
+            bool pure_array = (p_lua_rawgeti != nullptr);
+            if (pure_array) {
+                int saved_top = p_lua_gettop(L);
+                p_lua_pushnil(L);
+                while (p_lua_next(L, absidx) != 0) {
+                    ++total;
+                    int kt = p_lua_type(L, -2);
+                    if (kt != LUA_TNUMBER) { pure_array = false; }
+                    else {
+                        double kd = (double)p_lua_tonumber(L, -2);
+                        if (kd == (double)(long long)kd && kd >= 1.0 && kd <= 200.0) {
+                            if ((int)kd > maxk) maxk = (int)kd;
+                        } else {
+                            pure_array = false;
+                        }
+                    }
+                    p_lua_settop(L, -2);  // pop value, keep key
+                    if (total > 200) { pure_array = false; break; }
+                }
+                p_lua_settop(L, saved_top);  // drop any leftover key on early break
+                if (maxk != total) pure_array = false;
+            }
+            if (pure_array && total > 0) {
+                out += "[";
+                for (int i = 1; i <= total; ++i) {
+                    if (i > 1) out += ",";
+                    p_lua_rawgeti(L, absidx, i);
+                    json_value(L, -1, out, depth + 1);
+                    p_lua_settop(L, -2);  // pop rawgeti result
+                }
+                out += "]";
+                break;
+            }
             out += "{";
+            int obj_top = p_lua_gettop(L);
             p_lua_pushnil(L);
             int count = 0;
             bool first = true;
@@ -322,9 +695,10 @@ static void json_value(lua_State* L, int idx, std::string& out, int depth) {
                     out += "\"<key>\":";
                 }
                 json_value(L, -1, out, depth + 1);
-                p_lua_settop(L, -2); // pop value, keep key
-                if (++count >= 50) break;
+                p_lua_settop(L, -2);  // pop value, keep key
+                if (++count >= 80) break;
             }
+            p_lua_settop(L, obj_top);  // drop leftover key on early break
             out += "}";
             break;
         }
@@ -338,75 +712,200 @@ static void json_value(lua_State* L, int idx, std::string& out, int depth) {
     }
 }
 
-static bool run_lua(lua_State* L, const std::string& code, std::string& out) {
-    if (!L || !p_luaL_loadstring || !p_lua_pcall || !p_lua_gettop || !p_lua_settop || !p_lua_type) {
-        out = "{\"ok\":false,\"stage\":\"api\",\"error\":\"lua api not resolved\"}";
+static std::string make_error_json(const char* stage, const std::string& err) {
+    return std::string("{\"ok\":false,\"stage\":\"") + stage + "\",\"error\":\"" + json_escape(err) + "\"}";
+}
+
+// ---------------------------------------------------------------- sessions + lua execution
+static bool valid_session_name(const std::string& s) {
+    if (s.empty() || s.size() > 32) return false;
+    for (char c : s) {
+        if (!(isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.')) return false;
+    }
+    return true;
+}
+
+// Pushes the session environment table onto the stack. The environment is a fresh table whose
+// metatable __index points at _G; it is stored in registry.__MW_SESSIONS[name] (never in _G).
+static bool push_session_env(lua_State* L, const std::string& name, std::string& err) {
+    if (!p_lua_getfield || !p_lua_setfield || !p_lua_createtable || !p_lua_setmetatable || !p_lua_setfenv ||
+        !p_lua_pushvalue || !p_lua_remove) {
+        err = "lua session api not available in this build";
         return false;
     }
-    p_lua_checkstack(L, 32);
+    if (!valid_session_name(name)) {
+        err = "invalid session name (allowed: [A-Za-z0-9_.-]{1,32})";
+        return false;
+    }
+    int base = p_lua_gettop(L);
+    p_lua_getfield(L, LUA_REGISTRYINDEX, "__MW_SESSIONS");  // [sessions?] at base+1
+    if (p_lua_type(L, -1) != LUA_TTABLE) {
+        p_lua_settop(L, base);                              // pop
+        p_lua_createtable(L, 0, 4);                         // [sessions]
+        p_lua_pushvalue(L, -1);
+        p_lua_setfield(L, LUA_REGISTRYINDEX, "__MW_SESSIONS");
+    }
+    int sess_idx = base + 1;                                // absolute index of the sessions table
+    p_lua_getfield(L, sess_idx, name.c_str());              // [sessions, env?]
+    if (p_lua_type(L, -1) != LUA_TTABLE) {
+        p_lua_settop(L, sess_idx);                          // pop non-table -> [sessions]
+        p_lua_createtable(L, 0, 4);                         // [sessions, env]
+        p_lua_createtable(L, 0, 1);                         // [sessions, env, meta]
+        p_lua_pushvalue(L, LUA_GLOBALSINDEX);               // [sessions, env, meta, _G]
+        p_lua_setfield(L, -2, "__index");                   // meta.__index = _G
+        p_lua_setmetatable(L, -2);                          // setmetatable(env, meta)
+        p_lua_pushvalue(L, -1);                             // [sessions, env, env]
+        p_lua_setfield(L, sess_idx, name.c_str());          // sessions[name] = env (pops copy)
+    }
+    p_lua_remove(L, sess_idx);                              // [env]
+    return true;
+}
+
+static void __cdecl lua_timeout_hook(lua_State* L, void* /*ar*/) {
+    unsigned long long dl = g_lua_deadline_ms.load();
+    if (dl && GetTickCount64() > dl) {
+        g_lua_deadline_ms.store(0);
+        if (p_lua_pushstring && p_lua_error) {
+            p_lua_pushstring(L, "mw_bridge: lua execution timeout");
+            p_lua_error(L);
+        }
+    }
+}
+
+struct ExecOutcome {
+    std::string json;
+    bool ok = false;
+    std::string summary;
+};
+
+static ExecOutcome run_lua_ex(lua_State* L, const std::string& code, const std::string& session, int timeout_ms) {
+    ExecOutcome oc;
+    if (!L) {
+        oc.json = make_error_json("state", "no lua state captured yet");
+        oc.summary = "no lua state captured";
+        g_lua_errors++;
+        return oc;
+    }
+    if (!p_luaL_loadbuffer || !p_lua_pcall || !p_lua_gettop || !p_lua_settop || !p_lua_type) {
+        oc.json = make_error_json("api", "lua api not resolved");
+        oc.summary = "lua api not resolved";
+        g_lua_errors++;
+        return oc;
+    }
+    p_lua_checkstack(L, 48);
     int top = p_lua_gettop(L);
     std::string wrapped = "local __mw_fn = function()\n" + code + "\nend\nreturn __mw_fn()";
-    int st = p_luaL_loadstring(L, wrapped.c_str());
+    int st = p_luaL_loadbuffer(L, wrapped.data(), wrapped.size(), "=mw_bridge");
     if (st != 0) {
         size_t len = 0;
         const char* e = p_lua_tolstring(L, -1, &len);
-        out = "{\"ok\":false,\"stage\":\"load\",\"error\":\"" + json_escape(std::string(e ? e : "load error", len)) + "\"}";
+        std::string msg = e ? std::string(e, len) : "load error";
         p_lua_settop(L, top);
-        return false;
+        oc.json = make_error_json("load", msg);
+        oc.summary = trunc_str("load: " + msg, 220);
+        g_lua_errors++;
+        return oc;
+    }
+    if (!session.empty()) {
+        std::string serr;
+        if (!push_session_env(L, session, serr)) {  // [chunk, env]
+            p_lua_settop(L, top);
+            oc.json = make_error_json("session", serr);
+            oc.summary = trunc_str("session: " + serr, 220);
+            g_lua_errors++;
+            return oc;
+        }
+        p_lua_setfenv(L, -2);  // pops env, sets chunk environment
+    }
+    bool hook_set = false;
+    if (timeout_ms > 0 && p_lua_sethook && p_lua_gethook && p_lua_gethook(L) == nullptr) {
+        g_lua_deadline_ms.store(GetTickCount64() + (unsigned long long)timeout_ms);
+        p_lua_sethook(L, (void*)&lua_timeout_hook, LUA_MASKCOUNT_, 20000);
+        hook_set = true;
     }
     st = p_lua_pcall(L, 0, LUA_MULTRET, 0);
+    if (hook_set) {
+        p_lua_sethook(L, nullptr, 0, 0);
+        g_lua_deadline_ms.store(0);
+    }
     if (st != 0) {
         size_t len = 0;
         const char* e = p_lua_tolstring(L, -1, &len);
-        out = "{\"ok\":false,\"stage\":\"runtime\",\"error\":\"" + json_escape(std::string(e ? e : "lua error", len)) + "\"}";
+        std::string msg = e ? std::string(e, len) : "lua error";
         p_lua_settop(L, top);
-        return false;
+        bool timed_out = msg.find("mw_bridge: lua execution timeout") != std::string::npos;
+        oc.json = make_error_json(timed_out ? "timeout" : "runtime", msg);
+        oc.summary = trunc_str((timed_out ? "timeout: " : "runtime: ") + msg, 220);
+        g_lua_errors++;
+        return oc;
     }
     int nres = p_lua_gettop(L) - top;
     if (nres < 0) nres = 0;
     char hdr[96];
     snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"count\":%d,\"results\":[", nres);
-    out = hdr;
+    std::string out = hdr;
     for (int i = 0; i < nres; ++i) {
         if (i) out += ",";
         json_value(L, top + 1 + i, out, 0);
     }
     out += "]}";
     p_lua_settop(L, top);
-    return true;
+    oc.ok = true;
+    oc.json = out;
+    char sb[48];
+    snprintf(sb, sizeof(sb), "ok count=%d", nres);
+    oc.summary = sb;
+    return oc;
 }
 
-// ---------------------------------------------------------------- main-thread marshalling via WndProc
+// ---------------------------------------------------------------- main-thread marshalling (WndProc jobs)
 #define MW_WM_EXEC (WM_APP + 0x4D)
 
-struct ExecSlot {
-    std::mutex mu;
-    std::string code;
-    std::string result;
+struct ExecJob {
+    std::function<std::string(lua_State*)> task;
     HANDLE ev = nullptr;
-    bool pending = false;
+    std::string result;
+    std::atomic<bool> cancelled{false};
+    ~ExecJob() {
+        if (ev) CloseHandle(ev);
+    }
 };
-static ExecSlot g_slot;
+static std::mutex g_jobs_mu;
+static std::deque<std::shared_ptr<ExecJob>> g_jobs;
+static std::mutex g_exec_mu;  // serializes callers (one UI-marshalled task at a time)
 static HWND g_hwnd = nullptr;
 static WNDPROC g_orig_proc = nullptr;
 
+static const char* TIMEOUT_JSON = "{\"ok\":false,\"stage\":\"timeout\",\"error\":\"main thread did not process the request in time\"}";
+static const char* POSTFAIL_JSON = "{\"ok\":false,\"stage\":\"post\",\"error\":\"PostMessage to game window failed\"}";
+
+static std::atomic<DWORD> g_pump_tid{0};
+
 static void pump_requests() {
-    std::string code;
-    {
-        std::lock_guard<std::mutex> lk(g_slot.mu);
-        if (!g_slot.pending) return;
-        g_slot.pending = false;
-        code = g_slot.code;
+    DWORD self = GetCurrentThreadId();
+    if (g_pump_tid.load() == self) {
+        // Re-entered from inside a running Lua task (e.g. the game pumped messages): defer.
+        if (g_hwnd) PostMessageW(g_hwnd, MW_WM_EXEC, 1, 0);
+        return;
     }
-    lua_State* L = g_L.load();
-    std::string out;
-    if (!L) out = "{\"ok\":false,\"stage\":\"state\",\"error\":\"no lua state captured yet\"}";
-    else run_lua(L, code, out);
-    {
-        std::lock_guard<std::mutex> lk(g_slot.mu);
-        g_slot.result = out;
+    g_pump_tid.store(self);
+    for (;;) {
+        std::shared_ptr<ExecJob> job;
+        {
+            std::lock_guard<std::mutex> lk(g_jobs_mu);
+            if (g_jobs.empty()) break;
+            job = g_jobs.front();
+            g_jobs.pop_front();
+        }
+        if (!job || job->cancelled.load()) continue;
+        lua_State* L = g_L.load();
+        std::string out;
+        if (job->task) out = job->task(L);
+        else out = make_error_json("internal", "empty task");
+        job->result = out;
+        if (!job->cancelled.load() && job->ev) SetEvent(job->ev);
     }
-    if (g_slot.ev) SetEvent(g_slot.ev);
+    g_pump_tid.store(0);
 }
 
 static LRESULT CALLBACK wndproc_hook(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -426,14 +925,9 @@ static BOOL CALLBACK enum_windows_cb(HWND h, LPARAM lp) {
     DWORD tid = GetWindowThreadProcessId(h, &pid);
     if (pid != ctx->pid) return TRUE;
     if (!IsWindowVisible(h)) return TRUE;
-    wchar_t cls[128] = {0};
-    GetClassNameW(h, cls, 128);
     RECT r;
     GetWindowRect(h, &r);
     long long area = (long long)(r.right - r.left) * (long long)(r.bottom - r.top);
-    wchar_t title[128] = {0};
-    GetWindowTextW(h, title, 128);
-    logf("window hwnd=%p tid=%lu class=%ls title=%ls area=%lld", (void*)h, (unsigned long)tid, cls, title, area);
     if (area > 200 * 200) g_win_infos.push_back({h, area, tid});
     return TRUE;
 }
@@ -455,59 +949,180 @@ static void setup_window_hook() {
     }
 }
 
-static std::string exec_lua(const std::string& code, int timeout_ms) {
-    lua_State* L = g_L.load();
-    if (!L) return "{\"ok\":false,\"stage\":\"state\",\"error\":\"no lua state captured yet\"}";
-    if (g_hwnd && g_orig_proc && g_slot.ev) {
+static std::string exec_on_ui(const std::function<std::string(lua_State*)>& task, int timeout_ms) {
+    std::lock_guard<std::mutex> lk(g_exec_mu);
+    if (g_hwnd && g_orig_proc) {
+        auto job = std::make_shared<ExecJob>();
+        job->task = task;
+        job->ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         {
-            std::lock_guard<std::mutex> lk(g_slot.mu);
-            if (g_slot.pending) return "{\"ok\":false,\"stage\":\"busy\",\"error\":\"another request is pending\"}";
-            g_slot.pending = true;
-            g_slot.code = code;
-            g_slot.result.clear();
-            ResetEvent(g_slot.ev);
+            std::lock_guard<std::mutex> jl(g_jobs_mu);
+            g_jobs.push_back(job);
         }
         if (PostMessageW(g_hwnd, MW_WM_EXEC, 0, 0)) {
-            DWORD w = WaitForSingleObject(g_slot.ev, (DWORD)(timeout_ms > 0 ? timeout_ms : 5000));
-            if (w == WAIT_OBJECT_0) {
-                std::lock_guard<std::mutex> lk(g_slot.mu);
-                return g_slot.result;
-            }
-            // timeout: cancel pending if it did not start yet
-            std::lock_guard<std::mutex> lk(g_slot.mu);
-            g_slot.pending = false;
-            return "{\"ok\":false,\"stage\":\"timeout\",\"error\":\"main thread did not process the request in time\"}";
+            DWORD w = WaitForSingleObject(job->ev, (DWORD)(timeout_ms > 0 ? timeout_ms : 5000));
+            if (w == WAIT_OBJECT_0) return job->result;
+            job->cancelled.store(true);
+            return TIMEOUT_JSON;
         }
-        {
-            std::lock_guard<std::mutex> lk(g_slot.mu);
-            g_slot.pending = false;
+        job->cancelled.store(true);
+        return POSTFAIL_JSON;
+    }
+    // fallback: direct call from this thread (only when no window/message pump is available)
+    return task(g_L.load());
+}
+
+static ExecOutcome exec_lua(const std::string& code, const std::string& session, int timeout_ms) {
+    if (!g_L.load()) {
+        ExecOutcome oc;
+        oc.json = make_error_json("state", "no lua state captured yet");
+        oc.summary = "no lua state captured";
+        return oc;
+    }
+    auto holder = std::make_shared<ExecOutcome>();
+    std::string res = exec_on_ui([code, session, timeout_ms, holder](lua_State* L) -> std::string {
+        *holder = run_lua_ex(L, code, session, timeout_ms);
+        return holder->json;
+    }, timeout_ms + 2500);
+    if (holder->json == res) return *holder;
+    ExecOutcome oc;
+    oc.ok = false;
+    oc.json = res;
+    oc.summary = (res == TIMEOUT_JSON) ? "ui thread wait timeout" : "exec failed";
+    return oc;
+}
+
+// ---------------------------------------------------------------- lua API reflection
+struct ApiItem {
+    std::string path;
+    std::string type;
+};
+
+static void enum_table(lua_State* L, int abs_idx, const std::string& base, const std::string& prefix, int depth,
+                       int limit, std::vector<ApiItem>& out, bool& truncated, std::vector<const void*>& seen) {
+    int frame_top = p_lua_gettop(L);
+    std::vector<std::pair<std::string, int>> keys;
+    p_lua_pushnil(L);
+    while (p_lua_next(L, abs_idx) != 0) {
+        int kt = p_lua_type(L, -2);
+        std::string kn;
+        if (kt == LUA_TSTRING) {
+            size_t l = 0;
+            const char* s = p_lua_tolstring(L, -2, &l);
+            kn.assign(s ? s : "", l);
+        } else if (kt == LUA_TNUMBER) {
+            char kb[48];
+            double d = (double)p_lua_tonumber(L, -2);
+            snprintf(kb, sizeof(kb), "%lld", (long long)d);
+            kn = kb;
+        }
+        if (!kn.empty() && kn[0] != '_') keys.emplace_back(kn, p_lua_type(L, -1));
+        p_lua_settop(L, -2);  // pop value, keep key
+    }
+    p_lua_settop(L, frame_top);
+    std::sort(keys.begin(), keys.end(), [](const std::pair<std::string, int>& a, const std::pair<std::string, int>& b) {
+        return a.first < b.first;
+    });
+    for (const auto& kv : keys) {
+        std::string full = base.empty() ? kv.first : base + "." + kv.first;
+        bool matches = prefix.empty() || full.compare(0, prefix.size(), prefix) == 0;
+        // A table on the path to the prefix (e.g. "string" for prefix "string.") must still be
+        // expanded so its matching children can be reported.
+        bool ancestor = !prefix.empty() && prefix.size() > full.size() && prefix.compare(0, full.size(), full) == 0
+                        && prefix[full.size()] == '.';
+        if (matches) {
+            if ((int)out.size() >= limit) { truncated = true; return; }
+            const char* tn = p_lua_typename(L, kv.second);
+            out.push_back({full, tn ? tn : "value"});
+        }
+        if (!matches && !ancestor) continue;
+        if (depth > 0 && kv.second == LUA_TTABLE) {
+            p_lua_getfield(L, abs_idx, kv.first.c_str());
+            if (p_lua_type(L, -1) == LUA_TTABLE) {
+                const void* ptr = p_lua_topointer ? p_lua_topointer(L, -1) : nullptr;
+                bool in_seen = false;
+                for (const void* s : seen) if (s == ptr) { in_seen = true; break; }
+                if (!in_seen) {
+                    seen.push_back(ptr);
+                    int child_idx = p_lua_gettop(L);
+                    enum_table(L, child_idx, full, prefix, depth - 1, limit, out, truncated, seen);
+                    seen.pop_back();
+                }
+            }
+            p_lua_settop(L, frame_top);
         }
     }
-    // fallback: direct call from this thread (documented as risky)
-    static std::mutex direct_mu;
-    std::lock_guard<std::mutex> lk(direct_mu);
+}
+
+static bool valid_api_path(const std::string& p, std::vector<std::string>& segs) {
+    segs.clear();
+    if (p.empty() || p.size() > 128) return false;
+    size_t pos = 0;
+    while (pos <= p.size()) {
+        size_t dot = p.find('.', pos);
+        std::string s = p.substr(pos, dot == std::string::npos ? std::string::npos : dot - pos);
+        if (s.empty() || s.size() > 64) return false;
+        for (char c : s) {
+            if (!(isalnum((unsigned char)c) || c == '_')) return false;
+        }
+        segs.push_back(s);
+        if (dot == std::string::npos) break;
+        pos = dot + 1;
+    }
+    return !segs.empty();
+}
+
+static std::string join_dot(const std::vector<std::string>& segs) {
     std::string out;
-    run_lua(g_L.load(), code, out);
+    for (size_t i = 0; i < segs.size(); ++i) {
+        if (i) out += ".";
+        out += segs[i];
+    }
     return out;
+}
+
+static std::string api_enum(lua_State* L, const std::vector<std::string>& segs, const std::string& base,
+                            const std::string& prefix, int depth, int limit) {
+    if (!L) return make_error_json("state", "no lua state captured yet");
+    if (!p_lua_getfield || !p_lua_rawget || !p_lua_pushstring) return make_error_json("api", "lua reflection api unavailable");
+    int top = p_lua_gettop(L);
+    p_lua_pushstring(L, segs[0].c_str());
+    p_lua_rawget(L, LUA_GLOBALSINDEX);
+    for (size_t i = 1; i < segs.size(); ++i) {
+        if (p_lua_type(L, -1) != LUA_TTABLE) break;
+        p_lua_pushstring(L, segs[i].c_str());
+        p_lua_rawget(L, -2);
+        if (p_lua_type(L, -1) != LUA_TTABLE) break;
+        p_lua_remove(L, -2);
+    }
+    if (p_lua_type(L, -1) != LUA_TTABLE) {
+        p_lua_settop(L, top);
+        return make_error_json("api", "not a table: " + base);
+    }
+    std::vector<ApiItem> out;
+    bool truncated = false;
+    std::vector<const void*> seen;
+    if (p_lua_topointer) seen.push_back(p_lua_topointer(L, -1));
+    int base_idx = p_lua_gettop(L);
+    enum_table(L, base_idx, base, prefix, depth, limit, out, truncated, seen);
+    p_lua_settop(L, top);
+
+    std::string disp = base.empty() ? std::string("_G") : base;
+    std::string json = "{\"ok\":true,\"path\":\"" + json_escape(disp) + "\",\"count\":" + std::to_string(out.size());
+    json += ",\"truncated\":";
+    json += truncated ? "true" : "false";
+    json += ",\"items\":[";
+    for (size_t i = 0; i < out.size(); ++i) {
+        if (i) json += ",";
+        json += "{\"path\":\"" + json_escape(out[i].path) + "\",\"type\":\"" + json_escape(out[i].type) + "\"}";
+    }
+    json += "]}";
+    return json;
 }
 
 // ---------------------------------------------------------------- http server
 static uint16_t g_port = 7801;
 static std::string g_token;
-
-static std::string http_read_body(SOCKET s, const std::string& headers, size_t content_len) {
-    std::string body;
-    if (content_len > 0) {
-        body.reserve(content_len);
-        while (body.size() < content_len) {
-            char buf[8192];
-            int n = recv(s, buf, (int)((content_len - body.size()) > sizeof(buf) ? sizeof(buf) : (content_len - body.size())), 0);
-            if (n <= 0) break;
-            body.append(buf, n);
-        }
-    }
-    return body;
-}
 
 static void send_all(SOCKET s, const char* data, size_t len) {
     while (len > 0) {
@@ -554,6 +1169,362 @@ static std::string list_modules_json() {
     return out;
 }
 
+static std::string capabilities_json() {
+    bool sessions = p_lua_setfenv && p_lua_getfield && p_lua_setfield && p_lua_createtable && p_lua_setmetatable && p_lua_remove && p_lua_pushvalue;
+    bool timeout_guard = p_lua_sethook && p_lua_gethook && p_lua_pushstring && p_lua_error;
+    bool reflect = p_lua_rawget && p_lua_getfield && p_lua_topointer;
+    std::string s = "{\"ok\":true,\"name\":\"mw_bridge\",\"version\":\"";
+    s += BRIDGE_VERSION;
+    s += "\",\"protocol\":2,\"pid\":";
+    s += std::to_string((unsigned long)GetCurrentProcessId());
+    s += ",\"port\":";
+    s += std::to_string((unsigned)g_port);
+    s += ",\"features\":{\"sessions\":";
+    s += sessions ? "true" : "false";
+    s += ",\"batch\":true,\"api_reflect\":";
+    s += reflect ? "true" : "false";
+    s += ",\"logs\":true,\"lua_timeout\":";
+    s += timeout_guard ? "true" : "false";
+    s += ",\"stdio\":false}";
+    s += ",\"limits\":{\"log_events\":" + std::to_string((int)MAX_EVENT_RING);
+    s += ",\"batch_items\":32,\"lua_timeout_ms_max\":120000,\"lua_result_depth\":4,\"lua_result_items_per_table\":80}";
+    s += ",\"endpoints\":[";
+    s += "{\"method\":\"GET\",\"path\":\"/health\",\"desc\":\"service status, counters and features\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/state\",\"desc\":\"lua_State capture status\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/modules\",\"desc\":\"loaded modules of the game process\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/capabilities\",\"desc\":\"this self-description\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/logs\",\"desc\":\"query operation log ring: since, limit, level, event\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/api\",\"desc\":\"reflect lua globals/tables: path, prefix, depth, limit\"},";
+    s += "{\"method\":\"POST\",\"path\":\"/lua\",\"desc\":\"run lua: {code, session?, timeout_ms?} -> {ok, count, results}\"},";
+    s += "{\"method\":\"POST\",\"path\":\"/batch\",\"desc\":\"run many snippets in one round trip: {items:[{code,label?,session?}]}\"},";
+    s += "{\"method\":\"POST\",\"path\":\"/session/reset\",\"desc\":\"drop session environments: {session} or {all:true}\"},";
+    s += "{\"method\":\"POST\",\"path\":\"/log\",\"desc\":\"append an agent log entry: {level, event, msg, detail}\"},";
+    s += "{\"method\":\"POST\",\"path\":\"/logs/clear\",\"desc\":\"clear the in-memory operation log ring\"}";
+    s += "]}";
+    return s;
+}
+
+static std::string health_json() {
+    bool sessions = p_lua_setfenv && p_lua_getfield && p_lua_setfield && p_lua_createtable && p_lua_setmetatable && p_lua_remove && p_lua_pushvalue;
+    bool timeout_guard = p_lua_sethook && p_lua_gethook && p_lua_pushstring && p_lua_error;
+    std::string s = "{\"ok\":true,\"version\":\"";
+    s += BRIDGE_VERSION;
+    s += "\",\"protocol\":2,\"pid\":";
+    s += std::to_string((unsigned long)GetCurrentProcessId());
+    s += ",\"port\":" + std::to_string((unsigned)g_port);
+    s += ",\"lua_state\":";
+    s += g_L.load() ? "true" : "false";
+    s += ",\"lua_calls\":" + std::to_string((long)g_lua_calls);
+    s += ",\"lua_errors\":" + std::to_string((long)g_lua_errors);
+    s += ",\"requests\":" + std::to_string((long)g_req_count);
+    char b[128];
+    snprintf(b, sizeof(b), ",\"hwnd\":\"0x%llx\",\"uptime_ms\":%llu", (unsigned long long)(uintptr_t)g_hwnd,
+             (unsigned long long)(GetTickCount64() - g_started_ms));
+    s += b;
+    s += ",\"log_seq\":";
+    {
+        std::lock_guard<std::mutex> lk(g_evt_mu);
+        s += std::to_string(g_evt_seq);
+    }
+    s += ",\"token_required\":";
+    s += g_token.empty() ? "false" : "true";
+    s += ",\"features\":{\"sessions\":";
+    s += sessions ? "true" : "false";
+    s += ",\"batch\":true,\"api_reflect\":true,\"logs\":true,\"lua_timeout\":";
+    s += timeout_guard ? "true" : "false";
+    s += "}}";
+    return s;
+}
+
+static std::string state_json() {
+    char b[256];
+    snprintf(b, sizeof(b), "{\"ok\":true,\"lua_state\":%s,\"captures\":%d,\"lua_calls\":%ld,\"hwnd\":\"0x%llx\",\"log_seq\":%lld}",
+             g_L.load() ? "true" : "false", g_capture_count.load(), (long)g_lua_calls,
+             (unsigned long long)(uintptr_t)g_hwnd, g_evt_seq);
+    return b;
+}
+
+static std::map<std::string, std::string> parse_query(const std::string& qs) {
+    std::map<std::string, std::string> out;
+    size_t pos = 0;
+    while (pos < qs.size()) {
+        size_t amp = qs.find('&', pos);
+        std::string part = qs.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
+        size_t eq = part.find('=');
+        std::string k = eq == std::string::npos ? part : part.substr(0, eq);
+        std::string v = eq == std::string::npos ? "" : part.substr(eq + 1);
+        // url-decode
+        std::string dv;
+        for (size_t i = 0; i < v.size(); ++i) {
+            char c = v[i];
+            if (c == '+') dv += ' ';
+            else if (c == '%' && i + 2 < v.size() && isxdigit((unsigned char)v[i + 1]) && isxdigit((unsigned char)v[i + 2])) {
+                char hx[3] = {v[i + 1], v[i + 2], 0};
+                dv += (char)strtol(hx, nullptr, 16);
+                i += 2;
+            } else dv += c;
+        }
+        if (!k.empty()) out[k] = dv;
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+    return out;
+}
+
+static int query_int(const std::map<std::string, std::string>& q, const char* k, int def) {
+    auto it = q.find(k);
+    if (it == q.end() || it->second.empty()) return def;
+    return atoi(it->second.c_str());
+}
+
+static std::string query_str(const std::map<std::string, std::string>& q, const char* k, const std::string& def = "") {
+    auto it = q.find(k);
+    return it == q.end() ? def : it->second;
+}
+
+static void handle_logs(const std::map<std::string, std::string>& q, std::string& out) {
+    long long since = 0;
+    auto si = q.find("since");
+    if (si != q.end() && !si->second.empty()) since = atoll(si->second.c_str());
+    if (since < 0) since = 0;
+    int limit = clamp_int(query_int(q, "limit", 100), 1, 500);
+    std::string level = query_str(q, "level");
+    std::string event = query_str(q, "event");
+    int min_lvl = LVL_DEBUG;
+    if (level == "warn") min_lvl = LVL_WARN;
+    else if (level == "error") min_lvl = LVL_ERROR;
+    else if (level == "debug") min_lvl = LVL_DEBUG;
+
+    std::vector<LogEntry> picked;
+    long long next_seq = 0;
+    long long oldest = 0;
+    bool truncated = false;
+    {
+        std::lock_guard<std::mutex> lk(g_evt_mu);
+        next_seq = g_evt_seq;
+        if (!g_evt.empty()) oldest = g_evt.front().seq;
+        if (!g_evt.empty() && since > 0 && since < oldest - 1) truncated = true;
+        for (const auto& e : g_evt) {
+            if (e.seq <= since) continue;
+            if (e.level < min_lvl) continue;
+            if (!event.empty() && e.event != event) continue;
+            if ((int)picked.size() >= limit) { truncated = true; break; }
+            picked.push_back(e);
+        }
+    }
+    std::string s = "{\"ok\":true,\"next\":" + std::to_string(next_seq) + ",\"oldest\":" + std::to_string(oldest);
+    s += ",\"count\":" + std::to_string(picked.size()) + ",\"truncated\":";
+    s += truncated ? "true" : "false";
+    s += ",\"logs\":[";
+    for (size_t i = 0; i < picked.size(); ++i) {
+        if (i) s += ",";
+        s += log_entry_json(picked[i]);
+    }
+    s += "]}";
+    out = s;
+}
+
+static void handle_lua(const std::string& body, std::string& out, int& status) {
+    JVal j;
+    if (!parse_json(body, j) || j.type != JVal::OBJ) {
+        status = 400;
+        out = make_error_json("request", "invalid json body");
+        return;
+    }
+    std::string code = j.s("code");
+    if (code.empty()) {
+        status = 400;
+        out = make_error_json("request", "missing code string");
+        return;
+    }
+    if (code.size() > 512 * 1024) {
+        status = 400;
+        out = make_error_json("request", "code too large (max 512KB)");
+        return;
+    }
+    std::string session = j.s("session");
+    int timeout_ms = clamp_int(j.i("timeout_ms", 5000), 200, 120000);
+    unsigned long long t0 = GetTickCount64();
+    ExecOutcome oc = exec_lua(code, session, timeout_ms);
+    double el = (double)(GetTickCount64() - t0);
+    record_event(oc.ok ? LVL_INFO : LVL_ERROR, "lua", oc.summary, code_digest(code), el);
+    out = oc.json;
+}
+
+static void handle_batch(const std::string& body, std::string& out, int& status) {
+    JVal j;
+    if (!parse_json(body, j) || j.type != JVal::OBJ) {
+        status = 400;
+        out = make_error_json("request", "invalid json body");
+        return;
+    }
+    const JVal* items = j.get("items");
+    if (!items || items->type != JVal::ARR || items->arr.empty()) {
+        status = 400;
+        out = make_error_json("request", "items must be a non-empty array");
+        return;
+    }
+    if (items->arr.size() > 32) {
+        status = 400;
+        out = make_error_json("request", "too many items (max 32)");
+        return;
+    }
+    std::string default_session = j.s("session");
+    int default_timeout = clamp_int(j.i("timeout_ms", 5000), 200, 60000);
+    struct Item {
+        std::string code;
+        std::string session;
+        std::string label;
+        int timeout_ms;
+    };
+    std::vector<Item> list;
+    for (const auto& it : items->arr) {
+        Item x;
+        x.timeout_ms = default_timeout;
+        if (it.type == JVal::STR) {
+            x.code = it.str;
+        } else if (it.type == JVal::OBJ) {
+            x.code = it.s("code");
+            x.session = it.s("session");
+            x.label = it.s("label");
+            x.timeout_ms = clamp_int(it.i("timeout_ms", default_timeout), 200, 60000);
+        } else {
+            continue;
+        }
+        if (x.session.empty()) x.session = default_session;
+        if (x.code.empty()) continue;
+        list.push_back(x);
+    }
+    if (list.empty()) {
+        status = 400;
+        out = make_error_json("request", "no runnable items");
+        return;
+    }
+    std::string res = exec_on_ui([list](lua_State* L) -> std::string {
+        if (!L) return make_error_json("state", "no lua state captured yet");
+        std::string body_out = ",\"count\":" + std::to_string(list.size()) + ",\"results\":[";
+        bool all_ok = true;
+        for (size_t i = 0; i < list.size(); ++i) {
+            unsigned long long t0 = GetTickCount64();
+            ExecOutcome oc = run_lua_ex(L, list[i].code, list[i].session, list[i].timeout_ms);
+            double el = (double)(GetTickCount64() - t0);
+            record_event(oc.ok ? LVL_INFO : LVL_ERROR, "lua", oc.summary + " (batch)",
+                         (list[i].label.empty() ? "" : ("[" + list[i].label + "] ")) + code_digest(list[i].code), el);
+            if (!oc.ok) all_ok = false;
+            if (i) body_out += ",";
+            body_out += "{";
+            if (!list[i].label.empty()) body_out += "\"label\":\"" + json_escape(list[i].label) + "\",";
+            if (oc.json.size() >= 2 && oc.json.front() == '{' && oc.json.back() == '}') {
+                body_out += oc.json.substr(1, oc.json.size() - 2);
+            } else {
+                body_out += "\"ok\":false,\"error\":\"bad exec result\"";
+            }
+            body_out += ",\"elapsed_ms\":" + num2(el);
+            body_out += "}";
+        }
+        body_out += "]";
+        return std::string("{\"ok\":") + (all_ok ? "true" : "false") + body_out + "}";
+    }, default_timeout * (int)list.size() + 3000);
+    out = res;
+}
+
+static void handle_session_reset(const std::string& body, std::string& out, int& status) {
+    JVal j;
+    if (!parse_json(body, j) || j.type != JVal::OBJ) {
+        status = 400;
+        out = make_error_json("request", "invalid json body");
+        return;
+    }
+    std::string name = j.s("session");
+    bool all = j.flag("all", false);
+    if (!all && name.empty()) {
+        status = 400;
+        out = make_error_json("request", "provide session name or all=true");
+        return;
+    }
+    if (!all && !valid_session_name(name)) {
+        status = 400;
+        out = make_error_json("request", "invalid session name");
+        return;
+    }
+    std::string res = exec_on_ui([name, all](lua_State* L) -> std::string {
+        if (!L) return make_error_json("state", "no lua state captured yet");
+        if (!p_lua_getfield || !p_lua_setfield || !p_lua_createtable || !p_lua_pushstring || !p_lua_pushnil) {
+            return make_error_json("session", "lua session api not available");
+        }
+        int top = p_lua_gettop(L);
+        p_lua_getfield(L, LUA_REGISTRYINDEX, "__MW_SESSIONS");  // at top+1
+        if (p_lua_type(L, -1) != LUA_TTABLE) {
+            p_lua_settop(L, top);
+            return "{\"ok\":true,\"cleared\":false,\"note\":\"no sessions exist\"}";
+        }
+        int sess_idx = top + 1;  // absolute
+        bool cleared = false;
+        if (all) {
+            p_lua_settop(L, top);
+            p_lua_createtable(L, 0, 4);
+            p_lua_pushvalue(L, -1);
+            p_lua_setfield(L, LUA_REGISTRYINDEX, "__MW_SESSIONS");
+            cleared = true;
+        } else if (p_lua_settable) {
+            p_lua_getfield(L, sess_idx, name.c_str());
+            cleared = p_lua_type(L, -1) == LUA_TTABLE;
+            p_lua_settop(L, sess_idx);                    // pop value, keep sessions
+            if (cleared) {
+                p_lua_pushstring(L, name.c_str());        // key
+                p_lua_pushnil(L);                         // value
+                p_lua_settable(L, sess_idx);              // sessions[name] = nil
+            }
+        }
+        p_lua_settop(L, top);
+        return std::string("{\"ok\":true,\"cleared\":") + (cleared ? "true" : "false") + "}";
+    }, 3000);
+    out = res;
+}
+
+static void handle_log_post(const std::string& body, std::string& out, int& status) {
+    JVal j;
+    if (!parse_json(body, j) || j.type != JVal::OBJ) {
+        status = 400;
+        out = make_error_json("request", "invalid json body");
+        return;
+    }
+    std::string lvl = j.s("level", "info");
+    int l = lvl == "error" ? LVL_ERROR : lvl == "warn" ? LVL_WARN : lvl == "debug" ? LVL_DEBUG : LVL_INFO;
+    std::string ev = j.s("event", "note");
+    std::string msg = j.s("msg");
+    std::string det = j.s("detail");
+    if (ev.empty()) ev = "note";
+    if (ev.size() > 64) ev.resize(64);
+    if (msg.size() > 4000) msg.resize(4000);
+    if (det.size() > 8000) det.resize(8000);
+    long long seq = record_event(l, ev, msg, det);
+    out = "{\"ok\":true,\"seq\":" + std::to_string(seq) + "}";
+}
+
+static void handle_api(const std::map<std::string, std::string>& q, std::string& out, int& status) {
+    std::string path = query_str(q, "path", "_G");
+    std::string prefix = query_str(q, "prefix");
+    int depth = clamp_int(query_int(q, "depth", 1), 0, 3);
+    int limit = clamp_int(query_int(q, "limit", 200), 1, 1000);
+    std::vector<std::string> segs;
+    if (!valid_api_path(path, segs)) {
+        status = 400;
+        out = make_error_json("request", "invalid path (use dotted identifiers like _G or World)");
+        return;
+    }
+    std::string raw_base = join_dot(segs);
+    // _G itself is the root: report members as "print", "World", ... instead of "_G.print".
+    std::string base = (raw_base == "_G") ? std::string() : raw_base;
+    unsigned long long t0 = GetTickCount64();
+    std::string res = exec_on_ui([segs, base, prefix, depth, limit](lua_State* L) -> std::string {
+        return api_enum(L, segs, base, prefix, depth, limit);
+    }, 4000);
+    record_event(LVL_INFO, "api", "path=" + raw_base + " depth=" + std::to_string(depth) + " prefix=" + prefix, "",
+                 (double)(GetTickCount64() - t0));
+    out = res;
+}
+
 static void handle_client(SOCKET s) {
     std::string raw;
     char buf[8192];
@@ -565,26 +1536,32 @@ static void handle_client(SOCKET s) {
         header_end = raw.find("\r\n\r\n");
         if (header_end != std::string::npos) break;
     }
-    if (header_end == std::string::npos) { send_json(s, "{\"ok\":false,\"error\":\"bad request\"}", 400); return; }
+    if (header_end == std::string::npos) {
+        send_json(s, "{\"ok\":false,\"error\":\"bad request\"}", 400);
+        return;
+    }
     std::string head = raw.substr(0, header_end);
-    std::string body_so_far = raw.substr(header_end + 4);
+    std::string body = raw.substr(header_end + 4);
 
-    // request line
     size_t eol = head.find("\r\n");
     std::string reqline = head.substr(0, eol == std::string::npos ? head.size() : eol);
-    std::string method, path;
+    std::string method, target;
     {
         size_t sp1 = reqline.find(' ');
         size_t sp2 = reqline.find(' ', sp1 == std::string::npos ? 0 : sp1 + 1);
         if (sp1 != std::string::npos) {
             method = reqline.substr(0, sp1);
-            path = reqline.substr(sp1 + 1, sp2 == std::string::npos ? std::string::npos : sp2 - sp1 - 1);
+            target = reqline.substr(sp1 + 1, sp2 == std::string::npos ? std::string::npos : sp2 - sp1 - 1);
         }
     }
-    size_t q = path.find('?');
-    if (q != std::string::npos) path = path.substr(0, q);
+    std::string path = target, qs;
+    size_t q = target.find('?');
+    if (q != std::string::npos) {
+        path = target.substr(0, q);
+        qs = target.substr(q + 1);
+    }
+    std::map<std::string, std::string> query = parse_query(qs);
 
-    // headers
     std::string token_hdr;
     size_t content_len = 0;
     size_t pos = (eol == std::string::npos) ? head.size() : eol + 2;
@@ -603,64 +1580,73 @@ static void handle_client(SOCKET s) {
         if (next == std::string::npos) break;
         pos = next + 2;
     }
-    std::string body = body_so_far;
     if (content_len > body.size()) {
-        std::string more = http_read_body(s, head, content_len - body.size());
-        body += more;
+        size_t need = content_len - body.size();
+        body.reserve(content_len);
+        while (body.size() < content_len) {
+            int n = recv(s, buf, (int)(need > sizeof(buf) ? sizeof(buf) : need), 0);
+            if (n <= 0) break;
+            body.append(buf, n);
+            need -= (size_t)n;
+        }
     }
-    if (!g_token.empty() && token_hdr != g_token) {
-        send_json(s, "{\"ok\":false,\"error\":\"unauthorized\"}", 401);
-        return;
-    }
+    g_req_count++;
 
-    if (method == "GET" && path == "/health") {
-        char b[512];
-        snprintf(b, sizeof(b),
-                 "{\"ok\":true,\"pid\":%lu,\"port\":%u,\"lua_state\":%s,\"lua_calls\":%ld,"
-                 "\"hwnd\":\"0x%llx\",\"uptime_ms\":%llu,\"token_required\":%s}",
-                 (unsigned long)GetCurrentProcessId(), (unsigned)g_port,
-                 g_L.load() ? "true" : "false", (long)g_lua_calls,
-                 (unsigned long long)(uintptr_t)g_hwnd,
-                 (unsigned long long)(GetTickCount64() - g_started_ms),
-                 g_token.empty() ? "false" : "true");
-        send_json(s, b);
-        return;
-    }
-    if (method == "GET" && path == "/modules") { send_json(s, list_modules_json()); return; }
-    if (method == "GET" && path == "/state") {
-        char b[256];
-        snprintf(b, sizeof(b), "{\"ok\":true,\"lua_state\":%s,\"captures\":%d,\"lua_calls\":%ld,\"hwnd\":\"0x%llx\"}",
-                 g_L.load() ? "true" : "false", g_capture_count.load(), (long)g_lua_calls,
-                 (unsigned long long)(uintptr_t)g_hwnd);
-        send_json(s, b);
-        return;
-    }
-    if (method == "POST" && path == "/lua") {
-        std::string code;
-        if (!json_extract_string(body, "code", code)) {
-            send_json(s, "{\"ok\":false,\"stage\":\"request\",\"error\":\"missing code string\"}", 400);
-            return;
+    std::string out;
+    int status = 200;
+    if (!g_token.empty() && token_hdr != g_token) {
+        status = 401;
+        out = "{\"ok\":false,\"error\":\"unauthorized\"}";
+    } else if (method == "GET" && path == "/health") {
+        out = health_json();
+    } else if (method == "GET" && path == "/state") {
+        out = state_json();
+    } else if (method == "GET" && path == "/modules") {
+        out = list_modules_json();
+    } else if (method == "GET" && path == "/capabilities") {
+        out = capabilities_json();
+    } else if (method == "GET" && path == "/logs") {
+        handle_logs(query, out);
+    } else if (method == "GET" && path == "/api") {
+        handle_api(query, out, status);
+    } else if (method == "POST" && path == "/lua") {
+        handle_lua(body, out, status);
+    } else if (method == "POST" && path == "/batch") {
+        handle_batch(body, out, status);
+    } else if (method == "POST" && path == "/log") {
+        handle_log_post(body, out, status);
+    } else if (method == "POST" && path == "/session/reset") {
+        handle_session_reset(body, out, status);
+    } else if (method == "POST" && path == "/logs/clear") {
+        {
+            std::lock_guard<std::mutex> lk(g_evt_mu);
+            g_evt.clear();
+            g_evt_seq = 0;
         }
-        int timeout_ms = 5000;
-        size_t tp = body.find("\"timeout_ms\"");
-        if (tp != std::string::npos) {
-            size_t c = body.find(':', tp);
-            if (c != std::string::npos) timeout_ms = atoi(body.c_str() + c + 1);
-        }
-        if (timeout_ms < 200) timeout_ms = 200;
-        if (timeout_ms > 60000) timeout_ms = 60000;
-        std::string res = exec_lua(code, timeout_ms);
-        send_json(s, res);
-        return;
+        out = "{\"ok\":true}";
+        record_event(LVL_INFO, "logs", "log ring cleared by client");
+    } else {
+        status = 404;
+        out = "{\"ok\":false,\"error\":\"not found\"}";
     }
-    send_json(s, "{\"ok\":false,\"error\":\"not found\"}", 404);
+    send_json(s, out, status);
+}
+
+static DWORD WINAPI client_thread(LPVOID param) {
+    SOCKET c = (SOCKET)(uintptr_t)param;
+    DWORD tmo = 15000;
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tmo, sizeof(tmo));
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tmo, sizeof(tmo));
+    handle_client(c);
+    closesocket(c);
+    return 0;
 }
 
 static DWORD WINAPI server_thread(LPVOID) {
     WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { logf("WSAStartup failed"); return 0; }
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) { record_event(LVL_ERROR, "net", "WSAStartup failed"); return 0; }
     SOCKET srv = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (srv == INVALID_SOCKET) { logf("socket failed %d", WSAGetLastError()); WSACleanup(); return 0; }
+    if (srv == INVALID_SOCKET) { record_event(LVL_ERROR, "net", "socket failed"); WSACleanup(); return 0; }
     int opt = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
     sockaddr_in addr;
@@ -669,21 +1655,19 @@ static DWORD WINAPI server_thread(LPVOID) {
     addr.sin_port = htons(g_port);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (bind(srv, (sockaddr*)&addr, sizeof(addr)) != 0) {
-        logf("bind 127.0.0.1:%u failed %d", (unsigned)g_port, WSAGetLastError());
+        record_event(LVL_ERROR, "net", "bind 127.0.0.1 failed err=" + std::to_string((unsigned long)WSAGetLastError()) + " port=" + std::to_string((unsigned)g_port));
         closesocket(srv);
         WSACleanup();
         return 0;
     }
-    if (listen(srv, 16) != 0) { logf("listen failed %d", WSAGetLastError()); closesocket(srv); WSACleanup(); return 0; }
-    logf("http listening on 127.0.0.1:%u", (unsigned)g_port);
+    if (listen(srv, 32) != 0) { record_event(LVL_ERROR, "net", "listen failed"); closesocket(srv); WSACleanup(); return 0; }
+    record_event(LVL_INFO, "net", "http listening on 127.0.0.1:" + std::to_string((unsigned)g_port));
     for (;;) {
         SOCKET c = accept(srv, nullptr, nullptr);
         if (c == INVALID_SOCKET) { Sleep(10); continue; }
-        DWORD tmo = 15000;
-        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tmo, sizeof(tmo));
-        setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tmo, sizeof(tmo));
-        handle_client(c);
-        closesocket(c);
+        HANDLE th = CreateThread(nullptr, 0, client_thread, (LPVOID)(uintptr_t)c, 0, nullptr);
+        if (th) CloseHandle(th);
+        else { handle_client(c); closesocket(c); }
     }
     return 0;
 }
@@ -788,20 +1772,34 @@ static bool read_config() {
     return true;
 }
 
+// Retries hook installation while lua51.dll is not yet loaded or no lua_State has been captured,
+// so injection works without any external trigger (no 7800 dependency for state capture).
+static DWORD WINAPI watch_thread(LPVOID) {
+    for (int i = 0; i < 600; ++i) {
+        if (g_L.load()) return 0;
+        Sleep(500);
+        if (!g_L.load()) install_hooks();
+    }
+    if (!g_L.load()) record_event(LVL_WARN, "capture", "lua_State not captured after 5 minutes; game did not execute lua?");
+    return 0;
+}
+
 static DWORD WINAPI init_thread(LPVOID) {
     read_config();
     g_started_ms = GetTickCount64();
-    logf("mw_bridge loaded pid=%lu port=%u", (unsigned long)GetCurrentProcessId(), (unsigned)g_port);
-    g_slot.ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    record_event(LVL_INFO, "bridge", std::string("mw_bridge v") + BRIDGE_VERSION + " loaded pid=" + std::to_string((unsigned long)GetCurrentProcessId()) +
+                                   " port=" + std::to_string((unsigned)g_port));
     install_hooks();
     setup_window_hook();
+    if (!g_L.load()) {
+        HANDLE wt = CreateThread(nullptr, 0, watch_thread, nullptr, 0, nullptr);
+        if (wt) CloseHandle(wt);
+    }
     server_thread(nullptr);
     return 0;
 }
 
-// Exported for SetWindowsHookEx injection: if LoadLibraryW / LdrLoadDll are hooked by the
-// game's guard, the helper installs a WH_GETMESSAGE hook; Windows' own loader then maps this
-// DLL into the game process and calls this stub from the game's UI thread message pump.
+// Export for LoadLibrary fallback probes / Windows hook-based injection (kept for compatibility).
 extern "C" __declspec(dllexport) LRESULT CALLBACK MwBridgeHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
 }

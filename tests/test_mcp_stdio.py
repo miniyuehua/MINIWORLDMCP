@@ -17,6 +17,7 @@ REPO = Path(__file__).resolve().parent.parent
 async def _run_client_test(tmp_dir: Path):
     clean_env = dict(__import__("os").environ)
     clean_env["MW_BRIDGE_DIR"] = str(tmp_dir / "empty_bridge_dir")
+    clean_env["MW_RUNTIME_DIR"] = str(tmp_dir / "isolated_runtime")  # 与真实运行环境隔离（避免命中在线原生桥/7800）
     params = StdioServerParameters(
         command=sys.executable,
         args=[str(REPO / "server.py")],
@@ -46,6 +47,9 @@ async def _run_client_test(tmp_dir: Path):
                 "mw_7800_component", "mw_7800_property_set", "mw_7800_ui",
                 "mw_7800_blueprints", "mw_7800_script_set",
                 "mw_native_status", "mw_native_inject", "mw_native_modules", "mw_native_lua",
+                "mw_native_capabilities", "mw_native_session", "mw_native_batch",
+                "mw_native_logs", "mw_native_clear_logs", "mw_native_log_event", "mw_native_api",
+                "mw_mcp_audit_log", "mw_job_status",
             }
             missing = expected - names
             assert not missing, f"missing MCP tools: {missing}"
@@ -89,6 +93,11 @@ async def _run_client_test(tmp_dir: Path):
             # 4. 列出桌面窗口工具可用
             r4 = await session.call_tool("mw_ui_list_windows", {})
             assert not r4.isError
+
+            # 5. 可查询日志：MCP 侧审计日志离线可用（游戏侧日志由原生桥提供）
+            r5 = await session.call_tool("mw_mcp_audit_log", {"limit": 10})
+            assert not r5.isError
+            assert r5.structuredContent["ok"] is True and r5.structuredContent["count"] >= 1
             print("MCP stdio end-to-end test PASSED")
 
 
