@@ -129,7 +129,7 @@ HTTP 服务自带 **Bearer Token 鉴权 + Host 头白名单**；绑定非回环�
 ### 3.1 启动链与 UIPI 边界（实测）
 
 - 启动链：桌面外壳 → `MicroMiniNew.exe`（微端启动器）→ `iworldpc.exe`（携带登录 `baseinfo`）→ `MiniGameApp.exe`（`WinPlayer` 窗口，**自我提升为 High IL 管理员权限**）。
-- 自动拉起使用 `mw_game_launch`（默认 `force=False` 时已运行则不重复拉起；内部调用 `MicroMiniNew.exe`，不裸启缺登录参数的 `MiniGameApp.exe`）。
+- 自动拉起使用 `mw_game_launch`（默认 `force=False` 时已运行则不重复拉起；内部调用 `MicroMiniNew.exe`，不裸启缺登录参数的 `MiniGameApp.exe`——直启主程序会卡在「更新出错，请重新尝试（1225）」弹窗且 Lua 状态永不建立，2027-01-01 实测复现）。
 - **UIPI 硬限制**：普通权限进程对 High IL 游戏窗口的 `SetCursorPos` 会被拦截（`uipi_blocked=true`），但注入式原生桥的 FGUI `simulateClick` **完全在游戏内部派发点击，不受 UIPI 限制**（登录页 `btn_into_login`、大厅/编辑器按钮均已真机验证）。
 - 若窗口最小化：`launcher.restore_game_window` 依次尝试 Win32 恢复 → `Alt+Tab` 系统切换器恢复 → 提权小助手。
 

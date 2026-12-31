@@ -2115,7 +2115,7 @@ static bool rtti_build_locked(const char* module_hint) {
     g_rtti_ready = true;
     rtti_blob_close(blob);
     record_event(LVL_INFO, "rtti", "rtti index built: " + std::to_string(g_rtti_classes.size()) + " classes",
-                 g_rtti_module, g_rtti_elapsed_ms);
+                 "", g_rtti_elapsed_ms);
     return true;
 }
 
@@ -2128,8 +2128,9 @@ static std::string rtti_json(const std::string& name, const std::string& module)
                    "\",\"version\":\"" + BRIDGE_VERSION + "\"}";
     }
     if (name.empty()) {
-        std::string s = std::string("{\"ok\":true,\"version\":\"") + BRIDGE_VERSION + "\",\"module\":\"" +
-                        json_escape(g_rtti_module) + "\",\"image_base\":" + std::to_string(g_rtti_image_base) +
+        std::string s = std::string("{\"ok\":true,\"version\":\"") + BRIDGE_VERSION + "\",\"module\":" +
+                        path_json_utf8(g_rtti_module.c_str()) +
+                        ",\"image_base\":" + std::to_string(g_rtti_image_base) +
                         ",\"td_count\":" + std::to_string(g_rtti_td_count) +
                         ",\"col_count\":" + std::to_string(g_rtti_col_count) +
                         ",\"vtable_count\":" + std::to_string(g_rtti_vt_count) +
@@ -2154,7 +2155,7 @@ static std::string rtti_json(const std::string& name, const std::string& module)
         s += "{\"rva\":" + std::to_string(c.vts[i].rva) +
              ",\"funcs\":" + std::to_string(c.vts[i].funcs) + "}";
     }
-    s += "],\"module\":\"" + json_escape(g_rtti_module) + "\"}";
+    s += "],\"module\":" + path_json_utf8(g_rtti_module.c_str()) + "}";
     return s;
 }
 
