@@ -29,6 +29,14 @@ def _bat_encoding() -> str:
     return "mbcs" if sys.platform == "win32" else "utf-8"
 
 
+# File names follow the user-facing repo launcher names (tools/start_native_bridge_admin.bat).
+_FILE_STEMS = {"native_helper": "native_bridge"}
+
+
+def _stem(kind: str) -> str:
+    return _FILE_STEMS.get(kind, kind)
+
+
 def launcher_dir() -> Path:
     ensure_runtime_dirs()
     p = RUNTIME_DIR / "tools"
@@ -39,7 +47,7 @@ def launcher_dir() -> Path:
 def launcher_bat_path(kind: str) -> Path:
     if kind not in _LAUNCHERS:
         raise ValueError(f"未知启动器类型: {kind}")
-    return launcher_dir() / f"start_{kind}_admin.bat"
+    return launcher_dir() / f"start_{_stem(kind)}_admin.bat"
 
 
 def ensure_launcher_bat(kind: str, idle_timeout: int = 14400, max_seconds: int = 28800) -> Path:
@@ -73,7 +81,7 @@ def ensure_launcher_bat(kind: str, idle_timeout: int = 14400, max_seconds: int =
 
 def prefer_repo_launcher(kind: str) -> Path | None:
     """Repo checkout keeps user-facing copies under <repo>/tools; prefer them when present."""
-    tracked = REPO_ROOT / "tools" / f"start_{kind}_admin.bat"
+    tracked = REPO_ROOT / "tools" / f"start_{_stem(kind)}_admin.bat"
     return tracked if tracked.exists() else None
 
 

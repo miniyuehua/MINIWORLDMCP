@@ -116,3 +116,17 @@ def test_module_entrypoint_and_console_script_declared():
     pyproject = (REPO / "pyproject.toml").read_text(encoding="utf-8")
     assert 'minworld-mcp = "minworld_mcp.server:main"' in pyproject
     assert 'resources/*.lua' in pyproject and 'native/*.dll' in pyproject
+
+
+def test_launcher_bat_name_matches_repo_tools(tmp_path, monkeypatch):
+    repo_tools = Path(__file__).resolve().parent.parent / "tools"
+    repo_bat = repo_tools / "start_native_bridge_admin.bat"
+    assert repo_bat.exists()
+    monkeypatch.setattr(launchers, "RUNTIME_DIR", tmp_path / "rt")
+    monkeypatch.setattr(launchers, "REPO_ROOT", tmp_path / "somewhere")
+    p = launchers.ensure_launcher_bat("native_helper")
+    assert p.name == "start_native_bridge_admin.bat"  # generated copy matches the documented repo name
+    # In a repo checkout the tracked tools/ copy is preferred over generating a runtime duplicate
+    monkeypatch.setattr(launchers, "REPO_ROOT", repo_tools.parent)
+    assert launchers.prefer_repo_launcher("native_helper") == repo_bat
+    assert launchers.resolve_launcher_bat("native_helper") == repo_bat

@@ -21,7 +21,9 @@ anything other than loopback.
 from __future__ import annotations
 
 import json
+import os
 import socket
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -32,6 +34,20 @@ from .config import RUNTIME_DIR, ensure_runtime_dirs
 
 BRIDGE_CONFIG_PATH = RUNTIME_DIR / "native_bridge.json"
 HELPER_INFO_PATH = RUNTIME_DIR / "native_helper.json"
+
+# Auto-injection: when the bridge port is unreachable (game restarted / never injected) and the
+# elevated helper is alive, inject automatically. Failed attempts are throttled so hot paths
+# (every lua_run / gameplay op) never pay more than one fast health probe.
+AUTO_FAIL_COOLDOWN = 20.0      # seconds before retrying after an inject failure (e.g. game not running)
+AUTO_HELPER_BACKOFF = 45.0     # seconds before re-probing when the helper itself is offline
+AUTO_STATE_WAIT = 1.5          # seconds to wait for lua_State capture when the port is already up
+
+_AUTO_LOCK = threading.Lock()
+_AUTO_STATE: dict[str, Any] = {
+    "last_attempt": 0.0, "cooldown": 0.0, "last_ok": False, "last_reason": "",
+    "last_error": "", "attempts": 0, "injected": 0, "watcher": False,
+}
+_WATCH_STARTED = False
 
 
 class NativeBridgeError(RuntimeError):
@@ -246,6 +262,116 @@ def clear_logs() -> dict[str, Any]:
     return _http("POST", "/logs/clear", {}, timeout=4.0)
 
 
+def auto_status() -> dict[str, Any]:
+    """Snapshot of the automatic injection state (for diagnostics / mw_native_status)."""
+    with _AUTO_LOCK:
+        st = dict(_AUTO_STATE)
+    st["enabled"] = auto_enabled()
+    return st
+
+
+def auto_enabled() -> bool:
+    return str(os.environ.get("MW_AUTO_INJECT", "1")).strip().lower() not in ("0", "false", "no", "off")
+
+
+def auto_inject(reason: str = "", force: bool = False, wait_s: float = 7.0,
+                trigger_state: bool = False) -> dict[str, Any]:
+    """Ensure the bridge is online without a manual mw_native_inject call.
+
+    Fast path: one /health probe. When the port is already up but lua_State was not captured yet,
+    waits briefly (the bridge's own IAT hooks capture it as the game calls Lua every frame).
+    Otherwise, if the elevated helper is running, injects the bundled DLL and waits for the port.
+    Failed attempts are throttled (``AUTO_FAIL_COOLDOWN`` / ``AUTO_HELPER_BACKOFF``) so hot paths
+    stay cheap; pass ``force=True`` to bypass the throttle. Never uses 7800.
+    """
+    h = health(timeout=1.0)
+    if h.get("reachable"):
+        if not h.get("lua_state"):
+            deadline = time.time() + AUTO_STATE_WAIT
+            while time.time() < deadline:
+                time.sleep(0.2)
+                h = health(timeout=0.8)
+                if h.get("lua_state") or not h.get("reachable"):
+                    break
+        return {"ok": True, "already": True, "lua_state": bool(h.get("lua_state")),
+                "pid": h.get("pid"), "port": h.get("port"), "reason": reason or "bridge_online"}
+    if not force and not auto_enabled():
+        return {"ok": False, "skipped": "disabled", "reason": reason}
+
+    with _AUTO_LOCK:
+        now = time.time()
+        last = float(_AUTO_STATE.get("last_attempt") or 0.0)
+        if not force and last and now - last < float(_AUTO_STATE.get("cooldown") or 0.0):
+            return {"ok": False, "skipped": "cooldown",
+                    "error": _AUTO_STATE.get("last_error") or "auto inject throttled",
+                    "retry_in_s": round(float(_AUTO_STATE.get("cooldown") or 0.0) - (now - last), 1)}
+        # Another caller may have injected between the health probe and taking the lock.
+        h = health(timeout=1.0)
+        if h.get("reachable"):
+            return {"ok": True, "already": True, "lua_state": bool(h.get("lua_state")),
+                    "pid": h.get("pid"), "port": h.get("port"), "reason": reason}
+        helper = helper_status()
+        if not helper.get("running"):
+            _AUTO_STATE.update(last_attempt=now, cooldown=AUTO_HELPER_BACKOFF, last_ok=False,
+                               last_reason=reason, last_error="helper_not_running",
+                               attempts=int(_AUTO_STATE.get("attempts") or 0) + 1)
+            return {"ok": False, "skipped": "helper_not_running", "reason": reason,
+                    "hint": f"运行 {launcher_hint()}（一次 UAC）后会自动注入，无需手动调用 mw_native_inject"}
+        res = ensure_injected(trigger_state=trigger_state, wait_s=wait_s)
+        ok = bool(res.get("ok"))
+        err = ""
+        if not ok:
+            e = res.get("error") or {}
+            err = e.get("message") if isinstance(e, dict) else str(e)
+        _AUTO_STATE.update(
+            last_attempt=now,
+            cooldown=0.0 if ok else AUTO_FAIL_COOLDOWN,
+            last_ok=ok,
+            last_reason=reason,
+            last_error=err,
+            attempts=int(_AUTO_STATE.get("attempts") or 0) + 1,
+            injected=int(_AUTO_STATE.get("injected") or 0) + (1 if ok and res.get("injected_now") else 0),
+        )
+        out: dict[str, Any] = {"ok": ok, "already": False, "injected_now": bool(res.get("injected_now")),
+                               "lua_state": bool(res.get("lua_state")), "reason": reason,
+                               "pid": res.get("pid"), "port": res.get("port")}
+        if err:
+            out["error"] = err
+        return out
+
+
+def start_auto_watch(interval: float = 8.0) -> bool:
+    """Start the background watcher that keeps the bridge injected across game restarts.
+
+    Idempotent; disabled with ``MW_AUTO_INJECT=0``; interval overridable via ``MW_AUTO_INJECT_INTERVAL``.
+    """
+    global _WATCH_STARTED
+    if not auto_enabled():
+        return False
+    if _WATCH_STARTED:
+        return True
+    try:
+        interval = float(os.environ.get("MW_AUTO_INJECT_INTERVAL") or interval)
+    except (TypeError, ValueError):
+        interval = 8.0
+    interval = max(2.0, interval)
+
+    def _loop() -> None:
+        while True:
+            try:
+                if not health(timeout=0.8).get("reachable"):
+                    auto_inject(reason="watch")
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(interval)
+
+    th = threading.Thread(target=_loop, name="mw-auto-inject", daemon=True)
+    th.start()
+    _AUTO_STATE["watcher"] = True
+    _WATCH_STARTED = True
+    return True
+
+
 def status() -> dict[str, Any]:
     helper = helper_status()
     bridge = health()
@@ -255,15 +381,20 @@ def status() -> dict[str, Any]:
             caps = capabilities(timeout=1.5)
         except Exception:  # noqa: BLE001
             caps = {}
-    return {
+    out = {
         "ok": True,
         "helper": helper,
         "bridge": bridge,
+        "auto": auto_status(),
         "capabilities": {k: caps.get(k) for k in ("version", "protocol", "features", "limits") if k in caps} if caps else {},
         "bridge_config": {"path": str(BRIDGE_CONFIG_PATH), "exists": BRIDGE_CONFIG_PATH.exists(),
                           "port": _bridge_config().get("port")},
         "ready": bool(bridge.get("reachable")),
     }
+    if bridge.get("reachable") and not caps:
+        out["note"] = ("桥在线但未响应 /capabilities：游戏进程里加载的是旧版 DLL。"
+                       "重启游戏后（后台自动注入或 mw_native_inject）即可用上当前版本。")
+    return out
 
 
 def ensure_injected(pid: int | None = None, trigger_state: bool = True, wait_s: float = 8.0) -> dict[str, Any]:
@@ -335,10 +466,23 @@ def ensure_injected(pid: int | None = None, trigger_state: bool = True, wait_s: 
 
 
 def try_lua(code: str, timeout_ms: int = 5000) -> dict[str, Any] | None:
-    """For mw_lua_run: use the native bridge when it is already up, else return None."""
+    """For mw_lua_run: use the native bridge when it is up (auto-injecting if the helper is alive),
+    else return None so the caller falls back to the 7800 submit path."""
     h = health(timeout=1.0)
     if not h.get("reachable"):
-        return None
+        auto = auto_inject(reason="mw_lua_run")
+        if not auto.get("ok"):
+            return None
     res = lua(code, timeout_ms=timeout_ms)
+    if res.get("stage") in ("transport", "state"):
+        # Lost the bridge or the Lua state between the probe and the call -> caller falls back.
+        return None
     res["via"] = "native_bridge"
     return res
+
+
+def reset_auto_state() -> None:
+    """Reset the auto-injection throttle/statistics (tests / manual recovery)."""
+    with _AUTO_LOCK:
+        _AUTO_STATE.update(last_attempt=0.0, cooldown=0.0, last_ok=False, last_reason="",
+                           last_error="", attempts=0, injected=0)

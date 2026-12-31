@@ -50,7 +50,8 @@ mcp = FastMCP(
     instructions=(
         "迷你世界 3D 模型与场景自动化标准 MCP。"
         "【主 IO 通道：注入式原生桥（127.0.0.1，不依赖 7800）】开发者/编辑模式下 mw_native_status 查看；"
-        "mw_native_inject 注入随包 mw_bridge.dll（需先运行 tools/start_native_bridge_admin.bat 一次 UAC）。"
+        "注入是【自动】的：只要运行过 tools/start_native_bridge_admin.bat（一次 UAC，助手保持在线），"
+        "MCP 启动时的后台监视器以及 mw_lua_run / 各玩法工具在发现桥不在线时会自动注入，游戏重启后也会自动重新注入，无需手动调用 mw_native_inject（它仅作强制重注入用）。"
         "注入后：mw_lua_run / mw_native_lua 在游戏 LuaJIT 状态同步执行并返回结构化 JSON（毫秒级）；"
         "mw_player_* / mw_notify / mw_block_place_blocks / mw_model_* / mw_item_* / mw_probe_* 走原生桥通道（无需 7800）；"
         "mw_native_session 是持久变量 REPL，mw_native_batch 一次往返执行多段 Lua，mw_native_api 反射枚举 _G/World 等接口（替代 7800 自省）；"
@@ -304,7 +305,8 @@ def mw_lua_run(code: str, uiid: str = official_bridge.RUNNER_UIID, confirm: bool
     1) 原生桥（injected mw_bridge.dll，127.0.0.1 结构化端口，**不依赖 7800**）：直接在游戏自己的 LuaJIT 状态里运行，
        **同步返回完整结果** {"ok":true,"count":n,"results":[...],"via":"native_bridge"}（任意长度、结构化 JSON、毫秒级）；
     2) 未注入时回退到 7800 提交式：create_script_component 原地重写脚本组件 mw_mcp_runner 触发 OnStart 执行，
-       只返回提交确认（runtime_started 等），**不回读返回值**；需要读回请先调用 mw_native_inject。
+       只返回提交确认（runtime_started 等），**不回读返回值**。
+    若提权助手在线，本工具在首次调用时也会自动注入原生桥（无需手动 mw_native_inject）。
     code 为 Lua 片段（可多返回值，用 `return ...`）。高权限能力，必须 confirm=true。
     """
     if not confirm:
@@ -949,18 +951,34 @@ def mw_7800_script_set(code: str, name: str = official_bridge.RUNNER_NAME, uiid:
 # 7.7 原生桥（提权注入 mw_bridge.dll，127.0.0.1 结构化端口，Lua 完整读回）
 #     主 IO 通道：日志查询 / API 反射 / 会话 / 批处理 / 高频动作，尽量不依赖 7800。
 # ============================================================================
+def _native_auto(reason: str = "mcp_tool") -> None:
+    """Best-effort: make sure the native bridge is reachable before an execution tool runs.
+
+    Auto-injects when the elevated helper is alive (throttled inside native_bridge.auto_inject),
+    so callers never need to invoke mw_native_inject manually. Never raises.
+    """
+    try:
+        if not native_bridge.health(timeout=0.8).get("reachable"):
+            native_bridge.auto_inject(reason=reason)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @mcp.tool(annotations=RO)
 def mw_native_status() -> Any:
     """查询原生桥状态：提权注入助手是否在线、mw_bridge.dll 的 127.0.0.1 端口是否可达、
-    游戏 Lua 状态（lua_State*）是否已捕获、桥进程 PID 与端口号，以及桥能力摘要（version/features/limits）。
+    游戏 Lua 状态（lua_State*）是否已捕获、桥进程 PID 与端口号，以及桥能力摘要（version/features/limits）、
+    自动注入状态（auto：是否启用、最近一次尝试原因/结果、注入次数）。
+    注入是自动的：助手在线时，MCP 后台监视器与各工具会在桥离线时自动注入并等待就绪，无需手动调用 mw_native_inject。
     原生桥就绪后 mw_lua_run / mw_native_lua 会直接返回 Lua 运行结果（JSON，结构化、毫秒级），不再只是提交确认。"""
     return _safe_call("mw_native_status", native_bridge.status)
 
 
 @mcp.tool(annotations=RW)
 def mw_native_inject(pid: int | None = None, trigger_state: bool = True) -> Any:
-    """把随包 mw_bridge.dll 注入 MiniGameApp.exe 并等待端口就绪（开发者/编辑模式使用）。
-    前置条件：先运行 tools/start_native_bridge_admin.bat（一次 UAC）启动提权注入助手（mw_native_status 可见 helper.running=true）。
+    """手动强制注入随包 mw_bridge.dll 并等待端口就绪（通常不需要：助手在线时桥会被自动注入，
+    包括游戏重启后）。仅用于立即重注入/指定进程/自动注入被 MW_AUTO_INJECT=0 关闭时。
+    前置条件：运行过 tools/start_native_bridge_admin.bat（一次 UAC）启动提权注入助手（mw_native_status 可见 helper.running=true）。
     注入后 Lua 状态由桥自身的 IAT hooks 自动捕获（游戏每帧调用 lua_pcall），无需 7800；
     仅在等待超时后（trigger_state=true）才尝试用 7800 触发一次脚本执行作为兜底。
     返回 {ok, injected_now, lua_state, pid, port, health}；DLL 只监听 127.0.0.1 且需要随机 Token。"""
@@ -987,12 +1005,13 @@ def mw_native_lua(code: str, timeout_ms: int = 5000, session: str = "", confirm:
     在游戏 UI 线程执行（WndProc 消息调度），代码会自动包进 function()，支持 `return ...`（可多返回值）；
     timeout_ms 由指令计数 hook 强制执行，超时返回 stage="timeout" 而不会卡死游戏。
     可选 session：在该命名会话环境里执行（持久变量、__index=_G，存于 Lua registry，不写入 _G/存档）。
-    高权限能力，需 confirm=true。若桥未注入请先调用 mw_native_inject。"""
+    高权限能力，需 confirm=true。若桥未注入会先尝试自动注入（助手在线时），仍失败才报错。"""
     if not confirm:
         return _respond("mw_native_lua", {
             "ok": False, "success": False,
             "error": _err("CONFIRM_REQUIRED", "mw_native_lua 可在游戏进程内执行任意 Lua 代码，请确认代码安全后传 confirm=true 调用", retryable=False),
         })
+    _native_auto("mw_native_lua")
     return _safe_call("mw_native_lua", native_bridge.lua, code, timeout_ms=timeout_ms, session=(session or None))
 
 
@@ -1010,6 +1029,7 @@ def mw_native_session(code: str, session: str = "repl", reset: bool = False, tim
     started = time.monotonic()
     out: dict[str, Any]
     try:
+        _native_auto("mw_native_session")
         if reset:
             r = native_bridge.reset_session(session=session)
             if not r.get("ok"):
@@ -1046,6 +1066,7 @@ def mw_native_batch(codes: list[str] | None = None, session: str = "", timeout_m
     if len(items) > 32:
         return _respond("mw_native_batch", {"ok": False, "success": False,
                                             "error": _err("INVALID_PARAMS", f"一次最多 32 段，收到 {len(items)} 段")})
+    _native_auto("mw_native_batch")
     return _safe_call("mw_native_batch", native_bridge.batch, items, session=session, timeout_ms=timeout_ms)
 
 
@@ -1078,6 +1099,7 @@ def mw_native_api(path: str = "_G", prefix: str = "", depth: int = 1, limit: int
     path 用点分标识符：_G / World / Player / Actor / GameObject / Block / Item / Mod 等；
     prefix 按完整路径前缀过滤（如 "World.Add"）；depth=1 同时展开子表成员（最多 3 层，自动防循环）。
     不依赖 7800 即可发现可调用的游戏接口，再配合 mw_native_lua / mw_native_batch 批量试探。"""
+    _native_auto("mw_native_api")
     return _safe_call("mw_native_api", native_bridge.api, path=path, prefix=prefix, depth=depth, limit=limit)
 
 
@@ -1188,6 +1210,12 @@ class _HttpSecurityGuard:
 
 
 def main(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765, token: str | None = None) -> None:
+    # Keep the native bridge injected automatically (game restarts / first call) when the
+    # elevated helper is alive; disabled with MW_AUTO_INJECT=0. Never blocks startup.
+    try:
+        native_bridge.start_auto_watch()
+    except Exception:  # noqa: BLE001
+        pass
     if transport in ("streamable-http", "sse"):
         mcp.settings.host = host
         mcp.settings.port = port

@@ -49,8 +49,13 @@ def stdlib_version() -> str:
     return m.group(1)
 
 
-def _require_lua_state() -> dict[str, Any]:
+def _require_lua_state(auto: bool = True) -> dict[str, Any]:
     h = native_bridge.health(timeout=1.0)
+    if not h.get("reachable") and auto:
+        # The bridge is down (e.g. game restarted): let native_bridge auto-inject when the
+        # elevated helper is alive, then re-probe. Throttled inside auto_inject.
+        if native_bridge.auto_inject(reason="native_ops").get("ok"):
+            h = native_bridge.health(timeout=1.0)
     if not h.get("reachable"):
         raise NativeBridgeUnavailable(str(h.get("error") or "native bridge not reachable"))
     if not h.get("lua_state"):
@@ -60,7 +65,7 @@ def _require_lua_state() -> dict[str, Any]:
 
 def available() -> bool:
     try:
-        _require_lua_state()
+        _require_lua_state(auto=False)
         return True
     except NativeBridgeUnavailable:
         return False

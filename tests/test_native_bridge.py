@@ -123,8 +123,12 @@ def fake_bridge(tmp_path, monkeypatch):
     cfg_path = tmp_path / "native_bridge.json"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", cfg_path)
+    # Never probe a real elevated helper from unit tests (auto-inject is covered separately).
+    monkeypatch.setattr(nb, "HELPER_INFO_PATH", tmp_path / "missing_helper.json")
+    nb.reset_auto_state()
     native_ops.reset_stdlib_cache()
     yield srv
+    nb.reset_auto_state()
     srv.shutdown()
     srv.server_close()
 
@@ -293,6 +297,102 @@ def test_place_blocks_chunks_and_job_status(fake_bridge):
 
 def test_native_ops_missing_bridge_is_unavailable(tmp_path, monkeypatch):
     monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", tmp_path / "none.json")
+    monkeypatch.setattr(nb, "HELPER_INFO_PATH", tmp_path / "none_helper.json")
+    nb.reset_auto_state()
     assert native_ops.available() is False
     with pytest.raises(native_ops.NativeBridgeUnavailable):
         native_ops.ensure_stdlib()
+    nb.reset_auto_state()
+
+
+# ---------------------------------------------------------------------------- auto-injection
+def _http_down(*_a, **_k):
+    raise nb.NativeBridgeError("BRIDGE_UNREACHABLE", "down")
+
+
+def test_auto_inject_already_online(fake_bridge):
+    a = nb.auto_inject(reason="test")
+    assert a["ok"] is True and a["already"] is True and a["lua_state"] is True
+    assert nb.status()["auto"]["enabled"] is True
+    assert nb.status()["auto"]["watcher"] is False
+
+
+def test_auto_inject_skips_without_helper_then_throttles(tmp_path, monkeypatch):
+    monkeypatch.setattr(nb, "_http", _http_down)
+    monkeypatch.setattr(nb, "HELPER_INFO_PATH", tmp_path / "missing_helper.json")
+    nb.reset_auto_state()
+    a1 = nb.auto_inject(reason="test")
+    assert a1["ok"] is False and a1["skipped"] == "helper_not_running"
+    assert "start_native_bridge_admin" in a1["hint"]
+    # Second call is throttled (helper backoff) -> fast path, no new attempt.
+    st = nb.auto_status()
+    a2 = nb.auto_inject(reason="test")
+    assert a2["ok"] is False and a2["skipped"] == "cooldown" and a2["retry_in_s"] > 0
+    assert nb.auto_status()["attempts"] == st["attempts"]
+    # force=True ignores the throttle
+    a3 = nb.auto_inject(reason="test", force=True)
+    assert a3["skipped"] == "helper_not_running"
+    assert nb.auto_status()["attempts"] == st["attempts"] + 1
+    nb.reset_auto_state()
+
+
+def test_auto_inject_calls_helper_when_alive(monkeypatch, tmp_path):
+    monkeypatch.setattr(nb, "_http", _http_down)
+    monkeypatch.setattr(nb, "HELPER_INFO_PATH", tmp_path / "missing_helper.json")
+    nb.reset_auto_state()
+    calls = []
+    monkeypatch.setattr(nb, "helper_status", lambda: {"running": True, "pid": 7})
+    monkeypatch.setattr(nb, "ensure_injected",
+                        lambda pid=None, trigger_state=True, wait_s=8.0: (
+                            calls.append({"pid": pid, "trigger_state": trigger_state, "wait_s": wait_s}),
+                            {"ok": True, "injected_now": True, "lua_state": True, "pid": 321, "port": 7801})[1])
+    a = nb.auto_inject(reason="unit")
+    assert a["ok"] is True and a["already"] is False and a["injected_now"] is True and a["pid"] == 321
+    # auto path never asks for the 7800 trigger fallback
+    assert calls == [{"pid": None, "trigger_state": False, "wait_s": 7.0}]
+    st = nb.auto_status()
+    assert st["attempts"] == 1 and st["injected"] == 1 and st["last_ok"] is True and st["last_reason"] == "unit"
+    nb.reset_auto_state()
+
+
+def test_auto_inject_failure_cooldown(monkeypatch, tmp_path):
+    monkeypatch.setattr(nb, "_http", _http_down)
+    monkeypatch.setattr(nb, "HELPER_INFO_PATH", tmp_path / "missing_helper.json")
+    nb.reset_auto_state()
+    monkeypatch.setattr(nb, "helper_status", lambda: {"running": True, "pid": 7})
+    monkeypatch.setattr(nb, "ensure_injected", lambda **k: {
+        "ok": False, "error": {"code": "INJECT_FAILED", "message": "GAME_NOT_FOUND"}})
+    a1 = nb.auto_inject(reason="unit")
+    assert a1["ok"] is False and "GAME_NOT_FOUND" in a1["error"]
+    a2 = nb.auto_inject(reason="unit")
+    assert a2["skipped"] == "cooldown"
+    nb.reset_auto_state()
+
+
+def test_try_lua_auto_injects_before_fallback(monkeypatch):
+    monkeypatch.setattr(nb, "_http", _http_down)
+    seen = []
+    monkeypatch.setattr(nb, "auto_inject", lambda **kw: (seen.append(kw), {"ok": False, "skipped": "x"})[1])
+    assert nb.try_lua("return 1") is None
+    assert seen and seen[0]["reason"] == "mw_lua_run"
+
+
+def test_native_ops_dispatch_auto_injects(monkeypatch):
+    states = [{"reachable": False, "error": "down"}, {"reachable": True, "lua_state": True}]
+    calls = []
+
+    def fake_health(timeout=1.0):
+        return states[min(len(calls), len(states) - 1)]
+
+    monkeypatch.setattr(nb, "health", fake_health)
+    monkeypatch.setattr(nb, "auto_inject", lambda **kw: (calls.append(kw), {"ok": True})[1])
+    h = native_ops._require_lua_state()
+    assert h["lua_state"] is True and len(calls) == 1 and calls[0]["reason"] == "native_ops"
+
+
+def test_start_auto_watch_respects_disable(monkeypatch):
+    monkeypatch.setenv("MW_AUTO_INJECT", "0")
+    assert nb.auto_enabled() is False
+    assert nb.start_auto_watch() is False
+    monkeypatch.delenv("MW_AUTO_INJECT", raising=False)
+    assert nb.auto_enabled() is True

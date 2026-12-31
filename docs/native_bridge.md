@@ -117,16 +117,18 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 - **自更新**：`reload` 由提权父进程以 `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP` 直接派生新助手（继承管理员令牌，无需再 UAC）。
 - **原生桥端口**：只绑回环、必须 Token；先鉴权再读请求体（401 不读取 body），`Content-Length` > 4 MiB 直接 413，并发连接上限 64（超出 503），每连接收/发超时 15s；DLL 不做文件/网络外连，不读写磁盘（除配置/日志路径外）。
 - **线程安全**：Lua 只在游戏 UI 线程执行（`WndProc` 子类 + 任务队列 + `WM_APP`）；任务泵用 `compare_exchange` 防重入/并发竞态，`g_hwnd` 为原子变量；若找不到主窗口则返回 `stage:"nowindow"`，绝不从工作线程直接调用 Lua（LuaJIT 状态非线程安全）。
-- **UAC 流程**：用户双击 `tools/start_native_bridge_admin.bat`（按 `%~dp0` 定位，可随仓库放到任意路径/盘符）→ 同意 UAC；之后本会话内无需再操作。pip 安装场景由 `launchers.ensure_launcher_bat("native_helper")` 生成到 `<runtime>/tools/`。
+- **UAC 流程**：用户双击 `tools/start_native_bridge_admin.bat`（按 `%~dp0` 定位，可随仓库放到任意路径/盘符）→ 同意 UAC；之后本会话内无需再操作。pip 安装场景由 `launchers.ensure_launcher_bat("native_helper")` 生成到 `<runtime>/tools/start_native_bridge_admin.bat`（与仓库内文件名一致）。
+- **自动注入**：提权助手在线期间，MCP 会自行完成注入——启动时后台监视（默认每 8s，`MW_AUTO_INJECT=0` 关闭、`MW_AUTO_INJECT_INTERVAL` 调整）发现桥不可达立即 `inject`；`mw_lua_run` / `mw_native_lua|session|batch|api` / 各玩法工具执行前也会尝试一次；游戏重启后自动重新注入。失败节流（注入失败 20s 冷却、助手离线 45s 退避），不会拖慢热路径；`mw_native_status().auto` 暴露 {enabled, watcher, last_ok, last_reason, last_error, attempts, injected}。自动路径绝不使用 7800 兜底（`trigger_state=False`）。唯一必须由人完成的是同意 UAC 启动助手（OS 权限限制）。
 
 ---
 
 ## 5. 使用流程
 
 1. 启动游戏（开发者/编辑模式，打开地图进入编辑态）。**7800 不再是前置条件**（若只做编辑器数据模型操作才需要它）。
-2. 双击 `tools/start_native_bridge_admin.bat`（或 `mw_native_status()` 错误提示中给出的生成路径），UAC 点“是”（每会话一次；`mw_native_status().helper.running == true`）。
-3. 调用 `mw_native_inject()`（或 `mw_native_status()` 看 `ready`）：助手执行 ①②③④ 链并返回结果；DLL 自动捕获 `lua_State*`。
-4. `mw_native_status()` → `bridge.lua_state == true` 即就绪：
+2. 双击 `tools/start_native_bridge_admin.bat`（或 `mw_native_status()` 错误提示中给出的生成路径），UAC 点“是”（每会话仅此一次；`mw_native_status().helper.running == true`）。
+3. **注入会自动发生，无需手动调用**：MCP server 启动时即运行后台监视线程（默认每 8s；`MW_AUTO_INJECT=0` 关闭、`MW_AUTO_INJECT_INTERVAL` 调间隔），发现 7801 不可达且助手在线就自动执行注入；`mw_lua_run` / `mw_native_lua|session|batch|api` 以及 `mw_ping` / `mw_player_*` / `mw_block_place_blocks` / `mw_model_*` / `mw_item_*` / `mw_notify` 等工具在执行前也会先尝试自动注入。**游戏重启后会自动重新注入**，无需任何手动步骤；失败按 20s 冷却 / 助手离线 45s 退避节流，可用 `mw_native_status().auto` 查看自动注入状态。`mw_native_inject` 仅在需要立即强制重注入/指定 pid 时使用。
+   DLL 注入后由自身 IAT hook 后台自动捕获 `lua_State*`（不依赖 7800）。
+4. `mw_native_status()` → `bridge.lua_state == true` 即就绪（`auto.watcher` 显示后台监视是否已启用）：
    - `mw_native_lua("return World ~= nil", confirm=True)`
    - `mw_lua_run(code, confirm=True)` 自动走原生桥同步读回；桥不在线时回退 7800 提交式。
 5. 之后全部动作可只依赖原生桥（127.0.0.1:7801）：
