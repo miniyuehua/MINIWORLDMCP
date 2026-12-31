@@ -32,11 +32,11 @@ def test_config_whitelist_and_ranges(tmp_path: Path, monkeypatch):
 
 def test_env_overrides_config_file(tmp_path: Path, monkeypatch):
     p = tmp_path / "config.json"
-    p.write_text(json.dumps({"bridge_dir": "D:/from_json/bridge", "poll_interval": 0.5}), encoding="utf-8")
+    p.write_text(json.dumps({"game_install_dir": "D:/from_json/game", "poll_interval": 0.5}), encoding="utf-8")
     monkeypatch.setattr(cfg_mod, "CONFIG_PATH", p)
-    monkeypatch.setenv("MW_BRIDGE_DIR", str(tmp_path / "from_env"))
+    monkeypatch.setenv("MW_GAME_INSTALL_DIR", str(tmp_path / "from_env"))
     cfg = cfg_mod.get_config()
-    assert cfg["bridge_dir"].lower().endswith("from_env")
+    assert Path(cfg["game_install_dir"]) == tmp_path / "from_env"
     assert cfg["poll_interval"] == 0.5
 
 

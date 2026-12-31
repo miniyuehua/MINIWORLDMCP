@@ -11,10 +11,10 @@
 
 | 组件 | 位置 | 职责 |
 |---|---|---|
-| 原生桥 DLL | `minworld_mcp/native/mw_bridge.cpp` → `minworld_mcp/native/mw_bridge.dll`（随包资源） | 协议 **v2.2**：IAT hook 捕获 `lua_State*`；子类化主窗口 WndProc + `WM_APP` 消息把 Lua 执行调回游戏 UI 线程；每连接一线程 + 任务队列；内存日志环、命名会话、批处理、API 反射、Lua 超时保护；**状态流**（事件长轮询 `/stream`、后台状态探针 `/watch` `/unwatch`、条件等待 `/wait`）；HTTP 服务只绑 `127.0.0.1:7801`，请求需 `X-MW-Token`；导出 `MwBridgeHookProc` 与 `MwBridgeSetConfig` |
-| 提权注入助手 | `minworld_mcp/native_helper.py`（由 `tools/start_native_bridge_admin.bat` 启动；pip 安装后由 `launchers.py` 生成到 `<runtime>/tools`） | 管理员权限 TCP 服务（白名单操作）；执行三级注入链；通过 `MwBridgeSetConfig` 传入配置路径；自更新 `reload`；诊断 `modules/probe/hijack` |
-| 客户端 | `minworld_mcp/native_bridge.py` | 读 `runtime/native_bridge.json`（端口 + 随机 token），访问全部 v2.2 端点；`health/capabilities/logs/stream/watch_list/watch_add/watch_remove/wait/api/lua/batch/reset_session/log_event/clear_logs` |
-| 高层动作层 | `minworld_mcp/native_ops.py` + `resources/native_stdlib.lua` | Python 动作（玩家/传送/方块/模型/道具/通知/探测/本地地图列表 `list_maps`/进入地图 `enter_map`/状态快照 `game_state`）→ 隔离会话 `__mw` 中的 `__MW.dispatch(op, params)`；会话丢失自动重部署重试；方块分块任务 `job_status` |
+| 原生桥 DLL | `minworld_mcp/native/mw_bridge.cpp` → `minworld_mcp/native/mw_bridge.dll`（随包资源） | 协议 **v2.3**：IAT hook 捕获 `lua_State*`；子类化主窗口 WndProc + `WM_APP` 消息把 Lua 执行调回游戏 UI 线程；每连接一线程 + 任务队列；内存日志环、命名会话、批处理、API 反射、链式 hook 墙钟超时保护；**状态流**（`/stream` 长轮询、`/watch` `/unwatch` 探针、`/wait` 条件等待）；JSON 转义还原 + UTF-8/CJK 路径 `_wfopen` + `inf/NaN` 安全序列化；HTTP 只绑 `127.0.0.1:7801` 并校验 `X-MW-Token`；导出 `MwBridgeHookProc` 与 `MwBridgeSetConfig` |
+| 提权注入助手 | `minworld_mcp/native_helper.py`（由 `launchers.resolve_launcher_bat("native_helper")` 生成的 `<runtime>/tools` 启动器或 `tools/` 脚本启动） | 多线程管理员 TCP 服务（`ThreadingMixIn` + `op_lock` 串行化 inject/hijack/reload，ping 不被长注入阻塞）；白名单操作；三级注入链 + 手动映射；`MwBridgeSetConfig` 传配置路径；`reload` 精确匹配新子进程 pid 免 UAC 自更新 |
+| 客户端 | `minworld_mcp/native_bridge.py` | 读 `runtime/native_bridge.json`（并在未显式设置 `MW_RUNTIME_DIR` 时回退 `%LOCALAPPDATA%\MiniWorldMCP` 便携镜像）连接桥与助手；401/403 与不可达自动切换候选配置；`health/capabilities/logs/stream/watch_list/watch_add/watch_remove/wait/api/lua/batch/reset_session/log_event/clear_logs` |
+| 高层动作层 | `minworld_mcp/native_ops.py` + `resources/native_stdlib.lua`（**1.4.1**） | Python 动作与 FGUI/方块/坐标动作 → 隔离会话 `__mw` 中的 `__MW.dispatch(op, params)`；版本守卫不一致或会话丢失自动重部署重试；方块分块任务 `job_status`、`requested_total/truncated`；`NativeBridgeAdapter` 供 `fgui_client`/`importer`/`mw_ui_shot` 复用 |
 | MCP 工具 | `minworld_mcp/server.py` | 原生桥工具 18 个：`mw_native_status` / `mw_native_inject` / `mw_native_modules` / `mw_native_lua` / `mw_native_capabilities` / `mw_native_session` / `mw_native_batch` / `mw_native_logs` / `mw_native_clear_logs` / `mw_native_log_event` / `mw_native_api` / `mw_native_stream` / `mw_native_watch` / `mw_native_wait` / `mw_local_maps` / `mw_open_map` / `mw_game_state` / `mw_mcp_audit_log`；既有玩法工具（`mw_ping` / `mw_player_*` / `mw_block_place_blocks` / `mw_block_get` / `mw_block_remove_blocks` / `mw_model_*` / `mw_item_*` / `mw_notify` / `mw_spawn_prefab` / `mw_probe_*`）在桥在线时优先走原生通道 |
 
 DLL 构建（本机 `C:\msys64\ucrt64\bin\clang++.exe`，产物仅依赖系统 DLL）：
@@ -69,14 +69,14 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 
 ---
 
-## 3. DLL 能力（协议 v2.2）
+## 3. DLL 能力（协议 v2.3，`protocol=2`）
 
 - **捕获 `lua_State*`**：对每个加载了 `lua51.dll` / `luajit.dll` 的模块做 IAT hook（`lua_pcall`、`luaL_loadstring`、
   `luaL_loadbuffer`、`lua_resume`、`lua_gettop`），首次调用即记录 `lua_State*`；不同 `lua_State` 指针按 ≤8 个去重计数，`capture` 事件节流至最多 1 条/秒（v2.2 修复游戏多状态切换时每帧刷屏，曾累积 155k 条 / 25MB 日志）。注入后 `watch_thread` 每 500ms 重试安装 hooks（最长 5 分钟、幂等跳过已挂钩槽位），
   因此**不再需要用 7800 触发一次脚本执行**即可自动捕获状态（`ensure_injected` 仅在等待超时后把 7800 作为可选兜底）。
 - **线程安全执行**：捕获到主窗口后子类化 `WndProc`；`POST /lua` 通过任务队列 + `WM_APP` 把请求投递到游戏 UI 线程执行
   `luaL_loadbuffer` + `pcall`。HTTP 服务为**每连接一线程**，Lua 运行期间 `/health`、`/logs` 等只读端点仍可毫秒级响应（实测慢 Lua 期间 2ms）。
-- **结果 JSON 化**：多返回值；表递归深度 ≤4、每表最多 80 项；**键恰好为 1..n 连续整数的表输出为 JSON 数组**（混合/键值表保持对象，不丢键）；`userdata/function` 转类型名。
+- **结果 JSON 化（v2.3 加固）**：多返回值；表递归深度 ≤4、每表最多 80 项；**键恰好为 1..n 连续整数的表输出为 JSON 数组**（混合/键值表保持对象，不丢键）；`userdata/function` 转类型名；非有限浮点（`math.huge`、`-math.huge`、`NaN`）经 `std::isfinite` 分别序列化为 `"inf"` / `"-inf"` / `null`（v2.2 会输出非法 JSON `inf` 并对 `(long long)inf` 强转触发 UB）。
 - **Lua 超时保护（v2.2 修复）**：执行前用 `lua_gethook/gethookmask/gethookcount` 保存游戏自身 hook，把自身 `lua_sethook` 设为 `prev_mask | LUA_MASKCOUNT`（每 20000 条指令检查一次墙钟 deadline），超时抛出 `mw_bridge: lua execution timeout` 并返回 `stage:"timeout"`；未超时时按原 mask/event 将事件转发给游戏 hook，执行结束恢复原 hook/mask/count。v2.1 的 `p_lua_gethook(L)==nullptr` 条件会直接跳过护栏，已有 hook 的 `while true do end` 可永久占住 UI 线程；v2.2 已消除该绕过。
 - **命名会话（隔离环境）**：`session` 参数指定环境名，环境表存于 Lua registry（`__MW_SESSIONS[name]`，元表 `__index=_G`），
   变量/函数跨调用持久、会话间隔离、**不写入 `_G`/地图存档**。
@@ -115,7 +115,7 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
   - **长轮询 `/stream`**：日志环与探针事件共用同一条 `seq` 游标；`since` 之后没有匹配事件时在条件变量上等待，事件写入即 `notify_all` 唤醒（实测异步事件 0.6s 产生、`waited_ms≈600` 即返回）；`more=true` 表示本页被 `limit` 截断、`next` 指向最后一条已返回事件；`since` 早于 `oldest` 时 `truncated=true`。
   - **条件等待 `/wait`**：每次尝试是一段带指令预算的 Lua 执行，两次尝试间 `Sleep(interval_ms)`，期间其他 `/lua`、`/health` 请求照常处理（实测等待中被另一连接置位的 `_G` 标记唤醒、会话变量 `counter` 跨尝试递减生效）。
   - **可观测性**：注册/删除探针写 `watch` 事件，`/wait` 成功/报错写 `wait` 事件（含 `elapsed_ms`），`mw_native_logs` 与 `mw_native_stream` 可回放整条状态时间线。
-- **协议兼容**：`version="2.2"`，`protocol=2`；`features` 可逐项探测（`sessions/batch/api_reflect/logs/lua_timeout/stream/watch/wait`），`limits` 增加 `watches:32, watch_interval_ms_min:50, watch_timeout_ms_max:5000, stream_wait_ms_max:30000, wait_timeout_ms_max:60000`；客户端对旧版 DLL 会降级（缺日志/反射/状态流能力时相应工具返回结构化错误，不影响 `/lua`）。
+- **协议兼容**：`version="2.3"`，`protocol=2`；`features` 可逐项探测（`sessions/batch/api_reflect/logs/lua_timeout/stream/watch/wait`），`limits` 增加 `watches:32, watch_interval_ms_min:50, watch_timeout_ms_max:5000, stream_wait_ms_max:30000, wait_timeout_ms_max:60000`；客户端对旧版 DLL 会降级（缺日志/反射/状态流能力时相应工具返回结构化错误，不影响 `/lua`）。
 
 ---
 
@@ -173,6 +173,41 @@ MCP 工具（均不再回退文件桥：UGC3.0 沙盒无文件 IO、实测离线
   3. 超时期间游戏 hook 被转发 8000+ 次，执行后 `debug.gethook()` 仍存在（hook 已恢复）；
   4. 双状态高频切换下 `event=capture` 仅 1 条、`captures` 稳定在 1..8。
 - **真机验证（PID 9752，地图 31024076992189 编辑态）**：`while true do end` + `timeout_ms=300` → 0.31s 返回 `stage:"timeout"`，游戏存活；5 秒内 `log_seq` 增长 **0**（v2.1 约 19 条/秒）；`capture` 事件仅 4 条（对应 4 个不同 `lua_State`）；方块读写闭环与 `mw_ping` 复测全通过。
+
+---
+
+## 3.8 v2.3：JSON/路径健壮性与可移植性（宿主 + 真机验证）
+
+- **配置 JSON 字符串转义**：`read_config` 原先用手写子串查找提取 `token` / `log`，把 JSON 里的 `\\` 当成两个普通反斜杠读入，导致 Windows 路径含双反斜杠而 `fopen` 失败。v2.3 新增 `json_string_field()` 正确还原 `\\`、`\"`、`\/`、`\n`、`\r`、`\t`、`\b`、`\f`。
+- **CJK / 非 ANSI 路径**：新增 `open_file_any()`，先用 `CP_UTF8` `MultiByteToWideChar` + `_wfopen` 打开（失败再退 `CP_ACP` 与 ANSI `fopen`），配置 JSON 与日志文件均改走该函数；日志句柄按路径缓存并加互斥锁，每行 `fflush`。
+- **验证（独立 Lua 宿主链接真实 `lua51.dll`，注入 v2.3 共 12 项断言全部 PASS）**：
+  - 配置路径位于 `中文目录 空格\native_bridge.json`（UTF-8 中文 + 空格），`log` 字段为含反斜杠的中文路径 `原生桥日志.log`：DLL 成功读取端口 7805 与 token，并准确把日志写到预期中文文件（根目录无残留双反斜杠乱码文件）；
+  - 宿主预置 `debug.sethook`：`while true do end`（300ms 超时）0.32s 返回 `stage:"timeout"`，游戏 hook 在超时期间转发 8000+ 次且执行后仍保持安装；协程 `coroutine.wrap(while true do end)()` 0.35s 内同样被超时护栏终止；
+  - `return math.huge, -math.huge, 0/0, 1/3` 返回合法 JSON `["inf","-inf",null,0.3333333333333333]`；capture 事件有界（≤4）；stdlib 1.4.1 在会话内正常加载执行。
+- **助手与客户端跨权限/跨运行目录适配**：
+  - `_pid_alive`（助手与客户端两侧）在 `OpenProcess` 失败且错误码为 `5`（`ERROR_ACCESS_DENIED`）时返回 True，避免非提权客户端把提权助手或 High IL 游戏误判为死进程；输入小助手 `pywin32` 侧同样处理 `winerror==5`。
+  - 助手 `_Server` 改为 `ThreadingMixIn`（`daemon_threads=True`），`inject`/`hijack`/`reload` 在 `op_lock` 内串行执行；`ping`/`status` 不被长注入阻塞。`spawn_replacement()` 给子进程环境补 `PYTHONPATH`（包父目录），且只认 `pid == proc.pid` 的新写入本地 info 文件（避免误匹配旧便携镜像里的其它 pid）。
+  - 跨 `MW_RUNTIME_DIR` 便携镜像位于 `%LOCALAPPDATA%\MiniWorldMCP`：助手与客户端未显式设置 `MW_RUNTIME_DIR` 时会镜像/查找 `native_bridge.json`、`native_helper.json`；**显式设置 `MW_RUNTIME_DIR` 时完全隔离，不读也不写共享镜像**（测试/沙盒不会误连真机）。客户端 `_http` 对 `BRIDGE_UNREACHABLE` 与 `HTTP 401/403` 自动尝试下一候选配置并缓存可用 `(port, token)`。
+  - 启动器生成（`launchers.py`）始终生成到 `<runtime>/tools/` 并配套 `<stem>.env.cmd`（含 `MW_RUNTIME_DIR`、`PYTHONPATH`、可选 `MW_GAME_INSTALL_DIR`），自提权 `.bat` 在 UAC 前后各 `call` 一次 env 文件，保留解释器路径（`Path(sys.executable).resolve()`）与隔离运行目录。
+  - 打包：`setup.py` 自定义 `bdist_wheel.get_tag()` 返回 `("py3", "none", "win_amd64")`，保持平铺纯包布局（无 `.data/purelib` 嵌套），跨 Python 3 版本可用且不会被误装到非 Windows 平台。
+
+---
+
+## 3.9 stdlib 1.4.1：主 Lua 状态真实服务模型与原生 FGUI（真机回归通过）
+
+旧文件桥脚本运行在沙盒脚本实例（`Block/Player/Actor/Chat` 为全局绑定，但无文件 IO）；原生桥执行在**引擎主 Lua 状态**，环境完全不同：
+
+- **`_G` 服务全局为 nil**：`Block`、`Player`、`Actor`、`Chat`、`Item`、`Mod` 在主 `_G` 里都是 `nil`。stdlib 通过 `ugc_service(name)` 取 `package.loaded["luascript.ugc.framework.services." .. name]` 并**冒号调用**（`svc:Method(...)`）。
+- **位置与宿主 UIN**：`Player` 服务有 `GetHostUin()`（真机返回 `1528213181`），**没有** `GetPosition`；坐标由 `Actor:GetPosition(uin)` 读取，其返回值为**多返回值数字 `(x, y, z)`**（实测 `0.5, 7, 0.5`），`pos_xyz` 同时兼容多返回值与 `{x,y,z}` table。传送用 `Actor:SetPosition` 依次尝试 `(id, x, y, z)` 与 `(id, {x,y,z})`。通知用 `Chat:SendSystemMsg`。
+- **原生 FGUI（miniui）**：`_G.GRoot` 是 table，需 `GRoot.getInstance(GRoot)` 拿到 `miniui.GComponent` userdata（`normalizeRootObj` 对 table 先走 `getInstance`）；`numChildren` 是**方法**（`inst:numChildren()`），`getChildAt(i)` 是 **0 基索引**，`localToGlobal` 接收单个 `{x=0,y=0}` table，根尺寸由 `getWidth()/getHeight()` 读取（如 `1305×720`，非物理像素 1:1）。`ui_act` 优先调用根 `getInputProcessor()` 上的 `simulateClick(node)`，**绕过 Windows UIPI 且不移动鼠标**——真机已在登录页通过 `mw_fgui_find(name="btn_into_login")` + `mw_fgui_act` 点击「进入游戏」成功进入大厅。
+  - 修复的历史 bug：`fguiRoots("groot")`（来自路径首段 `groot/...`）原先去查 `_G.groot`（nil）导致 `resolveUINode` 对所有路径引用报 `STALE_REF: root groot no longer available`，现已把 `groot` / `GRoot` / `root` 统一映射到全局 `GRoot`。
+  - 真实 miniui userdata 的 `tostring` 为 `"userdata: 0x..."` 且元表 `__index` 为闭包隐藏类名，`nodeClass` 现按方法签名归类：`getFuiInput` → `miniui.GTextInput`；`getTitle` / `getTextField` → `miniui.GButton`；`numChildren`/`getChildAt` → `miniui.GComponent`；`getText` → `miniui.GText`。因此 `mw_fgui_find(cls="Button")` 在真机可正确返回按钮（`miniui.GButton`）。
+  - `ui_coord_convert` 修复了 `local gw, gh = r0 and rootWH(r0) or nil, nil` 因 Lua `and/or` 截断多返回值导致 `gh=nil`、纵向换算失效的 bug。
+  - `STALE_REF` 保护按路径重解析并核对节点名（改名或越界即拒绝点击）；敏感词（删除/购买/退出等）与危险方法名需 `confirm=true`。
+- **模型/道具/预制体**：`set_model` 用 `Actor:ChangeCustomModel` 与 `GameObjectService:FindObject(id):GetComponent("Model")`；`spawn_prefab` / `item_*` 走对应 `Mod` / `Item` 服务模块。
+- **方块与坐标边界事实**：`PlaceBlock`/`DestroyBlock` 在边界哨兵方块（如 `blockid=4095`，坐标 `(3000,120,3000)` 实测 `DestroyBlock` 返回 `true` 但方块立即恢复为 4095）上返回成功并不代表格子已改变，因此 `block_apply` 以 `GetBlockID` 回读为准（`verified/mismatch/recolored`）。在普通可建造区域（如 `(8,62,8)`）实测放置/替换/删除与 `axis_marker` 放置清除均 100% 回读通过。
+- **工具面收敛**：`server.py` 移除 `_bridge` / `_call_bridge` / `_native_or_bridge` 与 6 个文件桥工具，总工具数 **75**；`_native_op` 统一处理纯原生 op（离线返回 `NATIVE_BRIDGE_UNAVAILABLE`），`mw_ping`/`mw_probe_*`/`mw_model_set`/`mw_model_attach` 的 `timeout_ms` 参数透传与 `mw_lua_run` 的 `try_lua(timeout_ms=...)` 透传均已修正。删除模块/文件：`minworld_mcp/bridge.py`、`script_bootstrap.py`、`resources/bridge.lua`、`resources/script_bootstrap.default.json` 及 `official_mcp.inject_bridge_script`。`fgui_client`/`importer` 改用 `NativeBridgeAdapter`。
+- **真机回归环境**：游戏进程 PID **2912**（v2.3，`lua_state=true`），地图 `31024076992189` 编辑态；验证覆盖 `mw_ping`、`mw_player_get_pos`、`mw_lua_exec`/`mw_lua_run`、`mw_block_place_blocks`（普通与带色 610 量化）/`mw_block_get`/`mw_block_remove_blocks`、`mw_job_status`、`mw_fgui_probe`/`mw_fgui_snapshot`/`mw_fgui_find(cls="Button")`/`mw_fgui_hit`/`mw_fgui_act`（登录点击 + 无效 ref 安全 STALE_REF）、`mw_ui_coord_convert`、`mw_world_coords`、`mw_axis_marker` 放置与清除（verified=7/7）、`mw_official_tool` 调用 `ResourceAssetTools.list_map_resources`（`.run` 表调用）及白名单拒绝、`mw_ui_shot` 带标注截图；所有测试方块均已清理并读回 0。
 
 ---
 

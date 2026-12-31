@@ -197,12 +197,11 @@ def game_status() -> dict[str, Any]:
             geo = winops.get_client_geometry(hwnd)
         except Exception as e:
             geo = {"error": str(e)}
-    from .bridge import FileBridge
-    from .config import get_config as _gc
+    from . import native_bridge
     try:
-        br = FileBridge().status()
+        br = {"online": bool(native_bridge.health(timeout=1.0).get("reachable")), "via": "native_bridge"}
     except Exception as e:
-        br = {"online": False, "error": str(e)}
+        br = {"online": False, "error": str(e), "via": "native_bridge"}
     exes = resolve_executables()
     game_procs = procs[GAME_EXE.lower()]
     il_labels = sorted({p["il"] for p in game_procs})

@@ -31,9 +31,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 from typing import Any
 
-from .config import RUNTIME_DIR, ensure_runtime_dirs
+from .config import RUNTIME_DIR, ensure_runtime_dirs, portable_state_dir
 
 BRIDGE_CONFIG_PATH = RUNTIME_DIR / "native_bridge.json"
 HELPER_INFO_PATH = RUNTIME_DIR / "native_helper.json"
@@ -60,7 +61,7 @@ class NativeBridgeError(RuntimeError):
 
 
 def launcher_hint() -> str:
-    """Portable launcher path shown to the user (repo tools/ copy, else generated under runtime/tools)."""
+    """Portable launcher path shown to the user (generated .bat with exact interpreter and runtime dir)."""
     try:
         from .launchers import resolve_launcher_bat
         return str(resolve_launcher_bat("native_helper"))
@@ -68,22 +69,67 @@ def launcher_hint() -> str:
         return "tools/start_native_bridge_admin.bat"
 
 
+_STATE_OK_CACHE: dict[str, Any] = {"cfg": None}
+
+
+def _portable_bridge_config_path() -> Path:
+    return portable_state_dir() / "native_bridge.json"
+
+
+def _portable_helper_info_path() -> Path:
+    return portable_state_dir() / "native_helper.json"
+
+
+def _bridge_configs() -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen: set[tuple[Any, Any]] = set()
+    # An explicit MW_RUNTIME_DIR expresses strict isolation (tests / sandboxes): never fall
+    # back to the shared per-user bridge config and accidentally drive a real game.
+    paths = [BRIDGE_CONFIG_PATH]
+    if not os.environ.get("MW_RUNTIME_DIR"):
+        paths.append(_portable_bridge_config_path())
+    for path in paths:
+        try:
+            if path.exists():
+                d = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(d, dict) and d.get("port"):
+                    key = (d.get("port"), str(d.get("token", "")))
+                    if key not in seen:
+                        seen.add(key)
+                        out.append(d)
+        except Exception:
+            pass
+    last = _STATE_OK_CACHE.get("cfg")
+    if last is not None:
+        out.sort(key=lambda c: 0 if (c.get("port"), str(c.get("token", ""))) == last else 1)
+    return out
+
+
 def _bridge_config() -> dict[str, Any]:
-    try:
-        if BRIDGE_CONFIG_PATH.exists():
-            return json.loads(BRIDGE_CONFIG_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        pass
-    return {}
+    cfgs = _bridge_configs()
+    return cfgs[0] if cfgs else {}
 
 
 def _helper_info() -> dict[str, Any] | None:
-    try:
-        if HELPER_INFO_PATH.exists():
-            return json.loads(HELPER_INFO_PATH.read_text(encoding="utf-8"))
-    except Exception:
+    candidates: list[dict[str, Any]] = []
+    paths = [HELPER_INFO_PATH] if os.environ.get("MW_RUNTIME_DIR") else [HELPER_INFO_PATH, _portable_helper_info_path()]
+    for path in paths:
+        try:
+            if path.exists():
+                d = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(d, dict) and d.get("port"):
+                    candidates.append(d)
+        except Exception:
+            pass
+    if not candidates:
         return None
-    return None
+    for c in candidates:
+        try:
+            if _pid_alive(int(c.get("pid", 0))):
+                return c
+        except Exception:
+            continue
+    return candidates[0]
 
 
 def _pid_alive(pid: int) -> bool:
@@ -91,11 +137,12 @@ def _pid_alive(pid: int) -> bool:
     import ctypes.wintypes as wt
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.OpenProcess.restype = wt.HANDLE
+    ctypes.set_last_error(0)
     h = k32.OpenProcess(0x1000, False, int(pid))
     if h:
         k32.CloseHandle(h)
         return True
-    return False
+    return ctypes.get_last_error() == 5
 
 
 def helper_rpc(req: dict[str, Any], timeout: float = 20.0) -> dict[str, Any]:
@@ -147,9 +194,27 @@ def reload_helper(timeout: float = 25.0) -> dict[str, Any]:
 
 def _http(method: str, path: str, body: dict[str, Any] | None = None, timeout: float = 8.0,
           params: dict[str, Any] | None = None) -> dict[str, Any]:
-    cfg = _bridge_config()
-    if not cfg.get("port"):
-        raise NativeBridgeError("NO_BRIDGE_CONFIG", "未找到 runtime/native_bridge.json（尚未注入过或助手未启动）")
+    cfgs = _bridge_configs()
+    if not cfgs:
+        raise NativeBridgeError("NO_BRIDGE_CONFIG", "未找到 native_bridge.json（尚未注入过或助手未启动）")
+    last_exc: NativeBridgeError | None = None
+    for idx, cfg in enumerate(cfgs):
+        try:
+            res = _http_with_cfg(cfg, method, path, body=body, timeout=timeout, params=params)
+            _STATE_OK_CACHE["cfg"] = (cfg.get("port"), str(cfg.get("token", "")))
+            return res
+        except NativeBridgeError as e:
+            last_exc = e
+            if e.code != "BRIDGE_UNREACHABLE" and not str(e).startswith("HTTP 401") and not str(e).startswith("HTTP 403"):
+                raise
+            if idx + 1 < len(cfgs):
+                continue
+            raise
+    raise last_exc or NativeBridgeError("BRIDGE_UNREACHABLE", "原生桥不可达")
+
+
+def _http_with_cfg(cfg: dict[str, Any], method: str, path: str, body: dict[str, Any] | None = None,
+                   timeout: float = 8.0, params: dict[str, Any] | None = None) -> dict[str, Any]:
     port = int(cfg["port"])
     token = str(cfg.get("token", ""))
     url = f"http://127.0.0.1:{port}{path}"
@@ -168,6 +233,8 @@ def _http(method: str, path: str, body: dict[str, Any] | None = None, timeout: f
             raw = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as e:
         raw = e.read().decode("utf-8", errors="replace")
+        if e.code in (401, 403):
+            raise NativeBridgeError("BRIDGE_HTTP_ERROR", f"HTTP {e.code}: {raw[:200]}")
         try:
             return json.loads(raw)
         except Exception:

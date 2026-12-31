@@ -185,6 +185,9 @@ class _FakeBridge(BaseHTTPRequestHandler):
 
 @pytest.fixture()
 def fake_bridge(tmp_path, monkeypatch):
+    # Strict runtime isolation: tests must never fall back to the shared per-user mirror and
+    # accidentally drive a real game bridge running on this machine.
+    monkeypatch.setenv("MW_RUNTIME_DIR", str(tmp_path / "rt_iso"))
     srv = HTTPServer(("127.0.0.1", 0), _FakeBridge)
     _FakeBridge.seen = []
     _FakeBridge.state.update({"reachable": True, "lua_state": True, "stdlib": True})
@@ -194,17 +197,22 @@ def fake_bridge(tmp_path, monkeypatch):
     cfg_path = tmp_path / "native_bridge.json"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(nb, "_portable_bridge_config_path", lambda: tmp_path / "no_portable_bridge.json")
+    monkeypatch.setattr(nb, "_portable_helper_info_path", lambda: tmp_path / "no_portable_helper.json")
     # Never probe a real elevated helper from unit tests (auto-inject is covered separately).
     monkeypatch.setattr(nb, "HELPER_INFO_PATH", tmp_path / "missing_helper.json")
+    nb._STATE_OK_CACHE["cfg"] = None
     nb.reset_auto_state()
     native_ops.reset_stdlib_cache()
     yield srv
+    nb._STATE_OK_CACHE["cfg"] = None
     nb.reset_auto_state()
     srv.shutdown()
     srv.server_close()
 
 
 def test_bridge_config_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.delenv("MW_RUNTIME_DIR", raising=False)
     monkeypatch.setattr(nh, "RUNTIME_DIR", tmp_path)
     monkeypatch.setattr(nh, "BRIDGE_CONFIG_PATH", tmp_path / "native_bridge.json")
     portable = tmp_path / "portable" / "native_bridge.json"
@@ -451,13 +459,20 @@ def test_place_mismatch_is_not_counted_as_op_failure(fake_bridge):
 
 
 def test_native_ops_missing_bridge_is_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setenv("MW_RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", tmp_path / "none.json")
     monkeypatch.setattr(nb, "HELPER_INFO_PATH", tmp_path / "none_helper.json")
+    monkeypatch.setattr(nb, "_portable_bridge_config_path", lambda: tmp_path / "none_shared.json")
+    monkeypatch.setattr(nb, "_portable_helper_info_path", lambda: tmp_path / "none_shared_helper.json")
+    nb._STATE_OK_CACHE["cfg"] = None
     nb.reset_auto_state()
-    assert native_ops.available() is False
-    with pytest.raises(native_ops.NativeBridgeUnavailable):
-        native_ops.ensure_stdlib()
-    nb.reset_auto_state()
+    try:
+        assert native_ops.available() is False
+        with pytest.raises(native_ops.NativeBridgeUnavailable):
+            native_ops.ensure_stdlib()
+    finally:
+        nb._STATE_OK_CACHE["cfg"] = None
+        nb.reset_auto_state()
 
 
 # ---------------------------------------------------------------------------- auto-injection
@@ -553,24 +568,74 @@ def test_start_auto_watch_respects_disable(monkeypatch):
     assert nb.auto_enabled() is True
 
 
-def test_native_or_bridge_has_no_dead_file_bridge_fallback(monkeypatch):
+def test_native_op_has_no_dead_file_bridge_fallback(monkeypatch):
     from minworld_mcp import server
 
-    fallback_calls = []
-
-    def fail_dispatch(*a, **kw):
-        raise native_ops.NativeBridgeUnavailable("bridge down")
-
-    def fail_call_bridge(*a, **kw):
-        fallback_calls.append(a)
-        raise AssertionError("must not fall back to the offline file bridge")
-
-    monkeypatch.setattr(native_ops, "dispatch", fail_dispatch)
-    monkeypatch.setattr(server, "_call_bridge", fail_call_bridge)
+    assert not hasattr(server, "_call_bridge") and not hasattr(server, "_native_or_bridge")
+    monkeypatch.setattr(native_ops, "dispatch", lambda *a, **kw: (_ for _ in ()).throw(native_ops.NativeBridgeUnavailable("bridge down")))
     for action in ("ping", "player_pos", "teleport", "spawn_prefab", "notify", "set_model", "item_add_part"):
-        res = server._native_or_bridge("mw_ping", action, {})
+        res = server._native_op("mw_ping", action, {})
         d = res.structuredContent or {}
         assert d.get("offline") is True
         assert d.get("error", {}).get("code") == "NATIVE_BRIDGE_UNAVAILABLE"
         assert "mw_bridge_get_script" not in str(d)
-    assert not fallback_calls
+
+
+def test_server_mw_ping_and_lua_run_timeout_wiring(monkeypatch):
+    from minworld_mcp import server
+    seen = []
+    monkeypatch.setattr(server, "_native_op", lambda name, action, params=None, timeout_ms=5000: (
+        seen.append((name, action, timeout_ms)), "ok")[1])
+    assert server.mw_ping() == "ok"
+    assert seen == [("mw_ping", "ping", 10000)]
+
+    lua_calls = []
+    monkeypatch.setattr(nb, "try_lua", lambda code, timeout_ms=5000: (
+        lua_calls.append((code, timeout_ms)), {"ok": True, "results": [1], "via": "native_bridge"})[1])
+    r = server.mw_lua_run("return 1", confirm=True, timeout_ms=4321)
+    assert lua_calls == [("return 1", 4321)]
+    assert r.structuredContent["via"] == "native_bridge"
+
+
+def test_portable_mirror_isolation_and_pid_access_denied(tmp_path, monkeypatch):
+    import ctypes
+    monkeypatch.setenv("MW_RUNTIME_DIR", str(tmp_path / "iso"))
+    monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", tmp_path / "iso" / "native_bridge.json")
+    shared = tmp_path / "shared" / "native_bridge.json"
+    shared.parent.mkdir()
+    shared.write_text(json.dumps({"port": 9999, "token": "other"}), encoding="utf-8")
+    monkeypatch.setattr(nb, "_portable_bridge_config_path", lambda: shared)
+    assert nb._bridge_configs() == []
+
+    # Explicit MW_RUNTIME_DIR also prevents ensure_bridge_config / _write_info from touching portable mirrors.
+    monkeypatch.setattr(nh, "BRIDGE_CONFIG_PATH", tmp_path / "iso" / "native_bridge.json")
+    monkeypatch.setattr(nh, "HELPER_INFO_PATH", tmp_path / "iso" / "native_helper.json")
+    monkeypatch.setattr(nh, "portable_bridge_config_path", lambda: tmp_path / "shared" / "nh_bridge.json")
+    monkeypatch.setattr(nh, "portable_helper_info_path", lambda: tmp_path / "shared" / "nh_helper.json")
+    nh.ensure_bridge_config()
+    assert not (tmp_path / "shared" / "nh_bridge.json").exists()
+    nh._write_info({"pid": 123, "port": 1, "token": "t"})
+    assert not (tmp_path / "shared" / "nh_helper.json").exists()
+
+    # OpenProcess failing with ERROR_ACCESS_DENIED (5) means the elevated process IS alive.
+    monkeypatch.setattr(nh.kernel32, "OpenProcess", lambda *a, **k: None)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5)
+    assert nh._pid_alive(4321) is True
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 87)
+    assert nh._pid_alive(4321) is False
+
+
+def test_place_and_remove_box_truncation_flags(monkeypatch):
+    monkeypatch.setattr(native_ops, "MAX_BLOCKS", 10)
+    monkeypatch.setattr(native_ops, "_require_lua_state", lambda: {})
+    monkeypatch.setattr(native_ops, "dispatch", lambda op, p, timeout_ms=5000: {
+        "success": True, "done": len(p.get("blocks", [])), "failed": 0, "verified": len(p.get("blocks", [])),
+        "mismatch": 0, "recolored": 0,
+    })
+    box = {"x1": 1, "y1": 1, "z1": 1, "x2": 5, "y2": 5, "z2": 5}  # 5^3 = 125 cells
+    pr = native_ops.place_blocks(box=box, batch_per_tick=20)
+    assert pr["ok"] and pr["total"] == 10 and pr["requested_total"] == 125 and pr["truncated"] is True
+    rm = native_ops.block_remove(box=box)
+    assert rm["ok"] and rm["total"] == 10 and rm["requested_total"] == 125 and rm["truncated"] is True
+    pr2 = native_ops.place_blocks(box={"x1": 1, "y1": 1, "z1": 1, "x2": 2, "y2": 2, "z2": 2})
+    assert pr2["requested_total"] == 8 and pr2["truncated"] is False

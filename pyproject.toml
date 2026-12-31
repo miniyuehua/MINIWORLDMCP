@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "minworld-mcp"
-version = "0.4.0"
-description = "Standard MCP Server for MiniWorld UGC3.0 automation: injected native bridge (v2 protocol, dev mode), optional 7800 official MCP, in-process Lua bridge and 3D model pipeline"
+version = "0.5.0"
+description = "Standard MCP Server for MiniWorld UGC3.0 automation: injected native bridge (7801), optional 7800 official MCP, native FGUI/block/model tools and 3D model pipeline"
 requires-python = ">=3.10"
 dependencies = [
     "mcp>=1.12.0,<2",
@@ -19,6 +19,9 @@ dev = ["pytest>=8.0", "luaparser>=4.0", "lupa>=2.0"]
 
 [project.scripts]
 minworld-mcp = "minworld_mcp.server:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.setuptools]
 packages = ["minworld_mcp"]

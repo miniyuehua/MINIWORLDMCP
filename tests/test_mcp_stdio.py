@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 from pathlib import Path
 
@@ -13,11 +12,35 @@ from tests.test_model_tools import make_synthetic_glb
 
 REPO = Path(__file__).resolve().parent.parent
 
+EXPECTED_TOOLS = {
+    "mw_7800_blueprints", "mw_7800_component", "mw_7800_node", "mw_7800_prefabs",
+    "mw_7800_property_set", "mw_7800_resources", "mw_7800_script_set", "mw_7800_status", "mw_7800_ui",
+    "mw_axis_marker", "mw_block_get", "mw_block_place_blocks", "mw_block_remove_blocks",
+    "mw_fgui_act", "mw_fgui_find", "mw_fgui_hit", "mw_fgui_probe", "mw_fgui_snapshot",
+    "mw_game_launch", "mw_game_state", "mw_game_status", "mw_get_config", "mw_input_helper",
+    "mw_item_add_part", "mw_item_del_part", "mw_job_status", "mw_local_maps",
+    "mw_lua_exec", "mw_lua_run", "mw_mcp_audit_log", "mw_model_attach", "mw_model_discover_candidates",
+    "mw_model_import_auto", "mw_model_play_anim", "mw_model_prepare_package", "mw_model_recover",
+    "mw_model_remove_part", "mw_model_set", "mw_native_api", "mw_native_batch", "mw_native_capabilities",
+    "mw_native_clear_logs", "mw_native_inject", "mw_native_log_event", "mw_native_logs", "mw_native_lua",
+    "mw_native_modules", "mw_native_session", "mw_native_status", "mw_native_stream", "mw_native_wait",
+    "mw_native_watch", "mw_notify", "mw_official_mcp_call", "mw_official_mcp_status", "mw_official_tool",
+    "mw_open_map", "mw_ping", "mw_player_get_pos", "mw_player_teleport", "mw_probe_environment",
+    "mw_probe_lua_import_bindings", "mw_save_import_profile", "mw_spawn_prefab", "mw_ui_click",
+    "mw_ui_coord_convert", "mw_ui_fill_file_dialog", "mw_ui_hotkey", "mw_ui_list_windows",
+    "mw_ui_screenshot", "mw_ui_shot", "mw_ui_type_text", "mw_update_config", "mw_world_coords", "mw_world_to_screen",
+}
+
+REMOVED_FILE_BRIDGE_TOOLS = {
+    "mw_bridge_status", "mw_bridge_get_script", "mw_editor_live_view",
+    "mw_script_recipe", "mw_script_auto_install", "mw_script_inject_official",
+}
+
 
 async def _run_client_test(tmp_dir: Path):
     clean_env = dict(__import__("os").environ)
-    clean_env["MW_BRIDGE_DIR"] = str(tmp_dir / "empty_bridge_dir")
-    clean_env["MW_RUNTIME_DIR"] = str(tmp_dir / "isolated_runtime")  # 与真实运行环境隔离（避免命中在线原生桥/7800）
+    clean_env.pop("MW_BRIDGE_DIR", None)
+    clean_env["MW_RUNTIME_DIR"] = str(tmp_dir / "isolated_runtime")  # 与真实运行环境及共享镜像严格隔离
     params = StdioServerParameters(
         command=sys.executable,
         args=[str(REPO / "server.py")],
@@ -31,77 +54,45 @@ async def _run_client_test(tmp_dir: Path):
 
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
-            expected = {
-                "mw_bridge_status", "mw_bridge_get_script", "mw_ping", "mw_lua_exec",
-                "mw_model_prepare_package", "mw_model_import_auto", "mw_model_set",
-                "mw_model_attach", "mw_model_play_anim", "mw_item_add_part",
-                "mw_ui_screenshot", "mw_ui_click", "mw_ui_fill_file_dialog",
-                "mw_block_place_blocks", "mw_block_get", "mw_block_remove_blocks", "mw_spawn_prefab", "mw_save_import_profile",
-                "mw_fgui_probe", "mw_fgui_find", "mw_fgui_act", "mw_ui_coord_convert",
-                "mw_ui_shot", "mw_world_coords", "mw_axis_marker", "mw_official_tool",
-                "mw_game_status", "mw_game_launch", "mw_input_helper", "mw_editor_live_view",
-                "mw_script_recipe", "mw_script_auto_install",
-                "mw_official_mcp_status", "mw_official_mcp_call", "mw_script_inject_official",
-                "mw_lua_run",
-                "mw_7800_status", "mw_7800_resources", "mw_7800_prefabs", "mw_7800_node",
-                "mw_7800_component", "mw_7800_property_set", "mw_7800_ui",
-                "mw_7800_blueprints", "mw_7800_script_set",
-                "mw_native_status", "mw_native_inject", "mw_native_modules", "mw_native_lua",
-                "mw_native_capabilities", "mw_native_session", "mw_native_batch",
-                "mw_native_logs", "mw_native_clear_logs", "mw_native_log_event", "mw_native_api",
-                "mw_native_stream", "mw_native_watch", "mw_native_wait",
-                "mw_local_maps", "mw_open_map", "mw_game_state",
-                "mw_mcp_audit_log", "mw_job_status",
-            }
-            missing = expected - names
-            assert not missing, f"missing MCP tools: {missing}"
+            assert len(names) == 75
+            assert names == EXPECTED_TOOLS, f"tool set mismatch: extra={names - EXPECTED_TOOLS}, missing={EXPECTED_TOOLS - names}"
+            assert not (names & REMOVED_FILE_BRIDGE_TOOLS)
             # 校验所有工具都声明了 MCP 行为注解
             for t in tools.tools:
                 assert t.annotations is not None, f"tool {t.name} missing ToolAnnotations"
-            print(f"MCP stdio tools count: {len(names)}")
-
-            # 0. 一键自动注入 dry_run：返回规划坐标而不触碰真实鼠标
-            r0 = await session.call_tool("mw_script_auto_install", {"dry_run": True})
-            assert not r0.isError
-            assert r0.structuredContent["ok"] is True and len(r0.structuredContent["planned_input_steps"]) >= 5
 
             # 1. 非游戏工具：模型离线打包
             glb = tmp_dir / "box.glb"
             make_synthetic_glb(glb, height=1.0)
             r1 = await session.call_tool("mw_model_prepare_package", {"input_path": str(glb), "target_height": 2.0})
             assert not r1.isError
-            txt1 = r1.content[0].text
-            assert "import_file" in txt1 and "obj_zip" in txt1
+            assert "import_file" in r1.content[0].text and "obj_zip" in r1.content[0].text
             assert r1.structuredContent and r1.structuredContent.get("ok") is True
 
-            # 2. 离线状态下调用游戏桥：应返回结构化 offline=True 而不是崩溃
+            # 2. 离线状态下调用游戏桥：结构化 offline=True + NATIVE_BRIDGE_UNAVAILABLE，绝不引导回文件桥
             r2 = await session.call_tool("mw_ping", {})
             assert not r2.isError
             txt2 = r2.content[0].text
             assert "offline" in txt2 and "NATIVE_BRIDGE_UNAVAILABLE" in txt2
-            assert "mw_bridge_get_script" not in txt2
+            assert "mw_bridge_get_script" not in txt2 and "粘贴" not in txt2
 
             # 2b. 高权限 Lua 执行默认 confirm 守卫：业务拒绝 isError=False
             r2b = await session.call_tool("mw_lua_exec", {"code": "return 1"})
             assert not r2b.isError
             assert r2b.structuredContent["error"]["code"] == "CONFIRM_REQUIRED"
 
-            # 3. 生成 Lua 桥脚本（完整内容在 structuredContent，文本块为可读摘要）
-            r3 = await session.call_tool("mw_bridge_get_script", {"auto_copy": False, "include_code": True})
-            assert not r3.isError
-            script = r3.structuredContent["script_text"]
-            assert "DoPeriodicTask" in script and "mw_mcp_beacon.json" in script
-            assert "simulateClick" in script and "ui_coord_convert" in script
+            # 2c. 移除死路后的离线 FGUI 探测：同样结构化 offline 返回而非异常崩溃
+            r2c = await session.call_tool("mw_fgui_probe", {})
+            assert not r2c.isError and r2c.structuredContent.get("offline") is True
 
-            # 4. 列出桌面窗口工具可用
+            # 3. 列出桌面窗口工具可用
             r4 = await session.call_tool("mw_ui_list_windows", {})
             assert not r4.isError
 
-            # 5. 可查询日志：MCP 侧审计日志离线可用（游戏侧日志由原生桥提供）
+            # 4. 可查询日志：MCP 侧审计日志离线可用
             r5 = await session.call_tool("mw_mcp_audit_log", {"limit": 10})
             assert not r5.isError
             assert r5.structuredContent["ok"] is True and r5.structuredContent["count"] >= 1
-            print("MCP stdio end-to-end test PASSED")
 
 
 def test_mcp_stdio(tmp_path: Path):

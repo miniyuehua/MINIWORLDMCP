@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from . import fgui_client, winops
-from .bridge import BridgeError, FileBridge
+from .native_ops import NativeBridgeAdapter
 from .config import PROFILE_PATH, RUNTIME_DIR, RUNTIME_PROFILE_PATH, get_config
 from .model_tools import (
     candidate_model_strings,
@@ -33,7 +33,7 @@ def save_profile(profile: dict[str, Any]) -> Path:
     return RUNTIME_PROFILE_PATH
 
 
-def _run_steps(steps: list[dict[str, Any]], hwnd: int, bridge: FileBridge | None = None, allow_win32_fallback: bool = False) -> list[dict[str, Any]]:
+def _run_steps(steps: list[dict[str, Any]], hwnd: int, bridge: Any | None = None, allow_win32_fallback: bool = False) -> list[dict[str, Any]]:
     if bridge is not None:
         # run_semantic_steps 内部对纯 click 步骤走 DPI 感知 client_px 坐标，对 fgui_click 走引擎内点击
         if not allow_win32_fallback:
@@ -59,7 +59,7 @@ def _looks_like_asset_or_model_str(s: str) -> bool:
     return s.startswith(("r2_", "UGCObj_", "UGCOmod_", "UGCPackage_", "r1_", "r0_")) or s.isdigit()
 
 
-def _capture_id_from_clipboard(steps: list[dict[str, Any]], hwnd: int, bridge: FileBridge | None = None) -> str | None:
+def _capture_id_from_clipboard(steps: list[dict[str, Any]], hwnd: int, bridge: Any | None = None) -> str | None:
     before = winops.get_clipboard_text()
     winops.set_clipboard_text("")
     try:
@@ -72,15 +72,15 @@ def _capture_id_from_clipboard(steps: list[dict[str, Any]], hwnd: int, bridge: F
     return None
 
 
-def _try_lua_internal_import(bridge: FileBridge, package_path: str) -> dict[str, Any]:
+def _try_lua_internal_import(bridge: Any, package_path: str) -> dict[str, Any]:
     try:
         probe = bridge.call("probe_import_bindings", {}, timeout=12)
         return {"attempted": True, "lua_bindings": probe, "used_lua_import": False}
-    except BridgeError as e:
+    except Exception as e:
         return {"attempted": True, "error": str(e), "used_lua_import": False}
 
 
-def _verify_candidates_in_game(bridge: FileBridge, candidates: list[str], target: str = "host_player",
+def _verify_candidates_in_game(bridge: Any, candidates: list[str], target: str = "host_player",
                                apply_target: str | None = None) -> dict[str, Any] | None:
     if not candidates or not bridge.status()["online"]:
         return None
@@ -92,7 +92,7 @@ def _verify_candidates_in_game(bridge: FileBridge, candidates: list[str], target
         return {"error": str(e)}
 
 
-def _fgui_online(bridge: FileBridge) -> bool:
+def _fgui_online(bridge: Any) -> bool:
     try:
         pr = bridge.call("ui_probe", {}, timeout=8)
         return bool(isinstance(pr, dict) and pr.get("success") and (pr.get("caps") or {}).get("fgui_roots", 0) > 0)
@@ -129,7 +129,7 @@ def run_full_import(
             mstrs.extend(candidate_model_strings(asset_id))
         result["stages"]["input_id"] = {"model_str": model_str, "asset_id": asset_id}
         if apply_after:
-            br = FileBridge()
+            br = NativeBridgeAdapter()
             res = br.call("set_model", {"target": target, "candidates": mstrs, "method": "auto"}, timeout=45)
             result["stages"]["apply"] = res
             result["ok"] = bool(res.get("success"))
@@ -143,7 +143,7 @@ def run_full_import(
     result["stages"]["package"] = pkg
     import_file = pkg["import_file"]
 
-    br = FileBridge()
+    br = NativeBridgeAdapter()
     fgui_ok = _fgui_online(br)
     result["fgui_available"] = fgui_ok
 
@@ -196,7 +196,7 @@ def run_full_import(
 
 
 def _finish_ui_import_steps(
-    br: FileBridge, hwnd: int, import_file: str, result: dict[str, Any],
+    br: Any, hwnd: int, import_file: str, result: dict[str, Any],
     steps_before: list[dict[str, Any]], use_profile_after: list[dict[str, Any]],
     use_copy_steps: list[dict[str, Any]], profile: dict[str, Any], steps_already_run: bool,
     apply_target: str = "host_player",

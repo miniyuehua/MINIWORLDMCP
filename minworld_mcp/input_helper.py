@@ -88,8 +88,11 @@ def _pid_alive(pid: int) -> bool:
         if h:
             win32api.CloseHandle(h)
             return True
-    except Exception:
-        pass
+    except Exception as e:
+        # pywin32 raises pywintypes.error with .winerror == 5 (ERROR_ACCESS_DENIED) when the
+        # target process is elevated across a privilege boundary; it is still alive.
+        if getattr(e, "winerror", None) == 5:
+            return True
     return False
 
 

@@ -3,19 +3,36 @@
 -- Deployed by minworld_mcp.native_ops into an isolated registry-backed Lua session
 -- (never into _G), so it does not leak into map save data and survives only inside the
 -- bridge session. Every op returns a plain Lua table that the bridge serializes to JSON.
--- Only public game Lua APIs (Player / Actor / GameObject / Model / Block / Item / Chat) are used.
+-- Uses official UGC framework service modules (package.loaded["luascript.ugc.framework.services.*"])
+-- with global fallback, because the engine's main Lua state does not expose sandbox globals like Player/Block/Actor.
 --
 -- The loader executes this chunk inside the session environment; session `__index` is _G.
 
 __MW = {}
 local M = __MW
-M.version = "1.3"
+M.version = "1.4.1"
 M.ops = {}
 local ops = M.ops
 
+-- Resolve official UGC framework services from package.loaded first (engine main state),
+-- falling back to the sandbox global when called in a script environment.
+local function ugc_service(name, global_name)
+    local pl = package and package.loaded
+    if type(pl) == "table" then
+        local m = pl["luascript.ugc.framework.services." .. name]
+        if type(m) == "table" then return m end
+    end
+    local g = rawget(_G, global_name or name)
+    if type(g) == "table" then return g end
+    return nil
+end
+
 local function host_uin()
-    local ok, uin = pcall(function() return Player:GetHostUin() end)
-    if ok then return uin end
+    local P = ugc_service("Player")
+    if P then
+        local ok, uin = pcall(function() return P:GetHostUin() end)
+        if ok and uin ~= nil then return uin end
+    end
     return nil
 end
 
@@ -44,7 +61,9 @@ local function vec3(v)
 end
 
 local function get_model_comp(objId)
-    local ok, obj = pcall(function() return GameObject:FindObject(objId) end)
+    local GO = ugc_service("GameObjectService", "GameObject")
+    if not GO or not GO.FindObject then return nil, "GameObjectService not available" end
+    local ok, obj = pcall(function() return GO:FindObject(objId) end)
     if not ok or not obj then return nil, "FindObject failed for " .. tostring(objId) end
     local ok2, mc = pcall(function() return obj:GetComponent("Model") end)
     if not ok2 or not mc then return nil, "Model component missing for " .. tostring(objId) end
@@ -75,7 +94,15 @@ function ops.probe(p)
         backend = "native_bridge",
         version = M.version,
         globals_types = found,
-        host_uin = okUin and uin or nil,
+        services = (function()
+            local st = {}
+            for _, n in ipairs({ "Block", "Player", "Actor", "Chat", "Item", "Mod", "GameObjectService" }) do
+                st[n] = ugc_service(n, n ~= "GameObjectService" and n or "GameObject") ~= nil
+            end
+            st.groot = type(rawget(_G, "GRoot")) == "table"
+            return st
+        end)(),
+        host_uin = (function() local u = host_uin(); return u end)() or (okUin and uin or nil),
     }
 end
 
@@ -95,24 +122,57 @@ end
 -- ---------------------------------------------------------------------------
 -- player / world
 -- ---------------------------------------------------------------------------
+local function pos_xyz(r1, r2, r3)
+    if type(r1) == "number" then return r1, tonumber(r2), tonumber(r3) end
+    if type(r1) == "table" or type(r1) == "userdata" then
+        local okx, x = pcall(function() return r1.x end)
+        local oky, y = pcall(function() return r1.y end)
+        local okz, z = pcall(function() return r1.z end)
+        if okx and x ~= nil then return tonumber(x) or x, tonumber(y), tonumber(z) end
+    end
+    return nil, nil, nil
+end
+
+local function read_pos(id)
+    local A = ugc_service("Actor")
+    if A then
+        local ok, x, y, z = pcall(function() return A:GetPosition(id) end)
+        if ok then
+            local px, py, pz = pos_xyz(x, y, z)
+            if px ~= nil then return px, py, pz end
+        end
+    end
+    local P = ugc_service("Player")
+    if P and P.GetPosition then
+        local ok, x, y, z = pcall(function() return P:GetPosition(id) end)
+        if ok then
+            local px, py, pz = pos_xyz(x, y, z)
+            if px ~= nil then return px, py, pz end
+        end
+    end
+    return nil
+end
+
 function ops.player_pos(p)
     local id = resolve_obj(p.target)
-    local ok1, pos = pcall(function() return Actor:GetPosition(id) end)
-    if ok1 and pos ~= nil then return { success = true, target = id, pos = vec3(pos) } end
-    local ok2, pos2 = pcall(function() return Player:GetPosition(id) end)
-    if ok2 and pos2 ~= nil then return { success = true, target = id, pos = vec3(pos2) } end
-    return { success = false, target = id, error = "position query failed" }
+    local x, y, z = read_pos(id)
+    if x ~= nil then return { success = true, target = id, pos = { x = x, y = y, z = z } } end
+    return { success = false, target = id, error = "position query failed (UGC Actor service)" }
 end
 
 function ops.teleport(p)
     local id = resolve_obj(p.target)
     local x, y, z = tonumber(p.x) or 0, tonumber(p.y) or 0, tonumber(p.z) or 0
-    local tries = {
-        { "Player:SetPosition(id,x,y,z)", function() return Player:SetPosition(id, x, y, z) end },
-        { "Player:SetPosition(id,vec)", function() return Player:SetPosition(id, { x = x, y = y, z = z }) end },
-        { "Actor:SetPosition(id,x,y,z)", function() return Actor:SetPosition(id, x, y, z) end },
-        { "Actor:SetPosition(id,vec)", function() return Actor:SetPosition(id, { x = x, y = y, z = z }) end },
-    }
+    local tries = {}
+    local A = ugc_service("Actor")
+    local P = ugc_service("Player")
+    if A then
+        table.insert(tries, { "Actor:SetPosition(x,y,z)", function() return A:SetPosition(id, x, y, z) end })
+        table.insert(tries, { "Actor:SetPosition(vec)", function() return A:SetPosition(id, { x = x, y = y, z = z }) end })
+    end
+    if P and P.SetPosition then
+        table.insert(tries, { "Player:SetPosition(x,y,z)", function() return P:SetPosition(id, x, y, z) end })
+    end
     local log = {}
     for _, t in ipairs(tries) do
         local ok, ret = pcall(t[2])
@@ -126,8 +186,12 @@ end
 
 function ops.notify(p)
     local msg = tostring(p.msg or "Hello from MiniWorld MCP")
-    local ok = pcall(function() Chat:SendSystemMsg(msg) end)
-    return { success = ok, msg = msg }
+    local C = ugc_service("Chat")
+    if C then
+        local ok, ret = pcall(function() return C:SendSystemMsg(msg) end)
+        if ok then return { success = ret ~= false, msg = msg, via = "Chat:SendSystemMsg" } end
+    end
+    return { success = false, msg = msg, error = "Chat service SendSystemMsg unavailable" }
 end
 
 -- ---------------------------------------------------------------------------
@@ -138,12 +202,8 @@ end
 -- the global `Block` table only exists inside the sandbox script environment.
 -- ---------------------------------------------------------------------------
 local function block_service()
-    local pl = package and package.loaded
-    if type(pl) == "table" then
-        local m = pl["luascript.ugc.framework.services.Block"]
-        if type(m) == "table" and type(m.PlaceBlock) == "function" then return m end
-    end
-    if type(Block) == "table" and type(Block.PlaceBlock) == "function" then return Block end
+    local m = ugc_service("Block")
+    if m and type(m.PlaceBlock) == "function" then return m end
     return nil
 end
 
@@ -276,7 +336,9 @@ function ops.set_model(p)
 
     if method == "actor" or method == "auto" then
         for _, m in ipairs(list) do
-            local ok, ret = pcall(function() return Actor:ChangeCustomModel(id, m) end)
+            local A = ugc_service("Actor")
+            if not A or not A.ChangeCustomModel then break end
+            local ok, ret = pcall(function() return A:ChangeCustomModel(id, m) end)
             table.insert(attempts, { method = "Actor:ChangeCustomModel", model_str = m, ok = ok, accepted = ok and ret ~= false })
             if ok and ret ~= false then
                 return { success = true, method = "Actor:ChangeCustomModel", model_str = m, objid = id, attempts = attempts }
@@ -367,13 +429,19 @@ function ops.play_anim(p)
         local ok = pcall(function() mc:PlayAni(tag, speed, isLoop) end)
         if ok then return { success = true, method = "Model:PlayAni", anim = tag } end
     end
-    local ok2 = pcall(function() Actor:PlayAnim(id, tag) end)
-    return { success = ok2, method = "Actor:PlayAnim", anim = tag }
+    local A = ugc_service("Actor")
+    if A and A.PlayAnim then
+        local ok2, ret = pcall(function() return A:PlayAnim(id, tag) end)
+        return { success = ok2 and ret ~= false, method = "Actor:PlayAnim", anim = tag }
+    end
+    return { success = false, method = "Actor:PlayAnim", anim = tag, error = "play anim unavailable" }
 end
 
 function ops.recover_model(p)
     local id = resolve_obj(p.target)
-    local ok, ret = pcall(function() return Actor:RecoverinitialModel(id) end)
+    local A = ugc_service("Actor")
+    if not A or not A.RecoverinitialModel then return { success = false, target = id, error = "Actor service unavailable" } end
+    local ok, ret = pcall(function() return A:RecoverinitialModel(id) end)
     return { success = ok and ret ~= false, target = id }
 end
 
@@ -383,21 +451,24 @@ function ops.spawn_prefab(p)
     local trigger = p.trigger == true
     local worldId = p.world_id and tonumber(p.world_id) or nil
 
+    local GO = ugc_service("GameObjectService", "GameObject")
+    if not GO then return { success = false, error = "GameObjectService not available" } end
     if type(p.prefab_id) == "string" and not tonumber(p.prefab_id) then
         local out = {}
         for _ = 1, num do
-            local ok, obj = pcall(function() return GameObject:CreatePrefabInst(p.prefab_id, worldId, x, y, z, trigger) end)
+            local ok, obj = pcall(function() return GO:CreatePrefabInst(p.prefab_id, worldId, x, y, z, trigger) end)
             if ok and obj then
                 local okId, oid = pcall(function() return obj:GetId() end)
                 table.insert(out, okId and oid or tostring(obj))
             end
         end
-        return { success = #out > 0, method = "GameObject:CreatePrefabInst", objids = out }
+        return { success = #out > 0, method = "GameObjectService:CreatePrefabInst", objids = out }
     end
 
     local prefabId = tonumber(p.prefab_id) or p.prefab_id
-    if p.asset_id and type(Mod) == "table" and type(Mod.GetCfgIdByAssetId) == "function" then
-        local okA, cfg = pcall(function() return Mod:GetCfgIdByAssetId(tostring(p.asset_id)) end)
+    local ModSvc = ugc_service("Mod")
+    if p.asset_id and ModSvc and type(ModSvc.GetCfgIdByAssetId) == "function" then
+        local okA, cfg = pcall(function() return ModSvc:GetCfgIdByAssetId(tostring(p.asset_id)) end)
         if okA and cfg then prefabId = cfg end
     end
     local objType = p.object_type
@@ -406,7 +477,7 @@ function ops.spawn_prefab(p)
     end
     objType = tonumber(objType) or (type(ObjType) == "table" and ObjType.Mob) or 1
 
-    local ok, objs = pcall(function() return GameObject:CreatePrefab(objType, prefabId, x, y, z, num, trigger, worldId) end)
+    local ok, objs = pcall(function() return GO:CreatePrefab(objType, prefabId, x, y, z, num, trigger, worldId) end)
     local ids = {}
     if ok and type(objs) == "table" then
         for _, o in ipairs(objs) do
@@ -419,7 +490,7 @@ function ops.spawn_prefab(p)
         end
     end
     return {
-        success = ok and #ids > 0, method = "GameObject:CreatePrefab",
+        success = ok and #ids > 0, method = "GameObjectService:CreatePrefab",
         object_type = objType, prefab_id = prefabId, objids = ids,
     }
 end
@@ -432,20 +503,24 @@ function ops.item_add_part(p)
     local offset = type(p.offset) == "table" and p.offset or { x = 0, y = 0, z = 0 }
     local rot = type(p.rot) == "table" and p.rot or { x = 0, y = 0, z = 0 }
     local scale = type(p.scale) == "table" and p.scale or { x = 1, y = 1, z = 1 }
+    local It = ugc_service("Item")
+    if not It then return { success = false, error = "Item service not available" } end
     local ok1, ret1 = pcall(function()
-        return Item:AddSubModelPart(instId, partName, boneName, modelStr, offset, rot, scale)
+        return It:AddSubModelPart(instId, partName, boneName, modelStr, offset, rot, scale)
     end)
     if ok1 then
         return { success = ret1 ~= false, method = "Item:AddSubModelPart(vec)", accepted = ret1 ~= false }
     end
-    local ok2, ret2 = pcall(function() return Item:AddSubModelPart(instId, partName, boneName, modelStr) end)
+    local ok2, ret2 = pcall(function() return It:AddSubModelPart(instId, partName, boneName, modelStr) end)
     return { success = ok2 and ret2 ~= false, method = "Item:AddSubModelPart(basic)", accepted = ok2 and ret2 ~= false }
 end
 
 function ops.item_del_part(p)
     local instId = tonumber(p.inst_id) or p.inst_id
     local key = p.part_name or p.index or 1
-    local ok, ret = pcall(function() return Item:DeleteSubModelPart(instId, key) end)
+    local It = ugc_service("Item")
+    if not It then return { success = false, error = "Item service not available" } end
+    local ok, ret = pcall(function() return It:DeleteSubModelPart(instId, key) end)
     return { success = ok and ret ~= false, accepted = ok and ret ~= false }
 end
 
@@ -553,6 +628,659 @@ function ops.game_state(p)
         st.loading = (type(lg) == "userdata")
     end
     return { success = true, state = st }
+end
+
+-- ---------------------------------------------------------------------------
+-- FGUI semantic tree / internal click (runs in the engine main Lua state via GRoot.getInstance)
+-- Coordinates: fgui logical space (root getWidth/getHeight), client_px, screen_px.
+-- ---------------------------------------------------------------------------
+M.ui_uid_seq = M.ui_uid_seq or 0
+M.ui_uid_meta = M.ui_uid_meta or {}
+M.ui_epoch = M.ui_epoch or 0
+M.axis_markers = M.axis_markers or {}
+
+local unpack_ = unpack or table.unpack
+
+local function safeIndex(obj, key)
+    if obj == nil then return nil end
+    local ok, v = pcall(function() return obj[key] end)
+    if ok then return v end
+    return nil
+end
+
+local function callMethod(obj, name, ...)
+    local fn = safeIndex(obj, name)
+    if type(fn) ~= "function" then return false end
+    local n = select("#", ...)
+    local args = {...}
+    local ok, a, b, c, d = pcall(function() return fn(obj, unpack_(args, 1, n)) end)
+    if ok then return true, a, b, c, d end
+    local ok2, a2, b2, c2, d2 = pcall(function() return fn(unpack_(args, 1, n)) end)
+    if ok2 then return true, a2, b2, c2, d2 end
+    return false
+end
+
+local function toSafe(v, depth, seen)
+    local tv = type(v)
+    if tv == "string" or tv == "number" or tv == "boolean" or tv == "nil" then return v end
+    if tv == "table" then
+        if depth <= 0 then return "<table>" end
+        seen = seen or {}
+        if seen[v] then return "<cycle>" end
+        seen[v] = true
+        local out, count = {}, 0
+        for k, val in pairs(v) do
+            count = count + 1
+            if count > 80 then out.__truncated = true; break end
+            local key = (type(k) == "string" or type(k) == "number") and k or tostring(k)
+            out[key] = toSafe(val, depth - 1, seen)
+        end
+        seen[v] = nil
+        return out
+    end
+    return "<" .. tv .. ">"
+end
+
+local function ptXY(p, extraY)
+    if type(p) == "number" and type(extraY) == "number" then return p, extraY end
+    if p == nil then return nil, nil end
+    local x, y = safeIndex(p, "x"), safeIndex(p, "y")
+    if x == nil then x = safeIndex(p, "X") end
+    if y == nil then y = safeIndex(p, "Y") end
+    if type(x) == "number" and type(y) == "number" then return x, y end
+    local ok, gx, gy = callMethod(p, "getX")
+    local ok2, gy2 = callMethod(p, "getY")
+    if ok and ok2 and type(gx) == "number" and type(gy2) == "number" then return gx, gy2 end
+    return nil, nil
+end
+
+local function normalizeRootObj(g)
+    if g == nil then return nil end
+    if type(g) == "table" then
+        local ok, inst = callMethod(g, "getInstance")
+        if ok and (type(inst) == "userdata" or type(inst) == "table") then return inst end
+    end
+    return g
+end
+
+local function fguiRoots(rootSelector)
+    local roots, seen, names = {}, {}, {}
+    if rootSelector and rootSelector ~= "" and rootSelector ~= "all" then
+        local sel = tostring(rootSelector)
+        if sel == "root" or sel == "GRoot" or sel == "groot" then names = { "GRoot" } else names = { sel } end
+    else
+        names = { "GRoot" }
+    end
+    for _, gn in ipairs(names) do
+        local g = rawget(_G, gn)
+        local r = normalizeRootObj(g)
+        if r ~= nil then
+            local key = tostring(r)
+            if not seen[key] then
+                seen[key] = true
+                local label = gn == "GRoot" and "groot" or gn
+                table.insert(roots, { name = label, obj = r })
+            end
+        end
+    end
+    return roots
+end
+
+local function nodeWH(node)
+    local ok, w = callMethod(node, "getWidth")
+    local ok2, h = callMethod(node, "getHeight")
+    w = tonumber(ok and w or nil); h = tonumber(ok2 and h or nil)
+    if w and h then return w, h end
+    local oks, s, sy = callMethod(node, "getSize")
+    if oks and s ~= nil then
+        local sx, sy2 = ptXY(s, sy)
+        if sx then return sx, sy2 end
+    end
+    return tonumber(safeIndex(node, "width")) or tonumber(safeIndex(node, "w")),
+           tonumber(safeIndex(node, "height")) or tonumber(safeIndex(node, "h"))
+end
+
+local function rootWH(r) return nodeWH(r.obj) end
+
+local function childCount(node)
+    local ok, n = callMethod(node, "getNumChildren")
+    if ok and type(n) == "number" then return n, "method" end
+    local okc, n2 = callMethod(node, "getChildCount")
+    if okc and type(n2) == "number" then return n2, "method" end
+    local nc = safeIndex(node, "numChildren")
+    if type(nc) == "number" then return nc, "method" end
+    if type(nc) == "function" then
+        local okf, v = callMethod(node, "numChildren")
+        if okf and type(v) == "number" then return v, "method" end
+    end
+    local kids = safeIndex(node, "children")
+    if type(kids) == "table" then return #kids, "array" end
+    return 0, "none"
+end
+
+local function childAt(node, i, mode)
+    if mode == "array" then
+        local kids = safeIndex(node, "children")
+        if type(kids) == "table" then return kids[i + 1] end
+        return nil
+    end
+    local ok, c = callMethod(node, "getChildAt", i)
+    if ok then return c end
+    return nil
+end
+
+local function nodeText(node)
+    for _, m in ipairs({ "getText", "getTitle" }) do
+        local ok, t = callMethod(node, m)
+        if ok and type(t) == "string" and t ~= "" then return t end
+    end
+    for _, k in ipairs({ "text", "title" }) do
+        local v = safeIndex(node, k)
+        if type(v) == "string" and v ~= "" then return v end
+    end
+    return ""
+end
+
+local function nodeName(node)
+    local ok, n = callMethod(node, "getName")
+    if ok and type(n) == "string" and n ~= "" then return n end
+    local s = safeIndex(node, "name")
+    if type(s) == "string" then return s end
+    return ""
+end
+
+local function nodeClass(node)
+    local s = tostring(node)
+    local short = string.match(s, "([%w_.]+):?%s*0x")
+    if short and short ~= "userdata" and short ~= "table" then return short end
+    local c = safeIndex(node, "className") or safeIndex(node, "cls")
+    if type(c) == "string" and c ~= "" then return c end
+    -- Real miniui userdata tostring is "userdata: 0x..." and tolua metatables hide the class
+    -- name; infer a stable miniui class label from method signatures instead.
+    if type(safeIndex(node, "getFuiInput")) == "function" then return "miniui.GTextInput" end
+    if type(safeIndex(node, "getTitle")) == "function" or type(safeIndex(node, "getTextField")) == "function" then
+        return "miniui.GButton"
+    end
+    if type(safeIndex(node, "numChildren")) == "function" or type(safeIndex(node, "getChildAt")) == "function" then
+        return "miniui.GComponent"
+    end
+    if type(safeIndex(node, "getText")) == "function" then return "miniui.GText" end
+    return type(node) == "userdata" and "miniui.GObject" or "GObject"
+end
+
+local function nodeGlobalRect(node)
+    local w, h = nodeWH(node)
+    w = w or 0; h = h or 0
+    local gx, gy = nil, nil
+    local okL, lx, ly = callMethod(node, "localToGlobal", { x = 0, y = 0 })
+    if okL then gx, gy = ptXY(lx, ly) end
+    if not gx then
+        local okL2, lx2, ly2 = callMethod(node, "localToGlobal", 0, 0)
+        if okL2 then gx, gy = ptXY(lx2, ly2) end
+    end
+    if not gx then
+        local okP, lg, lgy = callMethod(node, "getLogicalGlobalPos")
+        if okP then gx, gy = ptXY(lg, lgy) end
+    end
+    if not gx then
+        gx, gy = 0, 0
+        local cur, depth = node, 0
+        while cur ~= nil and depth < 64 do
+            local _, x = callMethod(cur, "getX")
+            local _, y = callMethod(cur, "getY")
+            if type(x) ~= "number" then x = tonumber(safeIndex(cur, "x")) or 0 end
+            if type(y) ~= "number" then y = tonumber(safeIndex(cur, "y")) or 0 end
+            gx, gy = gx + x, gy + y
+            local okP, parent = callMethod(cur, "getParent")
+            cur = (okP and parent) or safeIndex(cur, "parent")
+            depth = depth + 1
+        end
+    end
+    return { x = gx, y = gy, w = w, h = h, cx = gx + w * 0.5, cy = gy + h * 0.5 }
+end
+
+local function nodeVisible(node)
+    local ok, v = callMethod(node, "isVisible")
+    if ok and type(v) == "boolean" then return v end
+    local vis = safeIndex(node, "visible")
+    if type(vis) == "boolean" then return vis end
+    return true
+end
+
+local GUARD_WORDS = { "购买", "充值", "支付", "删除", "发布", "退出", "分享", "解散", "举报", "清空", "销毁", "覆盖" }
+local GUARD_METHODS = { "delete", "remove", "destroy", "buy", "pay", "quit", "exit", "clear", "reset", "cover" }
+
+local function needsConfirmForText(text)
+    for _, w in ipairs(GUARD_WORDS) do
+        if string.find(text or "", w, 1, true) then return true, w end
+    end
+    return false, nil
+end
+
+local function buildNodeInfo(node, rootName, indices, depth, interactiveFilter)
+    local rect = nodeGlobalRect(node)
+    local name, text, cls, vis = nodeName(node), nodeText(node), nodeClass(node), nodeVisible(node)
+    local touchable = safeIndex(node, "touchable")
+    if type(touchable) == "function" then touchable = select(2, callMethod(node, "touchable")) end
+    local interactive = (touchable == true) or string.find(cls, "Button", 1, true) ~= nil
+        or string.find(cls, "TextInput", 1, true) ~= nil or (text ~= "")
+    local path = rootName
+    for _, idx in ipairs(indices) do path = path .. "/" .. tostring(idx) end
+    local include = (not interactiveFilter) or interactive or text ~= ""
+    if not include then return nil, false end
+    M.ui_uid_seq = M.ui_uid_seq + 1
+    local uid = "u" .. tostring(M.ui_uid_seq)
+    M.ui_uid_meta[uid] = { path = path, name = name }
+    return {
+        ref = uid, path = path, name = name, cls = cls, text = text,
+        visible = vis, interactive = interactive, depth = depth,
+        rect = { x = rect.x, y = rect.y, w = rect.w, h = rect.h },
+        center = { x = rect.cx, y = rect.cy },
+        root = rootName,
+    }, true
+end
+
+local function walkFGUIRoot(rootInfo, opts, out, budget)
+    local maxDepth = opts.max_depth or 6
+    local maxNodes = opts.max_nodes or 250
+    local interactiveFilter = opts.filter == "interactive"
+    local n = 0
+    local function visit(node, indices, depth)
+        if n >= budget.left or #out >= maxNodes then budget.truncated = true; return end
+        n, budget.left = n + 1, budget.left - 1
+        local info, include = buildNodeInfo(node, rootInfo.name, indices, depth, interactiveFilter)
+        if include and info then table.insert(out, info) end
+        if depth < maxDepth then
+            local cnt, mode = childCount(node)
+            for i = 0, cnt - 1 do
+                if #out >= maxNodes or budget.left <= 0 then budget.truncated = true; break end
+                local child = childAt(node, i, mode)
+                if child ~= nil then
+                    local nextIdx = {}
+                    for j = 1, #indices do nextIdx[j] = indices[j] end
+                    table.insert(nextIdx, i)
+                    visit(child, nextIdx, depth + 1)
+                end
+            end
+        end
+    end
+    visit(rootInfo.obj, {}, 0)
+    return n
+end
+
+local function findNodesMatching(p)
+    local matches = {}
+    local maxMatches = tonumber(p.limit) or 200
+    local budget = { left = tonumber(p.max_nodes) or 20000, truncated = false }
+    local tmp = {}
+    for _, r in ipairs(fguiRoots(p.root or "all")) do
+        walkFGUIRoot(r, { max_depth = tonumber(p.depth) or 16, max_nodes = math.max(20000, maxMatches * 100), filter = "all" }, tmp, budget)
+    end
+    local function plainHas(s, needle) return type(s) == "string" and string.find(s, needle, 1, true) ~= nil end
+    for _, info in ipairs(tmp) do
+        local ok = true
+        if p.name and p.name ~= "" and not plainHas(info.name, tostring(p.name)) then ok = false end
+        if ok and p.text and p.text ~= "" and not plainHas(info.text, tostring(p.text)) then ok = false end
+        if ok and p.cls and p.cls ~= "" and not plainHas(info.cls, tostring(p.cls)) then ok = false end
+        if ok and p.path and p.path ~= "" and info.path ~= tostring(p.path) then ok = false end
+        if ok and info.visible == false and p.include_hidden ~= true then ok = false end
+        if ok then
+            table.insert(matches, info)
+            if #matches >= maxMatches then break end
+        end
+    end
+    return matches
+end
+
+local function resolveUINode(target)
+    if target == nil or type(target) ~= "table" then return nil, "INVALID_PARAMS", "target must be {ref?, path?} table" end
+    local path, ref = target.path, target.ref
+    if path == nil and ref ~= nil and M.ui_uid_meta[tostring(ref)] then path = M.ui_uid_meta[tostring(ref)].path end
+    if type(path) ~= "string" or path == "" then return nil, "STALE_REF", "target missing path/ref; call ui_find or ui_snapshot first" end
+    local segs = {}
+    for s in string.gmatch(path, "[^/]+") do table.insert(segs, s) end
+    local rootName = table.remove(segs, 1)
+    local roots = fguiRoots(rootName)
+    local root = roots[1]
+    if not root or root.name ~= rootName then return nil, "STALE_REF", "root " .. tostring(rootName) .. " no longer available" end
+    local node = root.obj
+    for _, s in ipairs(segs) do
+        local idx = tonumber(s)
+        if not idx then return nil, "INVALID_PARAMS", "invalid path segment " .. tostring(s) end
+        local cnt, mode = childCount(node)
+        if idx < 0 or idx >= cnt then return nil, "STALE_REF", "child index out of range" end
+        node = childAt(node, idx, mode)
+        if node == nil then return nil, "STALE_REF", "child node vanished at " .. path end
+    end
+    if ref ~= nil and M.ui_uid_meta[tostring(ref)] and M.ui_uid_meta[tostring(ref)].name ~= "" then
+        local expected = M.ui_uid_meta[tostring(ref)].name
+        local nowName = nodeName(node)
+        if nowName ~= expected then
+            return nil, "STALE_REF", "node identity changed at " .. path
+        end
+    end
+    return node, nil, nil
+end
+
+function ops.ui_probe(p)
+    local caps, rootsInfo = {}, {}
+    for _, r in ipairs(fguiRoots("all")) do
+        local w, h = rootWH(r)
+        local procOk, proc = callMethod(r.obj, "getInputProcessor")
+        table.insert(rootsInfo, {
+            name = r.name, w = w, h = h,
+            has_getObjByPos = type(safeIndex(r.obj, "getObjByPos")) == "function",
+            simulateClick = procOk and proc ~= nil and type(safeIndex(proc, "simulateClick")) == "function" or false,
+        })
+    end
+    caps.fgui_roots = #rootsInfo
+    caps.snapshot_global = type(rawget(_G, "Snapshot")) ~= "nil"
+    caps.require = type(rawget(_G, "require")) == "function"
+    return {
+        success = true, roots = rootsInfo, caps = caps,
+        coordinate_spaces = {
+            fgui = "FGUI 根逻辑坐标（root w x h，与 DPI/分辨率无关）",
+            client_px = "Windows 客户区物理像素",
+            screen_px = "Windows 屏幕物理像素",
+        },
+    }
+end
+
+function ops.ui_snapshot(p)
+    M.ui_epoch = M.ui_epoch + 1
+    local nodes = {}
+    local maxNodes = tonumber(p.max_nodes) or 250
+    local budget = { left = math.min(maxNodes * 8, 20000), truncated = false }
+    local rw, rh = nil, nil
+    for _, r in ipairs(fguiRoots(p.root or "all")) do
+        if not rw then rw, rh = rootWH(r) end
+        walkFGUIRoot(r, { max_depth = tonumber(p.max_depth) or 6, max_nodes = maxNodes, filter = p.filter }, nodes, budget)
+    end
+    return {
+        success = true, epoch = M.ui_epoch, size = { w = rw, h = rh }, count = #nodes,
+        truncated = budget.truncated or (#nodes >= maxNodes), nodes = nodes,
+    }
+end
+
+function ops.ui_find(p)
+    local matches = findNodesMatching(p or {})
+    return { success = true, count = #matches, matches = matches }
+end
+
+function ops.ui_hit(p)
+    local x, y = tonumber(p.x), tonumber(p.y)
+    if not x or not y then return { success = false, error_code = "INVALID_PARAMS", error = "x,y (fgui logical coords) required" } end
+    for _, r in ipairs(fguiRoots(p.root or "GRoot")) do
+        local ok, obj = callMethod(r.obj, "getObjByPos", { x = x, y = y })
+        if (not ok or obj == nil) then ok, obj = callMethod(r.obj, "getObjByPos", x, y) end
+        if ok and obj ~= nil then
+            local chain, cur = {}, obj
+            while cur ~= nil and tostring(cur) ~= tostring(r.obj) and #chain < 64 do
+                local okP, parent = callMethod(cur, "getParent")
+                parent = (okP and parent) or safeIndex(cur, "parent")
+                if parent == nil then break end
+                local cnt, mode = childCount(parent)
+                local foundIdx = nil
+                for ci = 0, cnt - 1 do
+                    local c = childAt(parent, ci, mode)
+                    if c ~= nil and tostring(c) == tostring(cur) then foundIdx = ci; break end
+                end
+                if foundIdx == nil then break end
+                table.insert(chain, 1, foundIdx)
+                cur = parent
+            end
+            local path = r.name
+            for _, idx in ipairs(chain) do path = path .. "/" .. tostring(idx) end
+            local info = buildNodeInfo(obj, r.name, {}, 0, false)
+            if info then
+                info.path = path
+                M.ui_uid_meta[info.ref] = { path = path, name = info.name }
+                return { success = true, target = info, root = r.name }
+            end
+        end
+    end
+    return { success = false, error_code = "NOT_FOUND", error = "no FGUI node hit at logical (" .. tostring(x) .. "," .. tostring(y) .. ")" }
+end
+
+function ops.ui_act(p)
+    local target = p.target
+    if p.ref or p.path then target = { ref = p.ref, path = p.path } end
+    local op = tostring(p.op or "click")
+    if op == "back" then
+        local mm = rawget(_G, "MiniUIManager")
+        local ok = callMethod(mm, "OnAccelKey_Escape") or callMethod(mm, "OnAccelKey_Escape", 27)
+        return { success = ok == true, op = "back" }
+    end
+    local node, errCode, errMsg = resolveUINode(target)
+    if not node then return { success = false, error_code = errCode, error = errMsg } end
+    local labelText = nodeText(node) .. " " .. nodeName(node)
+    local needGuard, hitWord = needsConfirmForText(labelText)
+    if op == "invoke" then
+        local m = string.lower(tostring(p.method or ""))
+        for _, gm in ipairs(GUARD_METHODS) do
+            if string.find(m, gm, 1, true) then needGuard, hitWord = true, gm end
+        end
+    end
+    if needGuard and p.confirm ~= true then
+        return { success = false, error_code = "CONFIRM_REQUIRED", error = "操作涉及敏感词/危险方法 '" .. tostring(hitWord) .. "'，需 confirm=true" }
+    end
+    if op == "click" then
+        local roots = fguiRoots("GRoot")
+        for _, r in ipairs(roots) do
+            local okP, proc = callMethod(r.obj, "getInputProcessor")
+            if okP and proc ~= nil and type(safeIndex(proc, "simulateClick")) == "function" then
+                local okC = callMethod(proc, "simulateClick", node)
+                if okC then return { success = true, op = "click", method = "InputProcessor:simulateClick", inside_lua = true, bypass_uipi = true } end
+            end
+        end
+        local okT = callMethod(node, "fireClick")
+        if okT then return { success = true, op = "click", method = "node:fireClick" } end
+        local okE = callMethod(node, "dispatchEvent", "onClick")
+        if not okE then okE = callMethod(node, "dispatchEvent", "onClick", { target = node }) end
+        return { success = okE and true or false, op = "click", method = "dispatchEvent(onClick)" }
+    elseif op == "set" then
+        local text, any = tostring(p.text or ""), false
+        if callMethod(node, "setText", text) then any = true end
+        if callMethod(node, "setTitle", text) then any = true end
+        local okI, fuiIn = callMethod(node, "getFuiInput")
+        if okI and fuiIn ~= nil then if callMethod(fuiIn, "setText", text) then any = true end end
+        local _, nowText = callMethod(node, "getText")
+        return { success = any, op = "set", text_applied = nowText or text }
+    elseif op == "focus" then
+        local okF = callMethod(node, "setFocus", true)
+        return { success = okF and true or false, op = "focus" }
+    elseif op == "invoke" then
+        local m = tostring(p.method or "")
+        local okI, ret = callMethod(node, m, p.text)
+        return { success = okI, op = "invoke", method = m, ret = toSafe(ret, 2, {}) }
+    elseif op == "emit" then
+        local okD = callMethod(node, "dispatchEvent", p.event or "", p.data)
+        return { success = okD and true or false, op = "emit" }
+    end
+    return { success = false, error_code = "INVALID_PARAMS", error = "unknown ui_act op: " .. op }
+end
+
+function ops.ui_coord_convert(p)
+    local r0 = fguiRoots("all")[1]
+    local gw, gh
+    if r0 then gw, gh = rootWH(r0) end
+    local cw = tonumber(p.client_w) or gw or 0
+    local ch = tonumber(p.client_h) or gh or 0
+    local ox = tonumber(p.client_origin_x) or 0
+    local oy = tonumber(p.client_origin_y) or 0
+    local sx, sy = tonumber(p.x), tonumber(p.y)
+    if not sx or not sy then return { success = false, error = "x,y required" } end
+    local space = tostring(p.space or "fgui")
+    local fx, fy
+    if space == "fgui" then fx, fy = sx, sy
+    elseif space == "client_px" then fx, fy = sx / math.max(cw, 1) * (gw or cw), sy / math.max(ch, 1) * (gh or ch)
+    elseif space == "screen_px" then fx, fy = (sx - ox) / math.max(cw, 1) * (gw or cw), (sy - oy) / math.max(ch, 1) * (gh or ch)
+    else return { success = false, error = "space must be fgui | client_px | screen_px" } end
+    local cx_px = fx * cw / math.max(gw or cw, 1)
+    local cy_px = fy * ch / math.max(gh or ch, 1)
+    return {
+        success = true, input_space = space,
+        fgui = { x = fx, y = fy }, client_px = { x = cx_px, y = cy_px }, screen_px = { x = ox + cx_px, y = oy + cy_px },
+        fgui_root_size = { w = gw, h = gh }, client_size = { w = cw, h = ch },
+        client_origin_screen_px = { x = ox, y = oy },
+    }
+end
+
+local function rotateYawXZ(dx, dz, yawDeg)
+    local rad = (tonumber(yawDeg) or 0) * math.pi / 180
+    local c, s = math.cos(rad), math.sin(rad)
+    return dx * c - dz * s, dx * s + dz * c
+end
+
+function ops.world_coords(p)
+    local op = tostring(p.op or "convert")
+    if op == "convert" then
+        local x, y, z = tonumber(p.x) or 0, tonumber(p.y) or 0, tonumber(p.z) or 0
+        if tostring(p.space or "world") == "block" then
+            return { success = true, input_space = "block", world = { x = x + 0.5, y = y + 0.5, z = z + 0.5 },
+                block = { x = math.floor(x), y = math.floor(y), z = math.floor(z) },
+                rule = "block->world center = (bx+0.5, by+0.5, bz+0.5)" }
+        end
+        return { success = true, input_space = "world", world = { x = x, y = y, z = z },
+            block = { x = math.floor(x), y = math.floor(y), z = math.floor(z) },
+            rule = "world->block = (floor(x), floor(y), floor(z))" }
+    elseif op == "relative" then
+        local id = resolve_obj(p.target)
+        local ox, oy, oz = read_pos(id)
+        if ox == nil then return { success = false, error = "cannot read reference target position" } end
+        local forward, right, up = tonumber(p.forward) or 0, tonumber(p.right) or 0, tonumber(p.up) or 0
+        local yaw, yawSource = 0, "default(0deg)"
+        local A = ugc_service("Actor")
+        if A and A.GetFaceDirection then
+            local okd, dir = pcall(function() return A:GetFaceDirection(id) end)
+            if okd and type(dir) == "table" and type(dir.x) == "number" and type(dir.z) == "number" then
+                yaw, yawSource = math.deg(math.atan2(dir.x, dir.z)), "Actor:GetFaceDirection(atan2)"
+            end
+        end
+        if p.yaw_deg ~= nil then yaw = tonumber(p.yaw_deg) or 0; yawSource = "explicit yaw_deg" end
+        -- yaw=0 faces +Z, increasing yaw turns clockwise from above: fx=sin(yaw), fz=cos(yaw)
+        local fx, fz = math.sin(math.rad(yaw)), math.cos(math.rad(yaw))
+        local wx, wy, wz = ox + fx * forward + fz * right, oy + up, oz + fz * forward - fx * right
+        return {
+            success = true, base_world = { x = ox, y = oy, z = oz }, yaw_deg = yaw, yaw_source = yawSource,
+            world = { x = wx, y = wy, z = wz }, block = { x = math.floor(wx), y = math.floor(wy), z = math.floor(wz) },
+            convention = "forward 正前方, right 右方, up 向上；block 为所在格整数索引",
+        }
+    end
+    return { success = false, error = "unknown world_coords op: " .. op }
+end
+
+function ops.axis_marker(p)
+    local op = tostring(p.op or "place")
+    local svc = block_service()
+    if not svc then return { success = false, error = "UGC Block service not found" } end
+    if op == "clear" then
+        local group = p.group_id and tostring(p.group_id) or nil
+        local cleared, verified = 0, 0
+        local gids = {}
+        for gid in pairs(M.axis_markers) do if group == nil or gid == group then gids[#gids+1] = gid end end
+        for _, gid in ipairs(gids) do
+            for _, m in ipairs(M.axis_markers[gid] or {}) do
+                local ok, ret = pcall(function() return svc:DestroyBlock(m.x, m.y, m.z, false) end)
+                if ok and ret ~= false then
+                    cleared = cleared + 1
+                    local vok, bid = pcall(function() return svc:GetBlockID(m.x, m.y, m.z) end)
+                    if vok and bid == 0 then verified = verified + 1 end
+                end
+            end
+            M.axis_markers[gid] = nil
+        end
+        return { success = true, cleared = cleared, verified = verified }
+    end
+    local x, y, z = tonumber(p.x), tonumber(p.y), tonumber(p.z)
+    if x == nil then
+        local px, py, pz = read_pos(resolve_obj(p.target))
+        if px ~= nil then x, y, z = px, py, pz end
+    end
+    local bx, by, bz = math.floor(x or 0), math.floor(y or 0), math.floor(z or 0)
+    local len = math.max(1, math.min(tonumber(p.length) or 3, 32))
+    local bid = tonumber(p.blockid) or 605
+    local groupId = tostring(p.group_id or ("ax_" .. tostring(os.time()) .. "_" .. tostring(math.floor(os.clock() * 1000) % 100000)))
+    local pts = {
+        { x = bx, y = by, z = bz, color = 0xFFFFFF, face = 0 },
+    }
+    for i = 1, len do
+        pts[#pts+1] = { x = bx + i, y = by, z = bz, color = 0xFF0000, face = 0 }
+        pts[#pts+1] = { x = bx, y = by + i, z = bz, color = 0x00FF00, face = 0 }
+        pts[#pts+1] = { x = bx, y = by, z = bz + i, color = 0x0066FF, face = 0 }
+    end
+    local res = block_apply(pts, { blockid = bid, face = 0 }, "place", true, nil, false)
+    M.axis_markers[groupId] = {}
+    for _, m in ipairs(pts) do table.insert(M.axis_markers[groupId], { x = m.x, y = m.y, z = m.z }) end
+    return {
+        success = res.success, group_id = groupId, placed = res.done, verified = res.verified,
+        base_block = { x = bx, y = by, z = bz },
+        legend = "白=原点 红=+X 绿=+Y(高) 蓝=+Z；清除传 op='clear', group_id=...",
+    }
+end
+
+function ops.official_tool(p)
+    local modName = tostring(p.module or "")
+    if not string.match(modName, "^luascript%.") then
+        return { success = false, error_code = "INVALID_PARAMS", error = "module 仅允许 luascript. 开头的模块路径" }
+    end
+    local req = rawget(_G, "require")
+    if type(req) ~= "function" then
+        return { success = false, error_code = "TOOL_UNAVAILABLE", error = "require 不可用" }
+    end
+    local okM, mod = pcall(req, modName)
+    if not okM or type(mod) ~= "table" then
+        return { success = false, error_code = "TOOL_UNAVAILABLE", error = "模块不可用: " .. tostring(mod) }
+    end
+    local toolName = p.tool_name and tostring(p.tool_name) or nil
+    local def = mod
+    if toolName and toolName ~= "" then
+        def = safeIndex(mod, toolName)
+        if def == nil then
+            local keys = {}
+            for k in pairs(mod) do if type(k) == "string" and #keys < 60 then keys[#keys+1] = k end end
+            table.sort(keys)
+            return { success = false, error_code = "NOT_FOUND", error = "模块中未找到 " .. toolName .. "，顶层键: " .. table.concat(keys, ",") }
+        end
+    end
+    local args = type(p.args) == "table" and p.args or {}
+    local okR, res
+    if type(def) == "function" then
+        okR, res = pcall(def, args)
+    elseif type(def) == "table" and type(def.run) == "function" then
+        local runner = def.run
+        okR, res = pcall(function() return runner(args) end)
+        if not okR then okR, res = pcall(function() return runner(def, args) end) end
+    else
+        return { success = false, error_code = "NOT_FOUND", error = "目标既不是函数也没有 run 方法" }
+    end
+    if not okR then return { success = false, error_code = "EXEC_FAILED", error = tostring(res) } end
+    return { success = true, module = modName, tool_name = toolName, result = toSafe(res, 6, {}) }
+end
+
+local function getCameraObject()
+    local cam = rawget(_G, "Camera")
+    if cam ~= nil then return cam end
+    local caps = rawget(_G, "CameraManager")
+    if caps ~= nil then
+        local ok, c = callMethod(caps, "GetCamera")
+        if ok and c ~= nil then return c end
+    end
+    return nil
+end
+
+function ops.world_to_screen(p)
+    local cam = getCameraObject()
+    local x, y, z = tonumber(p.x), tonumber(p.y), tonumber(p.z)
+    if x == nil then return { success = false, error = "provide x,y,z world coordinates" } end
+    z = z or 0
+    if cam ~= nil then
+        for _, m in ipairs({ "WorldToUIPoint", "WorldToViewportPoint", "WorldToScreenPoint" }) do
+            local ok, r1 = callMethod(cam, m, x, y, z)
+            if ok and r1 ~= nil then return { success = true, method = "Camera:" .. m, result = toSafe(r1, 4, {}) } end
+        end
+    end
+    return { success = false, error = "no camera projection binding in main Lua state", camera_found = cam ~= nil }
 end
 
 -- ---------------------------------------------------------------------------

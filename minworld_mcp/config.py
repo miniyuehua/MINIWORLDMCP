@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import os
-import secrets
 from pathlib import Path
 from typing import Any
 
@@ -38,12 +37,9 @@ REPO_ROOT = Path(os.environ.get("MW_MCP_ROOT") or (
     PACKAGE_DIR.parent if _looks_like_checkout(PACKAGE_DIR.parent) else PACKAGE_DIR
 )).expanduser().resolve()
 RUNTIME_DIR = _default_runtime_dir()
-DEFAULT_BRIDGE_DIR = RUNTIME_DIR / "bridge"
-
 # 随包资源（pip 安装后同样可用，不依赖仓库顶层目录）
 RESOURCE_DIR = PACKAGE_DIR / "resources"
 NATIVE_DIR = PACKAGE_DIR / "native"
-LUA_TEMPLATE_PATH = RESOURCE_DIR / "bridge.lua"
 PROFILE_PATH = RESOURCE_DIR / "resource_import.default.json"
 RUNTIME_PROFILE_PATH = RUNTIME_DIR / "resource_import.json"
 CONFIG_PATH = RUNTIME_DIR / "config.json"
@@ -53,16 +49,26 @@ DEFAULT_GAME_DATA_DIR = Path(os.environ.get("APPDATA", str(Path.home() / "AppDat
 DEFAULT_GAME_INSTALL_DIR = ""
 
 
+def portable_state_dir() -> Path:
+    """Per-user shared state directory independent of MW_RUNTIME_DIR.
+
+    The elevated native helper and the (possibly differently-isolated) MCP server both mirror
+    and search ``native_bridge.json`` / ``native_helper.json`` here, so differing MW_RUNTIME_DIR
+    values between shells never strand them from each other.
+    """
+    local = os.environ.get("LOCALAPPDATA")
+    base = Path(local) if local else Path.home() / ".local" / "share"
+    return base / "MiniWorldMCP"
+
+
 def ensure_runtime_dirs() -> None:
-    for p in (RUNTIME_DIR, DEFAULT_BRIDGE_DIR, RUNTIME_DIR / "screenshots", RUNTIME_DIR / "models"):
+    for p in (RUNTIME_DIR, RUNTIME_DIR / "screenshots", RUNTIME_DIR / "models"):
         p.mkdir(parents=True, exist_ok=True)
 
 
 def default_config() -> dict[str, Any]:
     return {
-        "bridge_dir": str(Path(os.environ.get("MW_BRIDGE_DIR", str(DEFAULT_BRIDGE_DIR)))).replace("\\", "/"),
         "poll_interval": 0.25,
-        "command_timeout": 30.0,
         "batch_per_tick": 150,
         "window_title": "迷你世界",
         "window_process_names": ["MiniGameApp.exe", "iworldpc.exe", "MicroMiniNew.exe"],
@@ -72,14 +78,12 @@ def default_config() -> dict[str, Any]:
         "http_token": os.environ.get("MW_MCP_HTTP_TOKEN", ""),
         "audit_log": True,
         "result_summary_chars": 4000,
-        "script_recipe_path": "",
         "input_helper_idle_timeout": 14400,
         "official_mcp_url": os.environ.get("MW_OFFICIAL_MCP_URL", "http://127.0.0.1:7800/mcp"),
     }
 
 
 ENV_OVERRIDES = {
-    "MW_BRIDGE_DIR": "bridge_dir",
     "MW_GAME_DATA_DIR": "game_data_dir",
     "MW_GAME_INSTALL_DIR": "game_install_dir",
 }
@@ -96,14 +100,12 @@ def get_config() -> dict[str, Any]:
     # 环境变量优先级最高（AI 外壳可通过 env 注入隔离目录，覆盖磁盘 config.json）
     for env_key, cfg_key in ENV_OVERRIDES.items():
         if os.environ.get(env_key):
-            cfg[cfg_key] = os.environ[env_key].replace("\\", "/") if cfg_key == "bridge_dir" else os.environ[env_key]
+            cfg[cfg_key] = os.environ[env_key]
     return cfg
 
 
 _ALLOWED_CONFIG_SCHEMA: dict[str, tuple[type, tuple[float, float] | None]] = {
-    "bridge_dir": (str, None),
     "poll_interval": ((int, float), (0.02, 5.0)),  # type: ignore[dict-item]
-    "command_timeout": ((int, float), (1.0, 300.0)),  # type: ignore[dict-item]
     "batch_per_tick": (int, (1, 5000)),
     "window_title": (str, None),
     "window_process_names": (list, None),
@@ -113,7 +115,6 @@ _ALLOWED_CONFIG_SCHEMA: dict[str, tuple[type, tuple[float, float] | None]] = {
     "http_token": (str, None),
     "audit_log": (bool, None),
     "result_summary_chars": (int, (500, 100000)),
-    "script_recipe_path": (str, None),
     "input_helper_idle_timeout": (int, (60, 86400)),
     "official_mcp_url": (str, None),
     "official_owid": (int, (1, 10**18)),
@@ -134,14 +135,12 @@ def update_config(updates: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"配置 {k} 类型错误：不接受布尔值")
         if not isinstance(v, typ):
             raise ValueError(f"配置 {k} 类型错误：期望 {typ}，收到 {type(v)}")
-        if isinstance(v, str) and k in ("bridge_dir", "window_title", "game_data_dir") and not v.strip():
+        if isinstance(v, str) and k in ("window_title", "game_data_dir") and not v.strip():
             raise ValueError(f"配置 {k} 不能为空字符串")
         if bounds is not None:
             lo, hi = bounds
             if v < lo or v > hi:
                 raise ValueError(f"配置 {k} 超出范围 [{lo}, {hi}]：{v}")
-        if k == "bridge_dir":
-            v = str(v).replace("\\", "/")
         clean[k] = v
 
     cfg = get_config()
@@ -149,28 +148,3 @@ def update_config(updates: dict[str, Any]) -> dict[str, Any]:
     ensure_runtime_dirs()
     CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     return cfg
-
-
-def get_channel_token() -> str:
-    ensure_runtime_dirs()
-    p = RUNTIME_DIR / "channel_token.txt"
-    if p.exists():
-        tok = p.read_text(encoding="utf-8").strip()
-        if tok:
-            return tok
-    tok = secrets.token_hex(8)
-    p.write_text(tok, encoding="utf-8")
-    return tok
-
-
-def get_lua_script() -> str:
-    """Render the Lua bridge template with this instance's bridge dir, token and batch size."""
-    cfg = get_config()
-    text = LUA_TEMPLATE_PATH.read_text(encoding="utf-8")
-    bridge_dir = str(cfg["bridge_dir"]).replace("\\", "/").rstrip("/")
-    return (
-        text.replace("__MW_BRIDGE_DIR__", bridge_dir)
-        .replace("__MW_TOKEN__", get_channel_token())
-        .replace("__MW_POLL_INTERVAL__", str(cfg.get("poll_interval", 0.25)))
-        .replace("__MW_BATCH_PER_TICK__", str(cfg.get("batch_per_tick", 150)))
-    )

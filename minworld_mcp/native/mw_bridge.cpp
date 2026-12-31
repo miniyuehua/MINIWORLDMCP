@@ -36,6 +36,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cctype>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -143,7 +144,7 @@ static fn_lua_rawset p_lua_rawset = nullptr;
 static fn_lua_settable p_lua_settable = nullptr;
 static fn_lua_rawgeti p_lua_rawgeti = nullptr;
 
-static const char* BRIDGE_VERSION = "2.2";
+static const char* BRIDGE_VERSION = "2.3";
 
 static HMODULE g_self = nullptr;
 static std::atomic<lua_State*> g_L{nullptr};
@@ -173,8 +174,55 @@ extern "C" __declspec(dllexport) void MwBridgeSetConfig(const char* path) {
     if (path && *path) lstrcpynA(g_config_path, path, MAX_PATH);
 }
 
+// Open a path that may contain non-ASCII characters: try UTF-8, then system ANSI codepage.
+static FILE* open_file_any(const char* path, const wchar_t* wmode, const char* cmode) {
+    if (!path || !*path) return nullptr;
+    wchar_t wbuf[MAX_PATH * 2] = {0};
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wbuf, MAX_PATH * 2) > 0) {
+        FILE* f = _wfopen(wbuf, wmode);
+        if (f) return f;
+    }
+    if (MultiByteToWideChar(CP_ACP, 0, path, -1, wbuf, MAX_PATH * 2) > 0) {
+        FILE* f = _wfopen(wbuf, wmode);
+        if (f) return f;
+    }
+    return fopen(path, cmode);
+}
+
+// Minimal JSON string field reader with escape handling (\\, \", \/, \n, \r, \t).
+static bool json_string_field(const std::string& src, const char* key, std::string& out) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = src.find(pat);
+    if (p == std::string::npos) return false;
+    size_t c = src.find(':', p + pat.size());
+    if (c == std::string::npos) return false;
+    size_t q1 = src.find('"', c + 1);
+    if (q1 == std::string::npos) return false;
+    std::string val;
+    for (size_t i = q1 + 1; i < src.size(); ++i) {
+        char ch = src[i];
+        if (ch == '"') { out = val; return true; }
+        if (ch == '\\' && i + 1 < src.size()) {
+            char e = src[++i];
+            switch (e) {
+                case 'n': val += '\n'; break;
+                case 'r': val += '\r'; break;
+                case 't': val += '\t'; break;
+                case 'b': val += '\b'; break;
+                case 'f': val += '\f'; break;
+                default: val += e; break;
+            }
+        } else {
+            val += ch;
+        }
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------- file log + in-memory event ring
 static std::mutex g_log_mu;
+static FILE* g_log_fp = nullptr;
+static std::string g_log_fp_path;
 static void logf(const char* fmt, ...) {
     char line[1024];
     va_list ap;
@@ -183,12 +231,16 @@ static void logf(const char* fmt, ...) {
     va_end(ap);
     std::lock_guard<std::mutex> lk(g_log_mu);
     if (g_log_path[0]) {
-        FILE* f = fopen(g_log_path, "a");
-        if (f) {
+        if (!g_log_fp || g_log_fp_path != g_log_path) {
+            if (g_log_fp) { fclose(g_log_fp); g_log_fp = nullptr; }
+            g_log_fp = open_file_any(g_log_path, L"ab", "ab");
+            g_log_fp_path = g_log_fp ? g_log_path : "";
+        }
+        if (g_log_fp) {
             SYSTEMTIME st;
             GetLocalTime(&st);
-            fprintf(f, "[%02d:%02d:%02d.%03d] %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, line);
-            fclose(f);
+            fprintf(g_log_fp, "[%02d:%02d:%02d.%03d] %s\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, line);
+            fflush(g_log_fp);
         }
     }
     OutputDebugStringA(line);
@@ -663,7 +715,11 @@ static void json_value(lua_State* L, int idx, std::string& out, int depth) {
         case LUA_TBOOLEAN: out += p_lua_toboolean(L, idx) ? "true" : "false"; break;
         case LUA_TNUMBER: {
             double d = (double)p_lua_tonumber(L, idx);
-            if (d != d) { out += "null"; break; }
+            if (!std::isfinite(d)) {
+                if (d != d) out += "null";
+                else out += (d > 0 ? "\"inf\"" : "\"-inf\"");
+                break;
+            }
             char buf[64];
             if (d == (double)(long long)d && d < 1e15 && d > -1e15) snprintf(buf, sizeof(buf), "%lld", (long long)d);
             else snprintf(buf, sizeof(buf), "%.17g", d);
@@ -2285,7 +2341,7 @@ static bool read_config() {
             else lstrcpynA(cfg, "native_bridge.json", MAX_PATH);
         }
     }
-    FILE* f = fopen(cfg, "rb");
+    FILE* f = open_file_any(cfg, L"rb", "rb");
     if (!f) { logf("config not found: %s", cfg); return false; }
     std::string data;
     fseek(f, 0, SEEK_END);
@@ -2301,24 +2357,12 @@ static bool read_config() {
         size_t c = data.find(':', pp);
         if (c != std::string::npos) g_port = (uint16_t)atoi(data.c_str() + c + 1);
     }
-    size_t tp = data.find("\"token\"");
-    if (tp != std::string::npos) {
-        size_t q1 = data.find('"', data.find(':', tp) + 1);
-        if (q1 != std::string::npos) {
-            size_t q2 = data.find('"', q1 + 1);
-            if (q2 != std::string::npos) g_token = data.substr(q1 + 1, q2 - q1 - 1);
-        }
+    std::string tok, lpth;
+    if (json_string_field(data, "token", tok) && !tok.empty()) {
+        g_token = tok;
     }
-    size_t lp = data.find("\"log\"");
-    if (lp != std::string::npos) {
-        size_t q1 = data.find('"', data.find(':', lp) + 1);
-        if (q1 != std::string::npos) {
-            size_t q2 = data.find('"', q1 + 1);
-            if (q2 != std::string::npos) {
-                std::string lpth = data.substr(q1 + 1, q2 - q1 - 1);
-                lstrcpynA(g_log_path, lpth.c_str(), MAX_PATH);
-            }
-        }
+    if (json_string_field(data, "log", lpth) && !lpth.empty()) {
+        lstrcpynA(g_log_path, lpth.c_str(), MAX_PATH);
     }
     return true;
 }

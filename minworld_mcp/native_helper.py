@@ -27,11 +27,12 @@ import socketserver
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from .config import NATIVE_DIR, REPO_ROOT, RUNTIME_DIR, ensure_runtime_dirs
+from .config import NATIVE_DIR, REPO_ROOT, RUNTIME_DIR, ensure_runtime_dirs, portable_state_dir
 
 HELPER_INFO_PATH = RUNTIME_DIR / "native_helper.json"
 BRIDGE_CONFIG_PATH = RUNTIME_DIR / "native_bridge.json"
@@ -165,30 +166,42 @@ def _restrict_to_current_user(path: Path) -> None:
 
 def _write_info(info: dict[str, Any]) -> None:
     ensure_runtime_dirs()
-    tmp = HELPER_INFO_PATH.with_suffix(f".{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
-    _restrict_to_current_user(tmp)
-    os.replace(tmp, HELPER_INFO_PATH)
-    _restrict_to_current_user(HELPER_INFO_PATH)
+    targets = [HELPER_INFO_PATH] if os.environ.get("MW_RUNTIME_DIR") else [HELPER_INFO_PATH, portable_helper_info_path()]
+    for target in targets:
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(info, ensure_ascii=False, indent=2), encoding="utf-8")
+            _restrict_to_current_user(tmp)
+            os.replace(tmp, target)
+            _restrict_to_current_user(target)
+        except Exception:
+            pass
 
 
 def _read_info() -> dict[str, Any] | None:
-    try:
-        if HELPER_INFO_PATH.exists():
-            return json.loads(HELPER_INFO_PATH.read_text(encoding="utf-8"))
-    except Exception:
-        pass
+    paths = [HELPER_INFO_PATH] if os.environ.get("MW_RUNTIME_DIR") else [HELPER_INFO_PATH, portable_helper_info_path()]
+    for path in paths:
+        try:
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
     return None
 
 
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    ctypes.set_last_error(0)
     h = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
     if h:
         kernel32.CloseHandle(h)
         return True
-    return False
+    # ERROR_ACCESS_DENIED (5): process exists (e.g. elevated across privilege boundary) but handle denied.
+    return ctypes.get_last_error() == 5
 
 
 def _is_admin() -> bool:
@@ -214,8 +227,9 @@ def ensure_bridge_config(port: int = DEFAULT_BRIDGE_PORT) -> dict[str, Any]:
     cfg["port"] = int(cfg.get("port") or port)
     cfg["log"] = str(RUNTIME_DIR / "native_bridge.log")
     # Mirror to the per-user portable location the DLL also searches (the package dir may be read-only).
-    # The primary path is passed explicitly to the DLL via the MwBridgeSetConfig export.
-    for target in (BRIDGE_CONFIG_PATH, portable_bridge_config_path()):
+    # Also written so an MCP client with a different MW_RUNTIME_DIR still finds the live port/token.
+    cfg_targets = [BRIDGE_CONFIG_PATH] if os.environ.get("MW_RUNTIME_DIR") else [BRIDGE_CONFIG_PATH, portable_bridge_config_path()]
+    for target in cfg_targets:
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -226,9 +240,11 @@ def ensure_bridge_config(port: int = DEFAULT_BRIDGE_PORT) -> dict[str, Any]:
 
 
 def portable_bridge_config_path() -> Path:
-    local = os.environ.get("LOCALAPPDATA")
-    base = Path(local) if local else Path.home() / ".local" / "share"
-    return base / "MiniWorldMCP" / "native_bridge.json"
+    return portable_state_dir() / "native_bridge.json"
+
+
+def portable_helper_info_path() -> Path:
+    return portable_state_dir() / "native_helper.json"
 
 
 def find_game_pids() -> list[int]:
@@ -903,7 +919,10 @@ def spawn_replacement() -> dict[str, Any]:
     old_pid = os.getpid()
     args = [sys.executable, "-m", "minworld_mcp.native_helper",
             "--idle-timeout", "14400", "--max-seconds", "28800"]
-    proc = subprocess.Popen(args, cwd=str(REPO_ROOT),
+    env = dict(os.environ)
+    pkg_parent = str(Path(__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = pkg_parent + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.Popen(args, cwd=str(REPO_ROOT), env=env,
                             creationflags=0x00000008 | 0x00000200,  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
                             close_fds=True, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -911,10 +930,15 @@ def spawn_replacement() -> dict[str, Any]:
     info = None
     while time.time() < deadline:
         time.sleep(0.2)
-        cur = _read_info()
-        if cur and int(cur.get("pid", 0)) not in (0, old_pid):
-            info = cur
-            break
+        # Wait for THIS child to publish its own info (never match a stale portable mirror).
+        try:
+            if HELPER_INFO_PATH.exists():
+                cur = json.loads(HELPER_INFO_PATH.read_text(encoding="utf-8"))
+                if isinstance(cur, dict) and int(cur.get("pid", 0)) == proc.pid and _pid_alive(proc.pid):
+                    info = cur
+                    break
+        except Exception:
+            pass
     if not info:
         raise HelperError("RELOAD_FAILED", f"新助手进程 {proc.pid} 未在 8 秒内写入 runtime/native_helper.json")
     return {"reloading": True, "old_pid": old_pid, "new_pid": info.get("pid"), "port": info.get("port")}
@@ -948,15 +972,18 @@ class _Handler(socketserver.StreamRequestHandler):
                        "game_pids": find_game_pids(),
                        "bridge_config": ensure_bridge_config()}
             elif op == "inject":
-                res = inject(pid=int(req["pid"]) if req.get("pid") else None)
+                with self.server.op_lock:  # type: ignore[attr-defined]
+                    res = inject(pid=int(req["pid"]) if req.get("pid") else None)
             elif op == "modules":
                 res = list_game_modules(int(req["pid"]) if req.get("pid") else None)
             elif op == "probe":
                 res = probe_remote_thread(int(req["pid"]) if req.get("pid") else None)
             elif op == "hijack":
-                res = probe_thread_hijack(int(req["pid"]) if req.get("pid") else None)
+                with self.server.op_lock:  # type: ignore[attr-defined]
+                    res = probe_thread_hijack(int(req["pid"]) if req.get("pid") else None)
             elif op == "reload":
-                res = spawn_replacement()
+                with self.server.op_lock:  # type: ignore[attr-defined]
+                    res = spawn_replacement()
                 self._send({"ok": True, "result": res})
                 self.server.stop_flag = True  # type: ignore[attr-defined]
                 return
@@ -978,9 +1005,10 @@ class _Handler(socketserver.StreamRequestHandler):
             pass
 
 
-class _Server(socketserver.TCPServer):
+class _Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
     request_queue_size = 16
+    daemon_threads = True
 
 
 def serve_helper(idle_timeout: float = 14400.0, max_seconds: float = 28800.0,
@@ -990,6 +1018,7 @@ def serve_helper(idle_timeout: float = 14400.0, max_seconds: float = 28800.0,
     srv = _Server((host, port), _Handler)
     srv.token = token  # type: ignore[attr-defined]
     srv.stop_flag = False  # type: ignore[attr-defined]
+    srv.op_lock = threading.Lock()  # type: ignore[attr-defined]
     srv.last_activity = time.monotonic()  # type: ignore[attr-defined]
     srv.timeout = 1.0
     actual_port = srv.server_address[1]
@@ -1015,10 +1044,12 @@ def serve_helper(idle_timeout: float = 14400.0, max_seconds: float = 28800.0,
         if write_info:
             cur = _read_info()
             if cur and cur.get("pid") == os.getpid():
-                try:
-                    HELPER_INFO_PATH.unlink()
-                except Exception:
-                    pass
+                cleanup_targets = [HELPER_INFO_PATH] if os.environ.get("MW_RUNTIME_DIR") else [HELPER_INFO_PATH, portable_helper_info_path()]
+                for target in cleanup_targets:
+                    try:
+                        target.unlink()
+                    except Exception:
+                        pass
     return actual_port
 
 

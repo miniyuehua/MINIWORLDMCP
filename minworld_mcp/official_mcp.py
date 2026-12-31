@@ -15,11 +15,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .config import RUNTIME_DIR, ensure_runtime_dirs, get_config, get_lua_script
+from .config import get_config
 
 DEFAULT_OFFICIAL_MCP_URL = "http://127.0.0.1:7800/mcp"
-BRIDGE_COMPONENT_NAME = "MiniWorldMCP_Bridge"
-BRIDGE_COMPONENT_CACHE = RUNTIME_DIR / "bridge_component.json"
 
 # Tools that mutate/delete user assets require explicit confirmation when proxied generically
 DESTRUCTIVE_OFFICIAL_PREFIXES = ("delete_", "remove_")
@@ -126,58 +124,3 @@ class OfficialMCPClient:
         is_err = bool(out.get("_is_error") or out.get("ok") is False and out.get("error"))
         out.pop("_is_error", None)
         return {"ok": not is_err, "tool": name, "result": out}
-
-    def find_script_component_id(self, name: str = BRIDGE_COMPONENT_NAME) -> str | None:
-        # 1) local cache
-        try:
-            if BRIDGE_COMPONENT_CACHE.exists():
-                data = json.loads(BRIDGE_COMPONENT_CACHE.read_text(encoding="utf-8"))
-                cid = str(data.get("component_id") or "")
-                if cid:
-                    return cid
-        except Exception:
-            pass
-        # 2) resource table lookup by exact name
-        try:
-            r = self.call_tool("list_map_resources", {"name": name, "limit": 20}, timeout=10.0)
-            for item in r.get("resources") or []:
-                if item.get("name") == name and item.get("assetType") == "SCRIPT":
-                    return str(item.get("id") or item.get("uuid"))
-        except Exception:
-            pass
-        return None
-
-    def inject_bridge_script(
-        self, code: str | None = None, name: str = BRIDGE_COMPONENT_NAME,
-        attach_to_world: bool = True, run_in_editor: bool = True,
-        run_env: str = "run_and_edit", open_editor: bool = False,
-        uiid: str | None = None,
-    ) -> dict[str, Any]:
-        """Idempotently create or update a Lua bridge script component and mount on world node."""
-        script = code if code is not None else get_lua_script()
-        use_uiid = uiid or self.find_script_component_id(name)
-        args: dict[str, Any] = {
-            "name": name, "display_name": name, "component_scope": "world",
-            "attach_to_world": attach_to_world, "run_in_editor": run_in_editor,
-            "run_env": run_env, "open_editor": open_editor, "code": script,
-        }
-        if use_uiid:
-            args["uiid"] = use_uiid
-        raw = self.call_tool("create_script_component", args, timeout=90.0)
-        comp = raw.get("component") or {}
-        cid = str(comp.get("id") or comp.get("uuid") or use_uiid or "")
-        if cid:
-            try:
-                ensure_runtime_dirs()
-                BRIDGE_COMPONENT_CACHE.write_text(json.dumps({"component_id": cid, "name": name, "updated_ts": time.time()}, indent=2), encoding="utf-8")
-            except Exception:
-                pass
-        ok = bool(raw.get("custom_code_saved") and not raw.get("_is_error")) or bool(raw.get("resource_found"))
-        return {
-            "ok": ok, "component_id": cid, "component_name": name,
-            "custom_code_saved": raw.get("custom_code_saved"), "attached_to_world": raw.get("attached_to_world"),
-            "world_saved": raw.get("world_saved"), "run_env": raw.get("run_env"),
-            "world_attach": raw.get("world_attach"), "script_chars": len(script),
-            "reused_existing_uiid": bool(use_uiid),
-            "note": "脚本源码已持久化写入地图并挂载世界节点。若当前地图运行会话早已启动，需重开/重新运行地图一次（或点脚本运行按钮）让新挂载的组件实例启动；之后每次地图加载都会自动启动 Lua 桥。",
-        }

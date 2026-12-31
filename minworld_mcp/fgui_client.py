@@ -1,4 +1,4 @@
-"""FGUI semantic orchestration & Set-of-Mark image overlays built on top of FileBridge.
+"""FGUI semantic orchestration & Set-of-Mark image overlays backed by the native bridge adapter.
 
 Coordinate model:
 - Lua FGUI nodes live in FGUI logical space (`fgui`).
@@ -16,10 +16,9 @@ from typing import Any
 from PIL import Image, ImageDraw
 
 from . import winops
-from .bridge import BridgeError, FileBridge
 
 
-def find_nodes(bridge: FileBridge, selector: dict[str, Any], limit: int = 50) -> list[dict[str, Any]]:
+def find_nodes(bridge: Any, selector: dict[str, Any], limit: int = 50) -> list[dict[str, Any]]:
     p = {k: v for k, v in selector.items() if v not in (None, "")}
     p["limit"] = limit
     res = bridge.call("ui_find", p, timeout=15)
@@ -29,7 +28,7 @@ def find_nodes(bridge: FileBridge, selector: dict[str, Any], limit: int = 50) ->
 
 
 def wait_find_nodes(
-    bridge: FileBridge, selector: dict[str, Any], timeout_sec: float = 8.0, poll_sec: float = 0.35
+    bridge: Any, selector: dict[str, Any], timeout_sec: float = 8.0, poll_sec: float = 0.35
 ) -> list[dict[str, Any]]:
     deadline = time.monotonic() + timeout_sec
     last: list[dict[str, Any]] = []
@@ -38,7 +37,7 @@ def wait_find_nodes(
             last = find_nodes(bridge, selector)
             if last:
                 return last
-        except BridgeError:
+        except Exception:
             raise
         if time.monotonic() >= deadline:
             return last
@@ -46,7 +45,7 @@ def wait_find_nodes(
 
 
 def click_selector(
-    bridge: FileBridge, selector: dict[str, Any], timeout_sec: float = 8.0, index: int = 0, confirm: bool = False
+    bridge: Any, selector: dict[str, Any], timeout_sec: float = 8.0, index: int = 0, confirm: bool = False
 ) -> dict[str, Any]:
     matches = wait_find_nodes(bridge, selector, timeout_sec=timeout_sec)
     if not matches:
@@ -70,7 +69,7 @@ def click_selector(
 
 
 def run_semantic_steps(
-    bridge: FileBridge, steps: list[dict[str, Any]], hwnd: int | None = None
+    bridge: Any, steps: list[dict[str, Any]], hwnd: int | None = None
 ) -> list[dict[str, Any]]:
     """Execute steps supporting semantic FGUI selectors plus precise Win32 fallback.
 
@@ -168,7 +167,7 @@ def _draw_markers_on_image(
 
 
 def capture_game_screenshot(
-    bridge: FileBridge, width: int | None = None, height: int | None = None,
+    bridge: Any, width: int | None = None, height: int | None = None,
     mark_targets: list[dict[str, Any]] | None = None, try_engine: bool = True, scope: str = "client",
 ) -> tuple[bytes, dict[str, Any]]:
     """Capture screenshot via engine (if available, non-invasive) or Win32 DPI-aware client grab.

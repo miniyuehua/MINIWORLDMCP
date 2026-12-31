@@ -34,7 +34,32 @@ _deployed: dict[str, Any] = {"version": None}
 
 
 class NativeBridgeUnavailable(RuntimeError):
-    """Native bridge not reachable or no Lua state -> callers may fall back to the legacy bridge."""
+    """Native bridge is unreachable or has not captured a game lua_State yet."""
+
+
+class NativeBridgeAdapter:
+    """Adapter exposing the legacy ``bridge.call(action, params, timeout)`` / ``bridge.status()`` shape.
+
+    Lets ``fgui_client`` and ``importer`` run on the injected native bridge without caring
+    about transport details (all ops execute via ``native_stdlib`` in the game process).
+    """
+
+    def status(self) -> dict[str, Any]:
+        ok = available()
+        return {"online": ok, "via": "native_bridge"}
+
+    def call(self, action: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> dict[str, Any]:
+        params = dict(params or {})
+        if action == "ui_shot":
+            # Engine Snapshot writes into sandbox-only paths; Win32 client capture is exact and DPI-aware.
+            return {"success": False, "fallback": "win32_client"}
+        timeout_ms = max(1000, int(float(timeout or 10.0) * 1000))
+        try:
+            res = dispatch(action, params, timeout_ms=timeout_ms)
+        except NativeBridgeUnavailable as e:
+            return {"success": False, "ok": False, "error": str(e), "via": "native_bridge"}
+        res.setdefault("success", bool(res.get("ok", False)))
+        return res
 
 
 # ---------------------------------------------------------------------------- stdlib deployment
@@ -180,6 +205,7 @@ def place_blocks(blocks: list[dict[str, Any]] | None = None, box: dict[str, int]
                     "blockid": b.get("blockid", b.get("id", blockid)),
                     "color": b.get("color", color), "face": b.get("face", face),
                 })
+        requested_total = len(items)
     elif box:
         x1, x2 = sorted((int(box["x1"]), int(box["x2"])))
         y1, y2 = sorted((int(box["y1"]), int(box["y2"])))
@@ -190,12 +216,16 @@ def place_blocks(blocks: list[dict[str, Any]] | None = None, box: dict[str, int]
         gen = ({"x": x, "y": y, "z": z, "blockid": b_block, "color": b_color, "face": b_face}
                for x in range(x1, x2 + 1) for y in range(y1, y2 + 1) for z in range(z1, z2 + 1))
         items = list(itertools.islice(gen, MAX_BLOCKS))
+        requested_total = (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1)
+    else:
+        requested_total = len(items)
     if not items:
         return {"ok": False, "success": False, "error": "empty blocks"}
 
     job_id = f"{int(time.time())}_{uuid.uuid4().hex[:6]}"
     job: dict[str, Any] = {
-        "job_id": job_id, "total": len(items), "done": 0, "failed": 0,
+        "job_id": job_id, "total": len(items), "requested_total": requested_total,
+        "truncated": requested_total > len(items), "done": 0, "failed": 0,
         "verified": 0, "mismatch": 0, "recolored": 0, "finished": False, "first_error": None,
         "created_ts": round(time.time(), 3),
     }
@@ -242,7 +272,7 @@ def place_blocks(blocks: list[dict[str, Any]] | None = None, box: dict[str, int]
     ok = job["failed"] == 0 and job["mismatch"] == 0
     out: dict[str, Any] = {
         "ok": ok, "success": ok, "job_id": job_id,
-        **{k: job[k] for k in ("total", "done", "failed", "verified", "mismatch", "recolored", "finished", "first_error")},
+        **{k: job[k] for k in ("total", "requested_total", "truncated", "done", "failed", "verified", "mismatch", "recolored", "finished", "first_error")},
     }
     if mismatches:
         out["mismatches"] = mismatches[:8]
@@ -264,12 +294,16 @@ def block_remove(blocks: list[dict[str, Any]] | None = None, box: dict[str, int]
         for b in blocks:
             if isinstance(b, dict) and all(k in b for k in ("x", "y", "z")):
                 items.append({"x": int(b["x"]), "y": int(b["y"]), "z": int(b["z"])})
+        requested_total = len(items)
     elif box:
         x1, x2 = sorted((int(box["x1"]), int(box["x2"])))
         y1, y2 = sorted((int(box["y1"]), int(box["y2"])))
         z1, z2 = sorted((int(box["z1"]), int(box["z2"])))
         gen = ({"x": x, "y": y, "z": z} for x in range(x1, x2 + 1) for y in range(y1, y2 + 1) for z in range(z1, z2 + 1))
         items = list(itertools.islice(gen, MAX_BLOCKS))
+        requested_total = (x2 - x1 + 1) * (y2 - y1 + 1) * (z2 - z1 + 1)
+    else:
+        requested_total = len(items)
     if not items:
         return {"ok": False, "success": False, "error": "empty blocks"}
     done = failed = verified = mismatch = 0
@@ -290,13 +324,14 @@ def block_remove(blocks: list[dict[str, Any]] | None = None, box: dict[str, int]
             failed += int(res.get("failed", 0) or 0)
             verified += int(res.get("verified", 0) or 0)
             mismatch += int(res.get("mismatch", 0) or 0)
-            if isinstance(res.get("mismatches"), list):
-                mismatches.extend(res["mismatches"][:8])
+            if isinstance(res.get("mismatches"), list) and len(mismatches) < 8:
+                mismatches.extend(res["mismatches"][:8 - len(mismatches)])
             if first_error is None and res.get("first_error"):
                 first_error = str(res.get("first_error"))
     ok = failed == 0 and mismatch == 0
     out: dict[str, Any] = {
-        "ok": ok, "success": ok, "total": len(items), "done": done, "failed": failed,
+        "ok": ok, "success": ok, "total": len(items), "requested_total": requested_total,
+        "truncated": requested_total > len(items), "done": done, "failed": failed,
         "verified": verified, "mismatch": mismatch, "first_error": first_error,
     }
     if mismatches:
