@@ -289,6 +289,24 @@ def rtti(name: str = "", module: str = "", timeout: float = 20.0) -> dict[str, A
     return res
 
 
+def objects(name: str, read_bytes: int = 64, max_results: int = 20, scan_mb: int = 4096,
+            timeout: float = 90.0) -> dict[str, Any]:
+    """Heap scan for live instances of an RTTI-known class (bridge v2.6+).
+
+    Finds objects by vtable-pointer match (qword == runtime module base + vtable RVA)
+    across committed readable memory. Read-only and SEH-guarded. Returns instance
+    addresses with an optional hex preview of the object header (read_bytes, max 512).
+    """
+    params: dict[str, Any] = {"name": name, "read": int(read_bytes), "max": int(max_results),
+                              "scan_mb": int(scan_mb)}
+    try:
+        res = _http("GET", "/objects", timeout=timeout, params=params)
+    except NativeBridgeError as e:
+        return {"ok": False, "stage": "transport", "error": str(e), "code": e.code}
+    res["via"] = "native_bridge"
+    return res
+
+
 def logs(since: int = 0, limit: int = 100, level: str = "", event: str = "", timeout: float = 4.0) -> dict[str, Any]:
     """Query the bridge's in-memory operation log ring (seq cursor based, newest last)."""
     return _http("GET", "/logs", timeout=timeout,
@@ -350,7 +368,7 @@ def reset_session(session: str = "", all_sessions: bool = False) -> dict[str, An
 
 
 # ---------------------------------------------------------------------------- feature switches (v2.4)
-KNOWN_FEATURES = ("lua", "batch", "wait", "watch", "stream", "logs", "api", "modules", "session", "config", "rtti")
+KNOWN_FEATURES = ("lua", "batch", "wait", "watch", "stream", "logs", "api", "modules", "session", "config", "rtti", "objects")
 
 
 def bridge_config(timeout: float = 4.0) -> dict[str, Any]:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "minworld-mcp"
-version = "0.7.0"
+version = "0.8.0"
 description = "Standard MCP Server for MiniWorld UGC3.0 automation: injected native bridge (7801), optional 7800 official MCP, native FGUI/block/model tools and 3D model pipeline"
 requires-python = ">=3.10"
 dependencies = [

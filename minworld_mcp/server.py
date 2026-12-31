@@ -910,6 +910,20 @@ def mw_native_rtti(name: str = "", module: str = "") -> Any:
 
 
 @mcp.tool(annotations=RO)
+def mw_native_objects(name: str, read_bytes: int = 64, max_results: int = 20, scan_mb: int = 4096) -> Any:
+    """扫描游戏进程堆内存，查找指定 RTTI 类的存活实例（原生桥 v2.6+，L1 对象层）。
+
+    原理：构造出的 C++ 对象在偏移 0 存 vtable 指针，按「qword == 运行时模块基址 + vtable RVA」
+    匹配全部已提交可读内存。只读、SEH 防护、不写任何内存。
+    name="ScriptBridge"：返回实例地址列表（可含对象头 hex 预览，read_bytes 上限 512）。
+    配合 mw_native_rtti（类 → vtable）与反汇编/字段偏移分析（如 ScriptBridgeBlock +0x160=uid、
+    +0x30=内嵌对象）可在真实实例上验证语义，是 vtable 直调（L1）前的必经验证层。
+    注意：全进程扫描较重（默认上限 4096MB，elapsed_ms 返回实测耗时），按需调用。"""
+    return _safe_call("mw_native_objects", native_bridge.objects, name,
+                      read_bytes, max_results, scan_mb)
+
+
+@mcp.tool(annotations=RO)
 def mw_native_capabilities() -> Any:
     """原生桥自描述：版本、协议、已启用特性（sessions / batch / api_reflect / logs / lua_timeout）、端点清单与限制。
     用于确认当前注入的 DLL 是否支持日志、会话、批处理与超时保护。"""

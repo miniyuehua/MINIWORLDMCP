@@ -44,8 +44,8 @@ class _FakeBridge(BaseHTTPRequestHandler):
             return "session"
         if path in ("/config",):
             return "config"
-        if path in ("/rtti",):
-            return "rtti"
+        if path in ("/rtti", "/objects"):
+            return "rtti" if path == "/rtti" else "objects"
         return None
 
     def _guard(self, path: str) -> bool:
@@ -136,6 +136,22 @@ class _FakeBridge(BaseHTTPRequestHandler):
                                  "module": "libSandboxGame.dll"})
             else:
                 self._send(200, {"ok": False, "error": "class_not_found", "name": name, "classes": 5016})
+        elif u.path == "/objects":
+            q = parse_qs(u.query)
+            name = q.get("name", [""])[0]
+            if not name:
+                self._send(200, {"ok": False, "error": "missing_name",
+                                 "hint": "GET /objects?name=ClassName&read=64&max=20"})
+            elif name.lower() == "scriptbridge":
+                self._send(200, {"ok": True, "version": "2.6", "name": "ScriptBridge",
+                                 "qualified": "ScriptBridge", "module_base": "0x180000000",
+                                 "vtables": ["0x1a3d42c8"],
+                                 "instances": [{"addr": "0x1f2a3b40", "region_type": "private",
+                                                "protect": "RW", "hex": "c8423d1a00000000"}],
+                                 "instances_found": 1, "truncated": False, "scan_capped": False,
+                                 "scanned_mb": 4096, "elapsed_ms": 812.5})
+            else:
+                self._send(200, {"ok": False, "error": "class_not_found", "name": name})
         else:
             self._send(404, {"ok": False, "error": "not found"})
 
@@ -857,6 +873,42 @@ def test_mw_native_rtti_tool_offline(tmp_path, monkeypatch):
     monkeypatch.setattr(nb, "_portable_bridge_config_path", lambda: tmp_path / "no_mirror.json")
     nb._STATE_OK_CACHE["cfg"] = None
     r = server.mw_native_rtti(name="ScriptBridge")
+    data = r.structuredContent
+    assert data["ok"] is False and data["code"] == "NO_BRIDGE_CONFIG"
+    assert "native_bridge.json" in data["error"]
+    nb._STATE_OK_CACHE["cfg"] = None
+
+
+def test_objects_query_and_guards(fake_bridge):
+    # instance scan (fake data)
+    r = nb.objects("ScriptBridge", read_bytes=16, max_results=5)
+    assert r["ok"] is True and r["name"] == "ScriptBridge"
+    assert r["instances_found"] == 1
+    inst = r["instances"][0]
+    assert inst["addr"].startswith("0x") and inst["region_type"] == "private" and inst["protect"] == "RW"
+    assert "hex" in inst
+    # params are forwarded
+    assert r["via"] == "native_bridge"
+    # missing name -> structured error
+    m = nb.objects("")
+    assert m["ok"] is False and m["error"] == "missing_name"
+    # unknown class -> structured error
+    u = nb.objects("NoSuchClass")
+    assert u["ok"] is False and u["error"] == "class_not_found"
+    # feature guard: disable objects -> 403 transport error
+    nb.bridge_config_set({"objects": False})
+    g = nb.objects("ScriptBridge")
+    assert g["ok"] is False and g["stage"] == "transport" and "feature_disabled" in str(g["error"])
+    nb.bridge_config_set({"objects": True})
+
+
+def test_mw_native_objects_tool_offline(tmp_path, monkeypatch):
+    from minworld_mcp import server
+    monkeypatch.setenv("MW_RUNTIME_DIR", str(tmp_path / "obj_iso"))
+    monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(nb, "_portable_bridge_config_path", lambda: tmp_path / "no_mirror.json")
+    nb._STATE_OK_CACHE["cfg"] = None
+    r = server.mw_native_objects(name="ScriptBridge")
     data = r.structuredContent
     assert data["ok"] is False and data["code"] == "NO_BRIDGE_CONFIG"
     assert "native_bridge.json" in data["error"]

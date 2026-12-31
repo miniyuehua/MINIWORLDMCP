@@ -9,6 +9,8 @@
 //   GET  /logs?since&limit&level&event -> queryable in-memory operation log ring (seq cursor)
 //   GET  /stream?since&wait_ms&limit&types&level -> long-poll event stream (watcher state changes included)
 //   GET  /api?path=&prefix=&depth=&limit= -> reflect Lua globals/tables (API discovery without 7800)
+//   GET  /rtti[?name=X]      -> RTTI class index (vtable RVAs, version-independent; disk-only scan)
+//   GET  /objects?name=X     -> heap scan for live instances (vtable-pointer match, SEH-guarded, read-only)
 //   POST /lua    {"code":"...","session":"repl","timeout_ms":5000}
 //   POST /batch  {"items":[{"code":"...","label":".."}],"session":"..","timeout_ms":..}
 //   POST /session/reset {"session":"name"} | {"all":true}
@@ -144,7 +146,7 @@ static fn_lua_rawset p_lua_rawset = nullptr;
 static fn_lua_settable p_lua_settable = nullptr;
 static fn_lua_rawgeti p_lua_rawgeti = nullptr;
 
-static const char* BRIDGE_VERSION = "2.5";
+static const char* BRIDGE_VERSION = "2.6";
 
 static HMODULE g_self = nullptr;
 static std::atomic<lua_State*> g_L{nullptr};
@@ -716,7 +718,7 @@ static std::mutex g_feat_mu;
 static std::map<std::string, bool> g_features = {
     {"lua", true}, {"batch", true}, {"wait", true}, {"watch", true}, {"stream", true},
     {"logs", true}, {"api", true}, {"modules", true}, {"session", true}, {"config", true},
-    {"rtti", true},
+    {"rtti", true}, {"objects", true},
 };
 static char g_features_path[MAX_PATH] = {0};  // sidecar persist file (derived from config dir)
 
@@ -2159,6 +2161,224 @@ static std::string rtti_json(const std::string& name, const std::string& module)
     return s;
 }
 
+// ---------------------------------------------------------------------------
+// /objects (v2.6): heap scan for live instances of an RTTI-known class.
+// Strategy: the RTTI index already yields the vtable RVA(s); a constructed C++
+// object stores a pointer to its vtable at offset 0, so scanning every committed
+// readable region for qwords == (module_runtime_base + vtable_rva) finds live
+// instances. Read-only: VirtualQuery enumeration; all memory access goes through
+// ReadProcessMemory(self) so a bad/freed page fails the copy instead of crashing
+// the game (SEH was avoided on purpose: -fms-exceptions broke Lua marshalling).
+// ---------------------------------------------------------------------------
+
+// Chunked region read into a reusable buffer; returns bytes read (0 on failure).
+static size_t obj_read_region(HANDLE proc, const unsigned char* addr, size_t want,
+                              unsigned char* buf, size_t bufsz) {
+    if (want > bufsz) want = bufsz;
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(proc, (LPCVOID)addr, buf, want, &got)) return 0;
+    return (size_t)got;
+}
+
+static bool obj_region_readable(DWORD p) {
+    if (p & PAGE_GUARD) return false;
+    return p == PAGE_READWRITE || p == PAGE_READONLY || p == PAGE_EXECUTE_READ ||
+           p == PAGE_EXECUTE_READWRITE || p == PAGE_WRITECOPY || p == PAGE_EXECUTE_WRITECOPY;
+}
+
+static HMODULE obj_find_sandbox_module() {
+    HMODULE hm = GetModuleHandleA("libSandboxGame.dll");
+    if (hm) return hm;
+    HMODULE mods[512];
+    DWORD needed = 0;
+    if (EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &needed)) {
+        DWORD cnt = needed / sizeof(HMODULE);
+        if (cnt > 512) cnt = 512;
+        for (DWORD i = 0; i < cnt; ++i) {
+            char nm[MAX_PATH] = {0};
+            if (GetModuleFileNameA(mods[i], nm, MAX_PATH)) {
+                const char* base = strrchr(nm, '\\');
+                base = base ? base + 1 : nm;
+                if (strstr(base, "SandboxGame")) return mods[i];
+            }
+        }
+    }
+    return nullptr;
+}
+
+static const char* obj_region_type(DWORD t) {
+    switch (t) {
+        case MEM_PRIVATE: return "private";
+        case MEM_MAPPED: return "mapped";
+        case MEM_IMAGE: return "image";
+        default: return "other";
+    }
+}
+
+static std::string obj_protect_json(DWORD p) {
+    switch (p & 0xFF) {
+        case PAGE_READONLY: return "R";
+        case PAGE_READWRITE: return "RW";
+        case PAGE_WRITECOPY: return "WC";
+        case PAGE_EXECUTE_READ: return "XR";
+        case PAGE_EXECUTE_READWRITE: return "XRW";
+        case PAGE_EXECUTE_WRITECOPY: return "XWC";
+        default: return "other";
+    }
+}
+
+// Builds JSON for GET /objects. name -> class via RTTI index; optional module=.
+static std::string objects_json(const std::string& name, int read_bytes, int max_results,
+                                unsigned long long scan_cap_mb, const std::string& module) {
+    if (name.empty())
+        return std::string("{\"ok\":false,\"error\":\"missing_name\",\"hint\":\"GET /objects?name=ClassName&read=64&max=20\",\"version\":\"") +
+               BRIDGE_VERSION + "\"}";
+    // Resolve class -> vtable RVA(s) under the RTTI lock, then scan unlocked.
+    std::vector<unsigned long long> vt_rvas;
+    std::string cname, cqualified;
+    {
+        std::lock_guard<std::mutex> lk(g_rtti_mu);
+        if (!g_rtti_ready || (!module.empty() && module != g_rtti_module)) {
+            if (!rtti_build_locked(module.c_str()) && !g_rtti_ready)
+                return std::string("{\"ok\":false,\"error\":\"rtti_scan_failed\",\"detail\":\"") +
+                       json_escape(g_rtti_error) + "\",\"version\":\"" + BRIDGE_VERSION + "\"}";
+        }
+        std::string key = rtti_match_key(name);
+        auto it = g_rtti_index.find(key);
+        if (it == g_rtti_index.end()) it = g_rtti_index.find(name);
+        if (it == g_rtti_index.end())
+            return std::string("{\"ok\":false,\"error\":\"class_not_found\",\"name\":\"") +
+                   json_escape(name) + "\",\"hint\":\"matches the last name segment; strips legacy V prefix\",\"version\":\"" +
+                   BRIDGE_VERSION + "\"}";
+        const RttiClass& c = g_rtti_classes[it->second];
+        cname = c.name;
+        cqualified = c.qualified;
+        for (const auto& vt : c.vts) vt_rvas.push_back(vt.rva);
+    }
+    HMODULE hm = obj_find_sandbox_module();
+    if (!hm)
+        return std::string("{\"ok\":false,\"error\":\"module_not_loaded\",\"detail\":\"libSandboxGame.dll not in this process\",\"version\":\"") +
+               BRIDGE_VERSION + "\"}";
+    const unsigned long long mbase = (unsigned long long)(uintptr_t)hm;
+    // Runtime vtable VAs = runtime module base + RVA (RTTI rvas come from the file image).
+    unsigned long long targets[8];
+    int nvals = 0;
+    for (unsigned long long rva : vt_rvas) {
+        if (nvals >= 8) break;
+        targets[nvals++] = mbase + rva;
+    }
+    if (read_bytes < 0) read_bytes = 0;
+    if (read_bytes > 512) read_bytes = 512;
+    if (max_results < 1) max_results = 1;
+    if (max_results > 200) max_results = 200;
+    unsigned long long scan_cap = scan_cap_mb * 1024ull * 1024ull;
+    if (scan_cap < 64ull * 1024ull * 1024ull) scan_cap = 64ull * 1024ull * 1024ull;      // >= 64 MB
+    if (scan_cap > 64ull * 1024ull * 1024ull * 1024ull) scan_cap = 64ull * 1024ull * 1024ull * 1024ull;  // <= 64 GB
+
+    unsigned long long t0 = GetTickCount64();
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    HANDLE proc = GetCurrentProcess();
+    std::vector<unsigned char> chunk(4u * 1024u * 1024u);  // 4 MB reusable scan buffer
+    std::string inst_json;
+    int found_total = 0;
+    bool truncated = false;
+    bool scan_capped = false;
+    unsigned long long scanned = 0;
+    uintptr_t addr = 0;
+    const uintptr_t max_addr = (uintptr_t)si.lpMaximumApplicationAddress;
+    while (addr < max_addr) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (!VirtualQuery((LPCVOID)addr, &mbi, sizeof(mbi))) break;
+        if (mbi.State == MEM_COMMIT && obj_region_readable(mbi.Protect) && mbi.RegionSize >= 8) {
+            if (scanned + mbi.RegionSize > scan_cap) { scan_capped = true; break; }
+            scanned += mbi.RegionSize;
+            // Chunked ReadProcessMemory(self): bad/freed pages fail the copy, never crash.
+            const unsigned char* rbase = (const unsigned char*)mbi.BaseAddress;
+            size_t remaining = mbi.RegionSize;
+            while (remaining >= 8 && found_total < max_results) {
+                size_t take = remaining < chunk.size() ? remaining : chunk.size();
+                size_t got = obj_read_region(proc, rbase, take, chunk.data(), chunk.size());
+                if (got < 8) break;  // unreadable tail: skip the rest of this region
+                size_t n = got / 8;
+                unsigned long long hits[64];
+                int nh = 0;
+                for (size_t i = 0; i < n; ++i) {
+                    unsigned long long v = ((const unsigned long long*)chunk.data())[i];
+                    for (int k = 0; k < nvals; ++k) {
+                        if (v == targets[k]) {
+                            if (nh < 64) hits[nh++] = (unsigned long long)(uintptr_t)(rbase + i * 8);
+                            break;
+                        }
+                    }
+                    if (found_total + nh >= max_results) break;
+                }
+                for (int i = 0; i < nh && found_total < max_results; ++i) {
+                    if (!inst_json.empty()) inst_json += ",";
+                    inst_json += "{\"addr\":\"0x";
+                    char hbuf[64];
+                    snprintf(hbuf, sizeof(hbuf), "%llx", hits[i]);
+                    inst_json += hbuf;
+                    inst_json += "\",\"region_type\":\"";
+                    inst_json += obj_region_type(mbi.Type);
+                    inst_json += "\",\"protect\":\"";
+                    inst_json += obj_protect_json(mbi.Protect);
+                    inst_json += "\"";
+                    if (read_bytes > 0) {
+                        const uintptr_t hend = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+                        size_t want = (size_t)read_bytes;
+                        if ((uintptr_t)hits[i] + want > hend) want = (size_t)(hend - (uintptr_t)hits[i]);
+                        unsigned char tmp[512];
+                        SIZE_T rgot = 0;
+                        if (want > 0 && ReadProcessMemory(proc, (LPCVOID)hits[i], tmp, want, &rgot) && rgot > 0) {
+                            inst_json += ",\"hex\":\"";
+                            static const char* HX = "0123456789abcdef";
+                            for (SIZE_T b = 0; b < rgot; ++b) {
+                                inst_json += HX[tmp[b] >> 4];
+                                inst_json += HX[tmp[b] & 0xF];
+                            }
+                            inst_json += "\"";
+                        } else {
+                            inst_json += ",\"hex_read_failed\":true";
+                        }
+                    }
+                    inst_json += "}";
+                    ++found_total;
+                }
+                rbase += got;
+                remaining -= got;
+            }
+            if (found_total >= max_results) { truncated = true; break; }
+        }
+        addr = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    }
+    double elapsed = (double)(GetTickCount64() - t0);
+    record_event(LVL_INFO, "objects",
+                 "heap scan '" + cname + "': " + std::to_string(found_total) + " instance(s)",
+                 "", elapsed);
+
+    std::string s = std::string("{\"ok\":true,\"version\":\"") + BRIDGE_VERSION + "\",\"name\":\"" +
+                    json_escape(cname) + "\",\"qualified\":\"" + json_escape(cqualified) +
+                    "\",\"module_base\":\"0x";
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%llx", mbase);
+    s += buf;
+    s += "\",\"vtables\":[";
+    for (int i = 0; i < nvals; ++i) {
+        if (i) s += ",";
+        snprintf(buf, sizeof(buf), "\"0x%llx\"", targets[i]);
+        s += buf;
+    }
+    s += "],\"instances\":[";
+    s += inst_json;
+    s += "],\"instances_found\":" + std::to_string(found_total) +
+         ",\"truncated\":" + std::string(truncated ? "true" : "false") +
+         ",\"scan_capped\":" + std::string(scan_capped ? "true" : "false") +
+         ",\"scanned_mb\":" + std::to_string(scanned / (1024ull * 1024ull)) +
+         ",\"elapsed_ms\":" + num2(elapsed) + "}";
+    return s;
+}
+
 #ifdef MW_STANDALONE_CLI
 // CLI mode (offline verification, no injection): mw_bridge_cli.exe <dll> [class ...]
 // Prints the same JSON as GET /rtti so results can be cross-checked against sdk_verify.py.
@@ -2249,6 +2469,7 @@ static std::string capabilities_json() {
     s += "{\"method\":\"GET\",\"path\":\"/state\",\"desc\":\"lua_State capture status\"},";
     s += "{\"method\":\"GET\",\"path\":\"/modules\",\"desc\":\"loaded modules of the game process\"},";
     s += "{\"method\":\"GET\",\"path\":\"/rtti\",\"desc\":\"RTTI class index: GET summary; ?name=X -> vtable RVAs+func slots (L1 foundation, version-independent)\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/objects\",\"desc\":\"heap scan for live instances: ?name=Class&read=64&max=20&scan_mb=4096 -> instance addresses (+hex preview); read-only, SEH-guarded\"},";
     s += "{\"method\":\"GET\",\"path\":\"/capabilities\",\"desc\":\"this self-description\"},";
     s += "{\"method\":\"GET\",\"path\":\"/config\",\"desc\":\"runtime feature switches (read live map)\"},";
     s += "{\"method\":\"POST\",\"path\":\"/config\",\"desc\":\"toggle endpoint groups: {features:{lua:false,...}, persist?}\"},";
@@ -2754,6 +2975,7 @@ static void handle_client(SOCKET s) {
     else if (path == "/api") feat_req = "api";
     else if (path == "/modules") feat_req = "modules";
     else if (path == "/rtti") feat_req = "rtti";
+    else if (path == "/objects") feat_req = "objects";
     else if (path == "/session/reset") feat_req = "session";
     else if (path == "/config") feat_req = "config";
     if (!feat_req.empty() && !feat_enabled(feat_req)) {
@@ -2771,6 +2993,14 @@ static void handle_client(SOCKET s) {
         out = list_modules_json();
     } else if (method == "GET" && path == "/rtti") {
         out = rtti_json(query_str(query, "name"), query_str(query, "module"));
+    } else if (method == "GET" && path == "/objects") {
+        int rb = atoi(query_str(query, "read").c_str());
+        int mr = atoi(query_str(query, "max").c_str());
+        unsigned long long sm = strtoull(query_str(query, "scan_mb").c_str(), nullptr, 10);
+        if (rb <= 0) rb = 64;
+        if (mr <= 0) mr = 20;
+        if (!sm) sm = 4096;
+        out = objects_json(query_str(query, "name"), rb, mr, sm, query_str(query, "module"));
     } else if (method == "GET" && path == "/capabilities") {
         out = capabilities_json();
     } else if (method == "GET" && path == "/logs") {

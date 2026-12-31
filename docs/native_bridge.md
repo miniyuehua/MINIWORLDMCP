@@ -69,7 +69,7 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 
 ---
 
-## 3. DLL 能力（协议 v2.5，`protocol=2`）
+## 3. DLL 能力（协议 v2.6，`protocol=2`）
 
 - **捕获 `lua_State*`**：对每个加载了 `lua51.dll` / `luajit.dll` 的模块做 IAT hook（`lua_pcall`、`luaL_loadstring`、
   `luaL_loadbuffer`、`lua_resume`、`lua_gettop`），首次调用即记录 `lua_State*`；不同 `lua_State` 指针按 ≤8 个去重计数，`capture` 事件节流至最多 1 条/秒（v2.2 修复游戏多状态切换时每帧刷屏，曾累积 155k 条 / 25MB 日志）。注入后 `watch_thread` 每 500ms 重试安装 hooks（最长 5 分钟、幂等跳过已挂钩槽位），
@@ -96,6 +96,7 @@ clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -st
 | GET | `/capabilities` | 自描述：`version/protocol/pid/port/features/limits/endpoints` |
 | GET | `/modules` | 游戏进程已加载模块列表（注入诊断） |
 | GET | `/rtti` | **RTTI 类索引（v2.5，L1 地基）**：无参返回摘要 `{ok, module, image_base, td/col/vtable/classes 计数, build_ms}`；`?name=X` 返回该类 `{name, qualified, vtables:[{rva,funcs}]}`。算法与版本无关（vtable[-1]->COL->TypeDescriptor 反查），旧版 V 类前缀自动剥离匹配；只读磁盘 mmap，不触游戏内存；feature 组 `rtti` 可经 /config 启停 |
+| GET | `/objects` | **L1 对象层（v2.6）**：`?name=Class&read=64&max=20&scan_mb=4096` 堆扫描查找 RTTI 类的存活实例（qword == 运行时模块基址 + vtable RVA，VirtualQuery 枚举 + ReadProcessMemory 分块自防护读，纯只读崩溃安全）；返回 `{instances:[{addr,region_type,protect,hex}], instances_found, truncated, scan_capped, scanned_mb, elapsed_ms}`；feature 组 `objects` 可经 /config 启停 |
 | GET | `/config` | **运行时功能开关表（v2.4）**：`{ok, version, features:{lua,batch,wait,watch,stream,logs,api,modules,session,config}, persist_file, always_on}` |
 | GET | `/logs?since=&limit=&level=&event=` | 日志环游标分页；`level` 为最低级别过滤（debug<info<warn<error），`event` 精确匹配；返回 `{ok, next, oldest, count, truncated, logs}` |
 | GET | `/api?path=&prefix=&depth=&limit=` | Lua API 反射 |
@@ -322,3 +323,39 @@ MCP 工具（均不再回退文件桥：UGC3.0 沙盒无文件 IO、实测离线
 
 - MCP 工具 `mw_native_rtti`（工具总数 76→77），离线返回结构化 `NO_BRIDGE_CONFIG`；伪桥单测覆盖摘要/类详情/未知类/feature 守卫。
 - L1 后续路线：经 `/rtti` 确认桥接类结构 → 逐槽恢复函数语义（真机探针）→ mw_bridge 挂接引擎直调（仅限只读查询先行，全部挂在功能开关与版本指纹守卫之后）。**真机生效条件**：游戏重启后自动注入 v2.5 DLL。
+
+## 3.12 v2.6：L1 对象层（/objects，堆扫描实例发现）
+
+### 设计
+
+RTTI 层（§3.11）解决了「类 → vtable RVA」；对象层解决「这个类有哪些存活实例」：
+
+- 构造出的 C++ 对象在偏移 0 存 vtable 指针，因此按 **qword == 运行时模块基址 + vtable RVA**
+  匹配即可定位实例（运行时基址由 `GetModuleHandle("libSandboxGame.dll")` 现算，兼容 ASLR）；
+- `VirtualQuery` 枚举全部已提交可读区域（RW/R/XR/XRW/WC/XWC，跳过 PAGE_GUARD），
+  8 字节对齐 qword 扫描，支持一类多 vtable（上限 8 个目标值）；
+- **纯只读 + 崩溃安全**：所有内存访问（区域扫描与对象头 hex 预览）均走
+  `ReadProcessMemory(GetCurrentProcess(), ...)`——坏页/已释放页只让拷贝失败返回 0，不会 AV 崩游戏；
+  **不用 SEH**：实测编译参数从 `-fno-exceptions` 改为 `-fms-exceptions`（clang 支持 `__try` 的前提）
+  会破坏 Lua 编组（UI 线程停止处理 WM_APP，`/lua` 全部超时；v2.5 同代码原参数立即恢复正常，
+  A/B 定位于编译参数），已回退原参数并改用 RPM 自防护读；
+- 参数：`read`（hex 预览字节数，默认 64 上限 512）、`max`（实例数上限，默认 20 上限 200）、
+  `scan_mb`（扫描量上限，默认 4096MB）；返回 `scan_capped/truncated/scanned_mb/elapsed_ms`；
+- feature 组 `objects` 可经 `/config` 启停；扫描全程持锁范围最小化（RTTI 索引解析后即释放锁再扫描）。
+
+### 槽语义静态分析同步产出（tools/vtable_disasm.py，ScriptBridge 家族）
+
+新增 `tools/vtable_disasm.py`（复用 sdk_verify.py 的 Pe 解析 + capstone 反汇编，纯读盘），
+对 `ScriptBridge`（vtable RVA 0x39A42C8）与 `ScriptBridgeBlock`（0x39A47D8）完成 25 槽语义恢复：
+
+- **槽 1–20**：Rainbow::Object 基类样板（`jmp [rip+X]` 链式 thunk，两类完全相同）；
+- **槽 23**（共享）：消息校验 `f(this, int id) -> bool`：`id > 0x27` 直接 true，≤0x27 走 `this+0x28` 数组深查 → **40 个内建消息槽**；
+- **槽 21**（共享）：按 id 索引 `this+0x28` 数组（元素 0x168 字节）分发；
+- **槽 24**：`ScriptBridge` 转发到内嵌对象 `+0x18` 的 vtable+0x590（槽 178）；`ScriptBridgeBlock` 是纯 getter：`return (int)inner->0x38`；
+- **槽 22**：事件调用入口 `char f(this, void* param)`，默认消息 id 0x2719(10009)，以 `[this+0x160]` 作 uid；
+- **ScriptBridgeBlock 已确认字段**：`+0x160` = uid int（-1 无效）、`+0x30` = 内嵌对象指针（其 +0x38 = int id）。
+
+### MCP 与真机
+
+- MCP 工具 `mw_native_objects`（工具总数 77→78，v0.8.0 / DLL v2.6）；
+- 验证路径：`/objects?name=ScriptBridgeBlock` 找到实例 → 读 +0x160/+0x30 字段 → 与 Lua 侧状态对照。
