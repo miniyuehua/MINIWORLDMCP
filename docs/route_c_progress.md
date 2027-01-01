@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 04:04:27 — EV-LUA-WRITE RU-LUA-SETBLOCK-EX 完全解决：world_userdata 获取配方 + setBlockEx 签名实机三段实证（写/读/清全通过）
+
+纯内省证据链（零盲调）：①string.dump(Block.GetBlockID/DestroyBlock) 常量串还原调用序列（GetWorldById/World/Service/getBlockID/destroyBlockEx）②debug hook 捕获 svc:GetBlockID 真实执行——GetWorldById 接收者=luascript.ugc.framework.services.World 服务模块（反查 package.loaded 确认），worldId 传 nil 取当前世界，返回 tolua userdata ③获取配方落地：local w = package.loaded['luascript.ugc.framework.services.World']:GetWorldById()。签名实证：World.setBlockEx(w, 605, 6, 20, 6, 0) → ret=true，实例读/服务读双源回读均 605；清理写 0 回读 0；face 0-5 合法（普通方块 dir 恒 0）。实例只读 w:getBlockID(x,y,z) 与服务读跨源一致。微步策略救崩溃窗口：Stage1 仅获取→Stage2 只读→Stage3 写入，每次 health 确认。崩溃 #4（诚实记录）：上一会话 Stage2 同时调了 tolua 大写类方法 w:GetBlockId 疑似诱因（本次小写 getBlockID 安全通过，大写变体未复现前按禁用处理）。残留项全清：RU-SLOT85-UNLOADED-CHUNK + RU-LUA-SETBLOCK-EX 均 ✅。途中游戏崩溃一次（无事件日志，非标准崩溃），v2.7.8 恢复链 11s 全自动闭环再次验证。潜在后续（未实施）：stdlib 可选新增 lua_setBlockEx 低延迟写路径（单格写比 slot85 批量接口更贴近引擎原生，但需先评估与 slot85 的权威性/一致性，当前主链仍以 slot85 为准）。
+- 新增/更新证据 ID：
+
+
 ### 2027-01-02 03:53:06 — EV-BRIDGE-278 桥 v2.7.8：窗口枚举取消面积硬否决——最小化状态下首次建 hook/重选窗成功，冷启动 bootstrap 全程最小化 11s 零 nowindow
 
 v2.7.8 改动：enum_windows_cb 取消 area>200x200 硬过滤（IsWindowVisible 保留，面积仅作排序键，Lua 线程归属 +1e12 仍主导 score_of）；BRIDGE_VERSION 2.7.8；clang++ 重编译（sha256 020a8dd1fc01c2f1）。根因修正（对 EV-RECOVER-1 归因的收紧）：最小化本身不影响已建立 hook 的编组（受控实验实证：hook 存活时最小化态 lua+player op 全通）——失效条件仅为「首次建 hook/重选窗恰逢窗口最小化」（03:25:06-03:32:50 8 分钟编组全死的真因）。终极验证：重启游戏→注入前最小化窗口→bootstrap 冷启动全程最小化完成 （hook 直接建于最小化窗口 hwnd=0x740978，登录点击 0.2s/进图 11.0s，logs nowindow=0，ui_timeouts=0）。附带收益：nowindow 自愈（native_ops.dispatch）降级为纯保险层，正常路径不再触发。v2.7.7→2.7.8 引用同步：brief/server/README/capability_index/native_bridge.md。210 passed/1 skipped，46 工具。
