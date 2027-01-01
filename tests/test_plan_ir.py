@@ -140,3 +140,35 @@ def test_validate_accepts_full_vocab():
         {"op": "scene_commit"},
     ]
     assert len(plans.validate_ops(ops)) == 5
+
+
+# ------------------------------------- 形状化验证语义（EV-SEM-V2：allow_empty/expect_count）
+
+def test_verify_shaped_semantics(monkeypatch):
+    """阶梯 bbox 15 格中 6 格有料（expect 605）、9 格合法空：shaped → ok=True；
+    同一场景无 allow_empty（实心语义）→ 9 空格全判失配。全量覆盖时校验占格数。"""
+    from minworld_mcp import plans, native_ops
+    occ = {(0, 0, 0), (2, 0, 0), (2, 1, 0), (4, 0, 0), (4, 1, 0), (4, 2, 0)}  # 3 级阶梯
+    monkeypatch.setattr(native_ops, "block_get",
+                        lambda x, y, z: {"blockid": 605 if (x, y, z) in occ else 0})
+    shaped = {"op": "verify_blocks", "origin": [0, 0, 0], "dims": [5, 3, 1],
+              "expect_blockid": 605, "sample_rate": 1.0,
+              "allow_empty": True, "expect_count": 6}
+    r = plans._exec_verify(shaped, {})
+    assert r["ok"] is True and r["mismatches"] == 0
+    assert r["occupied"] == 6 and r["full_cover"] is True
+
+    wrong_count = dict(shaped, expect_count=7)
+    assert plans._exec_verify(wrong_count, {})["ok"] is False  # 占格数不符
+
+    solid = {"op": "verify_blocks", "origin": [0, 0, 0], "dims": [5, 3, 1],
+             "expect_blockid": 605, "sample_rate": 1.0}
+    rs = plans._exec_verify(solid, {})
+    assert rs["ok"] is False and rs["mismatches"] == 9  # 实心语义：合法空格也是失配
+
+    wrong_material = dict(shaped, expect_count=6)
+    occ_wrong = occ | {(1, 0, 0)}
+    monkeypatch.setattr(native_ops, "block_get",
+                        lambda x, y, z: {"blockid": 112 if (x, y, z) == (1, 0, 0)
+                                         else (605 if (x, y, z) in occ else 0)})
+    assert plans._exec_verify(wrong_material, {})["ok"] is False  # 异料仍被抓

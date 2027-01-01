@@ -36,7 +36,8 @@ PROPOSALS_PATH = REPO / "runtime" / "student_proposals.jsonl"
 
 # 学生训练分布的封闭任务类型（与 student_vocab.json / 训练脚本一致；
 # cascade_features 等外部消费者用它做 one-hot——分布外类型 loudly 拒绝在 propose）
-TASK_TYPES = ["wall", "platform", "shell_box", "pillar_row", "cleanup_region"]
+TASK_TYPES = ["wall", "platform", "shell_box", "pillar_row", "cleanup_region",
+              "box_fill", "tower", "stair_row"]
 
 
 # ---------------------------------------------------------------- 权重加载
@@ -168,6 +169,7 @@ def _origin_adj(oid: str, p: dict) -> tuple[int, int, int]:
         "wall_n": (0, 0, 0), "wall_s": (0, 0, dz - 1),
         "wall_w": (0, 0, 0), "wall_e": (dx - 1, 0, 0),
         "wall": (0, 0, 0), "platform": (0, 0, 0), "cleanup": (0, 0, 0),
+        "box": (0, 0, 0), "tower": (0, 0, 0),
     }
     if oid not in table:
         raise ValueError(f"组合引擎不认识 id 字面量 {oid!r}（封闭词表拒绝）")
@@ -177,10 +179,14 @@ DIMS_OF = {
     "roof": ["dx", 1, "dz"], "wall_n": ["dx", "dy", 1], "wall_s": ["dx", "dy", 1],
     "wall_w": [1, "dy", "dz"], "wall_e": [1, "dy", "dz"],
     "cleanup": ["dx", "dy", "dz"], "pillar": [1, "height", 1],
+    "box": ["dx", "dy", "dz"], "tower": [1, "height", 1],
 }
 # wall 的 dims 排布由 axis 决定（x → [length,height,thickness]，z → 翻转）
 VERIFY_RATE = {"wall": 0.02, "platform": 0.01, "shell_box": 0.005,
-               "pillar_row": 0.01, "cleanup_region": 0.01}
+               "cleanup_region": 0.01, "box_fill": 0.01, "tower": 0.02}
+# 形状化验证类型：bbox 含合法空格（柱阵/阶梯），verify 用 allow_empty+expect_count，
+# rate 体积感知（≤512 全量精确校验占格数，>512 抽样只查异料）
+_SHAPED_TYPES = {"pillar_row", "stair_row"}
 
 
 def _wall_dims(p: dict) -> list[int]:
@@ -207,9 +213,16 @@ def compose_plan(task: dict, skeleton: list[dict]) -> list[dict]:
         if op in ("block_fill", "block_write"):
             if op == "block_fill" and oid is None:
                 raise ValueError(f"组合引擎无法填槽：{op} 缺 id 字面量（骨架不完整）")
-            if oid == "pillar":
+            if oid in ("pillar", "step"):  # 按序还原：origin += i*gap；step 高度递增
                 origin = [p["origin"][0] + pillar_i * p["gap"], p["origin"][1], p["origin"][2]]
                 pillar_i += 1
+                if oid == "step":
+                    dims = [1, pillar_i, 1]  # 第 i 级（1-based）：高度 i
+                    spec.update(origin=origin, dims=dims, id=f"step{pillar_i - 1}",
+                                blockid=int(p.get("blockid", 0)))
+                    fills.append(spec)
+                    out.append(spec)
+                    continue
                 final_id = f"pillar{pillar_i - 1}"
             else:
                 ax, ay, az = _origin_adj(oid, p)
@@ -234,9 +247,18 @@ def compose_plan(task: dict, skeleton: list[dict]) -> list[dict]:
             lo, dims = _bbox(fills)
             if ttype == "pillar_row":
                 dims = [p["gap"] * p["count"], p["height"], 1]  # 数据集金标语义
-            spec.update(origin=lo, dims=dims,
-                        expect_blockid=int(fills[0].get("blockid", 0)),
-                        sample_rate=VERIFY_RATE.get(ttype, 0.02))
+            vol = dims[0] * dims[1] * dims[2]
+            if ttype in _SHAPED_TYPES:  # 形状化验证：bbox 有合法空格（EV-SEM-V2）
+                spec.update(origin=lo, dims=dims,
+                            expect_blockid=int(fills[0].get("blockid", 0)),
+                            allow_empty=True,
+                            expect_count=sum(f["dims"][0] * f["dims"][1] * f["dims"][2]
+                                             for f in fills),
+                            sample_rate=1.0 if vol <= 512 else 0.05)
+            else:
+                spec.update(origin=lo, dims=dims,
+                            expect_blockid=int(fills[0].get("blockid", 0)),
+                            sample_rate=VERIFY_RATE.get(ttype, 0.02))
         elif op == "scene_commit":
             spec["name"] = f"{ttype}_{hash((ttype, json.dumps(p, sort_keys=True))) % 1000:03d}"
         elif op == "model_import":

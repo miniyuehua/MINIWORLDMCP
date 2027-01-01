@@ -25,7 +25,8 @@ REPO = Path(__file__).resolve().parents[1]
 OUT_DIR = REPO / "runtime" / "training"
 
 # 学生输入 schema：结构化任务描述符（零自然语言；枚举 task type + 参数槽）
-TASK_TYPES = ["wall", "platform", "shell_box", "pillar_row", "cleanup_region"]
+TASK_TYPES = ["wall", "platform", "shell_box", "pillar_row", "cleanup_region",
+              "box_fill", "tower", "stair_row"]
 
 # 输出词表：封闭 op 集 + 参数键（与 minworld_mcp/plans.py OP_SPECS 对齐）
 OP_VOCAB = ["block_fill", "block_write", "verify_blocks", "model_import", "lua", "scene_commit"]
@@ -93,7 +94,11 @@ def tpl_pillar_row(rng):
     bid = rng.choice([410, 605, 112])
     plan = [{"op": "block_fill", "origin": [origin[0] + i * gap, origin[1], origin[2]],
              "dims": [1, h, 1], "blockid": bid, "id": f"pillar{i}"} for i in range(n)]
-    plan.append(_verify_op(origin, [gap * n, h, 1], bid, rate=0.01))
+    # 形状化验证（EV-SEM-V2）：柱阵 bbox 有合法空格 → allow_empty + expect_count；
+    # rate 体积感知（与组合引擎同一规则：≤512 全量精确校验占格数）
+    vol = gap * n * h
+    plan.append({**_verify_op(origin, [gap * n, h, 1], bid, rate=1.0 if vol <= 512 else 0.05),
+                 "allow_empty": True, "expect_count": n * h})
     return {"task": "pillar_row", "params": {"origin": origin, "count": n, "height": h,
                                              "gap": gap, "blockid": bid}}, plan
 
@@ -109,9 +114,54 @@ def tpl_cleanup_region(rng):
                                                  "dz": dz}}, plan
 
 
+def tpl_box_fill(rng):
+    """实心箱体：单个 block_fill 直接 [dx,dy,dz]（与 shell_box 壳体相对照）。"""
+    origin = [rng.randrange(-300, 300), rng.randrange(10, 50), rng.randrange(-300, 300)]
+    dx, dy, dz = rng.randrange(3, 16), rng.randrange(2, 10), rng.randrange(3, 16)
+    bid = rng.choice([410, 605, 112])
+    plan = [
+        {"op": "block_fill", "origin": origin, "dims": [dx, dy, dz], "blockid": bid, "id": "box"},
+        _verify_op(origin, [dx, dy, dz], bid, rate=0.01),
+        {"op": "scene_commit", "name": f"box_{rng.randrange(1000)}"},
+    ]
+    return {"task": "box_fill", "params": {"origin": origin, "dx": dx, "dy": dy,
+                                           "dz": dz, "blockid": bid}}, plan
+
+
+def tpl_tower(rng):
+    """单柱高塔：[1, height, 1] 一发 fill（最小语义单元）。"""
+    origin = [rng.randrange(-300, 300), rng.randrange(10, 50), rng.randrange(-300, 300)]
+    h = rng.randrange(3, 15)
+    bid = rng.choice([410, 605])
+    plan = [
+        {"op": "block_fill", "origin": origin, "dims": [1, h, 1], "blockid": bid, "id": "tower"},
+        _verify_op(origin, [1, h, 1], bid),
+        {"op": "scene_commit", "name": f"tower_{rng.randrange(1000)}"},
+    ]
+    return {"task": "tower", "params": {"origin": origin, "height": h, "blockid": bid}}, plan
+
+
+def tpl_stair_row(rng):
+    """阶梯行：第 i 级 dims=[1, i+1, 1]，origin 沿 x 每级 +gap；verify 包围盒由组合引擎
+    从前置 fill 聚合（学生不生成数值，网络只产 step 骨架重复 count 次）。"""
+    n = rng.randrange(2, 7)
+    origin = [rng.randrange(-300, 300), rng.randrange(10, 50), rng.randrange(-300, 300)]
+    gap = rng.randrange(2, 5)
+    bid = rng.choice([410, 605, 112])
+    x0, y0, z0 = origin
+    plan = [{"op": "block_fill", "origin": [x0 + i * gap, y0, z0],
+             "dims": [1, i + 1, 1], "blockid": bid, "id": f"step{i}"} for i in range(n)]
+    # 形状化验证：阶梯 bbox 占格 = Σ(1..n)；体积小（≤64）→ rate 1.0 精确校验
+    plan.append({**_verify_op(origin, [(n - 1) * gap + 1, n, 1], bid, rate=1.0),
+                 "allow_empty": True, "expect_count": n * (n + 1) // 2})
+    return {"task": "stair_row", "params": {"origin": origin, "count": n,
+                                            "gap": gap, "blockid": bid}}, plan
+
+
 TEMPLATES = {
     "wall": tpl_wall, "platform": tpl_platform, "shell_box": tpl_shell_box,
     "pillar_row": tpl_pillar_row, "cleanup_region": tpl_cleanup_region,
+    "box_fill": tpl_box_fill, "tower": tpl_tower, "stair_row": tpl_stair_row,
 }
 
 

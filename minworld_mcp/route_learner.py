@@ -365,6 +365,7 @@ class _CascadeLinUCB:
         self.tau = CASCADE_TAU_DEFAULT
         self.alpha = CASCADE_ALPHA_DEFAULT
         self.last_rebase: dict[str, Any] | None = None
+        self.vocab_drift: dict[str, Any] | None = None
         self._load()
 
     def _load(self) -> None:
@@ -379,6 +380,9 @@ class _CascadeLinUCB:
                 lr = d.get("last_rebase")
                 if isinstance(lr, dict):
                     self.last_rebase = lr
+                vd = d.get("vocab_drift")
+                if isinstance(vd, dict):
+                    self.vocab_drift = vd
         except Exception:
             pass  # 状态损坏 → 冷启动重算，绝不阻塞
 
@@ -388,7 +392,8 @@ class _CascadeLinUCB:
             tmp = CASCADE_STATE_PATH.with_suffix(".tmp")
             tmp.write_text(json.dumps({"A": self.A, "b": self.b, "n": self.n,
                                        "tau": self.tau, "alpha": self.alpha,
-                                       "last_rebase": self.last_rebase},
+                                       "last_rebase": self.last_rebase,
+                                       "vocab_drift": self.vocab_drift},
                                       ensure_ascii=False), encoding="utf-8")
             tmp.replace(CASCADE_STATE_PATH)
         except Exception:
@@ -399,8 +404,22 @@ class _CascadeLinUCB:
         return isinstance(m, list) and len(m) == d and all(len(r) == d for r in m)
 
     def select(self, x: list[float], alpha: float | None = None) -> dict[str, Any]:
-        """LinUCB 决策。student_first 红利恒 0（探索加权修正）。"""
+        """LinUCB 决策。student_first 红利恒 0（探索加权修正）。
+
+        特征维度变化（任务词表扩展/收缩）= 语义漂移：陈旧维度的臂状态自动遗忘
+        （A/b 丢弃、n 清零），教师臂回到冷启动探索——与 cascade_decay 同一哲学。
+        """
         d = len(x)
+        stale = [arm for arm in CASCADE_ARMS
+                 if (arm in self.A or self.n.get(arm, 0)) and not self._dims_ok(arm, d)]
+        if stale:
+            for arm in stale:
+                self.A.pop(arm, None)
+                self.b.pop(arm, None)
+                self.n[arm] = 0
+            self.vocab_drift = {"ts": round(time.time(), 3), "forgotten": stale,
+                                "feature_dim": d}
+            self._save()
         alpha = self.alpha if alpha is None else float(alpha)
         out: dict[str, Any] = {"scores": {}, "bonus": {}, "p_mean": {}, "samples": dict(self.n)}
         best, best_arm = -1e18, CASCADE_ARMS[0]
@@ -528,7 +547,7 @@ def cascade_stats() -> dict[str, Any]:
     try:
         c = _cascade()
         return {"arms": dict(c.n), "tau": c.tau, "alpha": c.alpha,
-                "last_rebase": c.last_rebase,
+                "last_rebase": c.last_rebase, "vocab_drift": c.vocab_drift,
                 "state": str(CASCADE_STATE_PATH),
                 "method": "linucb_cascade（探索红利仅 teacher_direct，论文 arXiv:2612.45373 消融）"}
     except Exception as e:

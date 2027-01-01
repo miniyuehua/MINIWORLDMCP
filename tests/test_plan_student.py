@@ -224,3 +224,39 @@ def test_stats_v2_backward_compatible_with_v1_lines(v2):
     assert st["feedback_records"] == 1 and st["accepted"] == 1
     assert st["by_arm"] == {}  # 旧行无 arm 字段，分臂统计安全跳过
     assert st["mean_reward"] is None
+
+
+# ------------------------------------------- 语义面扩展（8 类任务，EV-SEM-V2）
+
+def test_propose_new_types_exact_match(_weights_ready):
+    # 新增三类：实心箱 / 单柱塔 / 阶梯行——全量 480 对金标已单独冒烟，这里锁回归
+    for ttype in ("box_fill", "tower", "stair_row"):
+        s = _pick(_load_samples(), ttype)
+        r = ps.propose(s["task"])
+        assert NORM(r["plan"]) == NORM(s["plan"]), ttype
+
+
+def test_compose_step_dims_ascending(_weights_ready):
+    # stair_row 骨架重复 step token → 组合引擎按序还原 dims=[1, i+1, 1]
+    s = next(x for x in _load_samples() if x["task"]["task"] == "stair_row"
+             and x["task"]["params"]["count"] >= 4)
+    r = ps.propose(s["task"])
+    steps = [o for o in r["plan"] if o["op"] == "block_fill" and o["id"].startswith("step")]
+    assert len(steps) == s["task"]["params"]["count"]
+    for i, st in enumerate(steps):
+        assert st["dims"] == [1, i + 1, 1]
+        assert st["origin"][0] == s["task"]["params"]["origin"][0] + i * s["task"]["params"]["gap"]
+    # verify 包围盒由前置 fill 聚合（无需特判）
+    v = [o for o in r["plan"] if o["op"] == "verify_blocks"][0]
+    assert v["dims"][1] == len(steps)
+
+
+def test_compose_box_and_tower_single_fill(_weights_ready):
+    s = _pick(_load_samples(), "box_fill")
+    r = ps.propose(s["task"])
+    fill = [o for o in r["plan"] if o["op"] == "block_fill"][0]
+    p = s["task"]["params"]
+    assert fill["dims"] == [p["dx"], p["dy"], p["dz"]] and fill["id"] == "box"
+    s2 = _pick(_load_samples(), "tower")
+    fill2 = [o for o in ps.propose(s2["task"])["plan"] if o["op"] == "block_fill"][0]
+    assert fill2["dims"] == [1, s2["task"]["params"]["height"], 1] and fill2["id"] == "tower"

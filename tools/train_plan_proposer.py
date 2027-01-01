@@ -45,7 +45,7 @@ DEC_SPECIAL = ["<pad>", "<bos>", "<eos>"]
 DEC_OPS = ["block_fill", "block_write", "verify_blocks", "model_import", "lua", "scene_commit"]
 DEC_ARGS = ["origin", "dims", "blockid", "id", "expect_blockid", "sample_rate", "name"]
 DEC_IDS = ["wall", "platform", "floor", "roof", "wall_n", "wall_s", "wall_w", "wall_e",
-           "cleanup", "pillar"]
+           "cleanup", "pillar", "box", "tower", "step"]
 DEC_TOKENS = DEC_SPECIAL + DEC_OPS + DEC_ARGS + DEC_IDS
 TOK2ID = {t: i for i, t in enumerate(DEC_TOKENS)}
 PAD, BOS, EOS = 0, 1, 2
@@ -54,7 +54,8 @@ MAX_LEN = 56  # pillar_row count=8 金标需 ~54 token；44 会截断且截断�
 _truncation_seen = 0
 
 # 任务类型 one-hot 与参数键（与 vocab.json 对齐）
-TASK_TYPES = ["wall", "platform", "shell_box", "pillar_row", "cleanup_region"]
+TASK_TYPES = ["wall", "platform", "shell_box", "pillar_row", "cleanup_region",
+              "box_fill", "tower", "stair_row"]
 PARAM_KEYS = ["axis", "blockid", "count", "dx", "dy", "dz", "gap", "height",
               "length", "origin", "thickness"]
 # 数值归一化上限（覆盖数据集参数网格）
@@ -64,7 +65,7 @@ BLOCKIDS = [0, 112, 410, 605]
 AXES = ["x", "z"]
 
 INPUT_DIM = len(TASK_TYPES) + len(PARAM_KEYS) + 3 + 2 + len(BLOCKIDS) + 7
-# = 5 + 11 + 3(origin) + 2(axis) + 4(blockid onehot) + 7(count/dx/dy/dz/gap/height/length/thickness 中 7 个标量)
+# = 8 + 11 + 3(origin) + 2(axis) + 4(blockid onehot) + 7(count/dx/dy/dz/gap/height/length/thickness 中 7 个标量)
 
 
 def encode_input(task: dict) -> np.ndarray:
@@ -107,8 +108,8 @@ def plan_to_tokens(plan: list[dict]) -> list[int]:
             ids.append(TOK2ID[key])
             if key == "id":
                 val = op["id"]
-                if val.startswith("pillar"):
-                    val = "pillar"  # pillar{i} → 单一 token，填槽时按序还原
+                if val.startswith(("pillar", "step")):
+                    val = val.rstrip("0123456789")  # pillar{i}/step{i} → 单一 token，按序还原
                 ids.append(TOK2ID[val])
     ids.append(EOS)
     if len(ids) > MAX_LEN:

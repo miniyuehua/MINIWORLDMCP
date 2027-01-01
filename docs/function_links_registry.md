@@ -341,3 +341,16 @@
 | `eval_cascade_stream.py --decay-at-swap` | S2 流中点调用真实 cascade_decay；**生产语义修正**：decay 模式下 α 写入路由器持久状态、select 不再覆盖（否则 sweep 的 alpha override 会屏蔽 decay 的 α 提升——生产路径 propose 不传 override 故不受影响） | ✅ verified | S2 n=200 实测 |
 | 实证数字 | α=0.05+decay@swap：教师调用率 0.005→0.175（35×），agreement 0.795→0.845——衰减拯救小 α 塌缩；α=0.3+decay：agreement 0.96→0.97、mean_reward 0.69→0.75——好配置同样受益 | ✅ observed | runtime/eval/cascade_pareto.json |
 | 语义约定 | 「重算」不等于「漂移」：verdict=no_module_change（同版本例行重算）不触发衰减；只有模块哈希真正变化（版本更新）才衰减。future：若 verdict=manual_attention_required（绑定名消失等重漂移），可加大 factor 衰减力度 | ✅ 设计 | 本节 |
+
+### 6.16 2027-01-02 语义面扩展：8 类任务 + 形状化验证（EV-SEM-V2）
+
+| 联系 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| 学生词表 v2 | 任务类型 5→8（+box_fill/tower/stair_row），DEC_IDS 10→13（+box/tower/step），token 26→29，输入特征 32→35 维（级联特征 7→10 维）；数据集 300→480 样本（8 模板×60）；重训 59.5s val_exact=1.000 无截断 | ✅ verified | 训练日志；480/480 numpy 前向与金标逐字段一致（19ms/提案） |
+| `stair_row` 组合语义 | 网络 step 骨架重复 count 次 → 组合引擎按序还原 dims=[1,i+1,1]、origin += i*gap；verify 包围盒由前置 fill 聚合（无需特判）；box_fill/tower 为单 fill 最小语义单元 | ✅ verified | test_compose_step_dims_ascending / test_compose_box_and_tower_single_fill |
+| 级联维度漂移遗忘 | cascade_features 7→10 维 → select 检测陈旧维度臂自动遗忘（A/b 丢弃、n 清零、vocab_drift 事件持久化），教师臂回冷启动探索——与 cascade_decay 同一哲学；维度匹配时绝不误触发 | ✅ verified | test_cascade_stale_dim_arms_forgotten_on_vocab_expansion / test_cascade_no_false_drift_when_dims_match；真机 vocab_drift 实测 |
+| **verify_blocks 形状化语义（重大修复）** | 新增可选 `allow_empty` + `expect_count`：bbox 内空格合法，只查占格异料；全量覆盖（checked==vol）时精确校验 occupied==expect_count。**旧实心语义对阶梯/柱阵把合法空格判成失配**——真机 stair_row 全部写入成功却被判 9 失配、给级联喂了假 -1.0 奖励（柱阵 D0 金标同样带此潜伏缺陷） | ✅ verified | test_verify_shaped_semantics（阶梯 6/15 占格 shaped ok / 占格数不符 False / 实心语义 9 失配 / 异料仍被抓）；真机修正后 occupied=6==expect_count |
+| verify rate 体积感知规则 | shaped 类型：bbox 体积 ≤512 → rate 1.0（占格数精确校验）；>512 → 0.05 抽样只查异料。生成器与组合引擎同一规则（首版两处不一致被 480 全量对金标抓出） | ✅ verified | 全量 480/480 |
+| 幂等重放语义注意 | **完全相同的清理计划 plan_id 相同 → 重放跳过**（重复清理不生效）；workaround：差异化 op（拆分/移动一格）。已在真机实测 | ✅ observed | 本节 |
+| 真机端到端 | tower（h3）8/8→occupied 3 精确匹配 +1.0；stair_row（3 级 gap2）shaped 验证 occupied=6==expect_count → 纠正性反馈 +1.0（mean_reward 0.33）；清理 0 失配；replay buffer 3 条演示后清空 | ✅ verified | proposal_id b1d3c528aa6c39c5 / d0321bab3436721c |
+| 测试 | 185 passed 1 skipped（+6 用例：新类型金标/step 按序/box/tower/维度漂移遗忘×2/形状化验证）；capability_index --check True | ✅ | pytest |

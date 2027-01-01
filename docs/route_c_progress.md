@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 02:16:29 — 语义面扩展 v2：8 类任务词表 + 级联维度漂移遗忘 + verify_blocks 形状化验证（EV-SEM-V2）
+
+学生词表 5->8 任务类型（+box_fill/tower/stair_row），token 26->29，数据集 480，重训 59.5s val_exact=1.000；480/480 numpy 前向与金标逐字段一致。级联特征 7->10 维 -> select 检测陈旧维度臂自动遗忘（vocab_drift 事件持久化，教师臂回探索）。重大修复：verify_blocks 形状化语义（allow_empty+expect_count）——旧实心语义把阶梯/柱阵 bbox 合法空格判成失配，真机 stair_row 写入全成功却收假 -1.0 奖励（污染级联训练信号）；修复后 occupied 精确校验，纠正性反馈 +1.0。rate 体积感知（<=512 全量精确，>512 抽样查异料）。另观测：幂等重放使完全相同的清理计划被跳过（差异化 op 绕过）。真机：tower + stair_row 端到端全绿，清理 0 失配。185 passed 1 skipped（+6 用例）。
+- 新增/更新证据 ID：`EV-SEM-V2`
+
+
 ### 2027-01-02 02:00:40 — S2 联动落地：version_rebase x 级联路由（cascade_decay: alpha 提升 + A/b 状态衰减）
 
 评测 S2 观测落地为自动钩子：tools/version_rebase.py 在 verdict != no_module_change 时自动调 route_learner.cascade_decay(factor=0.3, alpha_boost=2.0)：A/b 按 factor 缩放（正定性保持，A^-1 变大 -> 教师臂探索红利 sqrt(x^T A^-1 x) 自动回升，不硬重置不丢形状），n 同步衰减，alpha=min(alpha*2, 0.6)；样本 <10 只提 alpha；last_rebase 事件持久化并经 brief.routing.cascade 透传。route_learner 纯 stdlib，system python 可安全执行；联动失败 try/except 只记录绝不阻塞重算。语义约定：例行同版本重算（no_module_change）不触发衰减，只有模块哈希真变（版本更新）才衰减。eval_cascade_stream --decay-at-swap 生产语义修正（decay 模式 alpha 写入状态不被 override 屏蔽）；实测 S2 n=200：alpha=0.05+decay 教师调用率 0.005->0.175（35x）agreement +5pp；alpha=0.3+decay agreement 0.96->0.97 mean_reward 0.69->0.75。180 passed 1 skipped（+5 decay 用例）；capability_index --check True。

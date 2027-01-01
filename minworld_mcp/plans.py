@@ -59,7 +59,8 @@ OP_SPECS: dict[str, dict[str, Any]] = {
     },
     "verify_blocks": {
         "params": {"origin": (list, True), "dims": (list, True), "expect_blockid": (int, True),
-                   "sample_rate": (float, False)},
+                   "sample_rate": (float, False), "allow_empty": (bool, False),
+                   "expect_count": (int, False)},
         "intent": "verify_blocks",
         "backends": [("cpp_read", "mw_block_get", "抽样回读权威验证", True)],
         "default_backend": "cpp_read",
@@ -274,14 +275,22 @@ def _exec_block_write(op: dict[str, Any], _sel: dict[str, Any]) -> dict[str, Any
 
 
 def _exec_verify(op: dict[str, Any], _sel: dict[str, Any]) -> dict[str, Any]:
+    """抽样回读验证。两种语义（EV-SEM-V2 修复：非实心形状不再把合法空格判为失配）：
+    - 实心（默认/无 expect_count）：空格或异料都算 mismatch（原语义）。
+    - 形状化（allow_empty=True + expect_count）：bbox 内空格合法，只查「占格异料」；
+      全量覆盖（checked==vol）时额外精确校验 occupied == expect_count。
+    """
     from . import native_ops
     x0, y0, z0 = op["origin"]
     dx, dy, dz = op["dims"]
     rate = float(op.get("sample_rate", 0.05))
     vol = dx * dy * dz
+    allow_empty = bool(op.get("allow_empty"))
+    expect_count = op.get("expect_count")
     samples = max(1, min(int(vol * rate), 64))
     step = max(1, vol // samples)
-    mism = 0
+    mism = 0          # 占格异料（或实心语义下的空格）
+    empty = 0
     checked = 0
     flat = 0
     for z in range(dz):
@@ -289,12 +298,24 @@ def _exec_verify(op: dict[str, Any], _sel: dict[str, Any]) -> dict[str, Any]:
             for x in range(dx):
                 if flat % step == 0 and checked < 64:
                     g = native_ops.block_get(x0 + x, y0 + y, z0 + z)
-                    if (g.get("blockid") or 0) != op["expect_blockid"]:
-                        mism += 1
+                    bid = g.get("blockid") or 0
+                    if bid != op["expect_blockid"]:
+                        if allow_empty and bid == 0:
+                            empty += 1   # 形状化语义：合法空格
+                        else:
+                            mism += 1
                     checked += 1
                 flat += 1
-    return {"ok": mism == 0, "checked": checked, "mismatches": mism,
-            "expect_blockid": op["expect_blockid"]}
+    occupied = checked - empty
+    full_cover = checked == vol
+    count_ok = True
+    if allow_empty and expect_count is not None and full_cover:
+        count_ok = occupied == int(expect_count)   # 全量覆盖 → 占格数精确校验
+    ok = (mism == 0) and count_ok
+    return {"ok": ok, "checked": checked, "mismatches": mism,
+            "expect_blockid": op["expect_blockid"], "allow_empty": allow_empty,
+            "occupied": occupied, "full_cover": full_cover,
+            **({"expect_count": int(expect_count)} if expect_count is not None else {})}
 
 
 def _exec_model_import(op: dict[str, Any], _sel: dict[str, Any]) -> dict[str, Any]:

@@ -31,9 +31,8 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from minworld_mcp import route_learner as rl          # noqa: E402
+from minworld_mcp.plan_student import TASK_TYPES as TYPES  # noqa: E402  # 单一来源
 from minworld_mcp.plan_student import _reward_of      # noqa: E402
-
-TYPES = ["wall", "platform", "shell_box", "pillar_row", "cleanup_region"]
 P_IN = 0.95      # 分布内学生成功率
 P_OUT = 0.55     # 漂移/新模板期学生成功率
 
@@ -51,6 +50,12 @@ def make_task(ttype: str, i: int) -> dict:
         params.update(dx=3 + i % 3, dy=2 + i % 2, dz=3 + i % 2)
     elif ttype == "pillar_row":
         params.update(count=2 + i % 4, gap=3 + i % 3, height=2 + i % 2)
+    elif ttype == "box_fill":
+        params.update(dx=3 + i % 4, dy=2 + i % 3, dz=3 + i % 4)
+    elif ttype == "tower":
+        params.update(height=3 + i % 6)
+    elif ttype == "stair_row":
+        params.update(count=2 + i % 4, gap=2 + i % 2)
     else:
         params.update(dx=2 + i % 3, dy=1 + i % 2, dz=2 + i % 3)
     return {"task": ttype, "params": params}

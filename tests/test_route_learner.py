@@ -135,13 +135,15 @@ _WALL = {"task": "wall", "params": {"origin": [0, 20, 0], "axis": "x", "length":
                                     "height": 3, "thickness": 1, "blockid": 410}}
 
 
-def test_cascade_features_deterministic_and_7dim():
+def test_cascade_features_deterministic_and_expected_dim():
     x1 = rl.cascade_features(_WALL)
     x2 = rl.cascade_features(_WALL)
-    assert len(x1) == 7 and x1 == x2 and x1[0] == 1.0
+    from minworld_mcp.plan_student import TASK_TYPES
+    n = 1 + len(TASK_TYPES) + 1
+    assert len(x1) == n and x1 == x2 and x1[0] == 1.0  # [1, one-hot(8), log1p(规模)]
     assert x1[1] == 1.0  # wall one-hot
     z = rl.cascade_features({"task": "unknown_type", "params": {}})
-    assert z[1:6] == [0.0] * 5 and len(z) == 7
+    assert z[1:1 + 8] == [0.0] * 8 and len(z) == n
 
 
 def test_cascade_cold_start_explores_teacher(cascade):
@@ -246,3 +248,34 @@ def test_decay_on_corrupt_state_still_succeeds(cascade):
     rl._CASCADE = None
     r = rl.cascade_decay()
     assert r["ok"] is True and r["decayed_arms"] == []  # 冷启动：只提 α
+
+
+# ------------------------------------- 语义面扩展：级联特征维度漂移自动遗忘
+
+def test_cascade_stale_dim_arms_forgotten_on_vocab_expansion(cascade):
+    # 模拟旧词表（5 任务类型 → 7 维特征）残留状态
+    stale_A = [[1.0 if i == j else 0.0 for j in range(7)] for i in range(7)]
+    rl.CASCADE_STATE_PATH.write_text(json.dumps({
+        "A": {"student_first": stale_A, "teacher_direct": stale_A},
+        "b": {"student_first": [1.0] * 7, "teacher_direct": [0.5] * 7},
+        "n": {"student_first": 9, "teacher_direct": 3},
+        "tau": 0.5, "alpha": 0.1}, ensure_ascii=False), encoding="utf-8")
+    rl._CASCADE = None
+    s = rl.cascade_select(_WALL)  # 8 类词表 → 10 维特征
+    # 陈旧臂被遗忘：教师臂回冷启动探索（bonus=α），学生臂无数据
+    assert s["arm"] == "teacher_direct" and s["bonus"]["teacher_direct"] > 0
+    st = rl.cascade_stats()
+    assert st["arms"] == {"student_first": 0, "teacher_direct": 0}
+    assert st["vocab_drift"]["forgotten"] == ["student_first", "teacher_direct"]
+    assert st["vocab_drift"]["feature_dim"] == 10
+    # 遗忘事件持久化（重启可读）
+    rl._CASCADE = None
+    assert rl.cascade_stats()["vocab_drift"]["feature_dim"] == 10
+
+
+def test_cascade_no_false_drift_when_dims_match(cascade):
+    for _ in range(3):
+        rl.cascade_update("student_first", 1.0, _WALL)
+    rl.cascade_select(_WALL)
+    st = rl.cascade_stats()
+    assert st["vocab_drift"] is None and st["arms"]["student_first"] == 3

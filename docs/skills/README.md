@@ -86,6 +86,14 @@
 
 **④ 流族评测（`tools/eval_cascade_stream.py`）**：S1 均匀 / S2 abrupt swap（版本更新类比）/ S3 incremental（新模板逐步引入类比）；驱动**真实** cascade LinUCB 与奖励表，学生/教师用概率模拟器；扫 (α, τ) 输出 (teacher_call_rate, agreement) Pareto → `runtime/eval/cascade_pareto.json`。已观测：S2 中 α=0.3 以 41% 教师调用率把 agreement 0.75→0.95；小 α 塌缩回纯学生——**已接入**：`version_rebase` verdict≠no_module_change 时自动调 `route_learner.cascade_decay(0.3, 2.0)`（A/b 缩放→教师臂红利自动回升 + α×2 封顶 0.6；例行同版本重算不触发）；实测 α=0.05+decay@swap 教师调用率 0.005→0.175（35×）、agreement +5pp。
 
+## 语义面扩展 v2：8 类任务 + 形状化验证（2027-01-02，EV-SEM-V2）
+
+**词表**：任务类型 5→8（+box_fill/tower/stair_row），id 词表 10→13（+box/tower/step），token 26→29，级联特征 7→10 维；数据集 480 样本；重训 59.5s val_exact=1.000。级联维度漂移自动遗忘（select 检测陈旧维度臂 → A/b 丢弃 + vocab_drift 事件，教师臂回冷启动探索）。
+
+**形状化验证（重要修复）**：`verify_blocks` 新增可选 `allow_empty`+`expect_count`——bbox 内空格合法、只查占格异料、全量覆盖时精确校验占格数。旧实心语义对阶梯/柱阵会把合法空格判成失配（真机 stair_row 写入全成功却被判 9 失配、级联收假 -1.0）。rate 体积感知：≤512 全量精确，>512 抽样查异料。柱阵/阶梯一律走 shaped 语义。
+
+**幂等重放注意**：完全相同的清理计划 plan_id 相同会被重放跳过——重复清理用差异化 op。
+
 ## 配方索引
 
 机器可读版：`index.json`（`mw_brief` 的 skills 节直接读取此文件）。
