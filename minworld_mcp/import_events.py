@@ -18,7 +18,8 @@ from typing import Any, Callable
 
 from .model_tools import ID_PATTERNS, SNOWFLAKE_RE, _watch_dirs, snapshot_model_files
 
-MODEL_EXTS = frozenset((".cm", ".fcm", ".mf", ".fb", ".data", ".zip", ".prefab", ".json", ".txt"))
+MODEL_EXTS = frozenset((".cm", ".fcm", ".mf", ".fb", ".data", ".zip", ".prefab", ".json", ".txt",
+                       ".png", ".mesh", ".importer"))
 # FILE_NOTIFY_CHANGE_FILE_NAME | SIZE | LAST_WRITE | CREATION (0x40 not in win32con)
 _NOTIFY_FILTER = 0x1 | 0x8 | 0x10 | 0x40
 _BUFFER_SIZE = 64 * 1024

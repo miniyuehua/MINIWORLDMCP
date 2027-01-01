@@ -67,7 +67,7 @@ async def _run_client_test(tmp_dir: Path):
             make_synthetic_glb(glb, height=1.0)
             r1 = await session.call_tool("mw_model_prepare_package", {"input_path": str(glb), "target_height": 2.0})
             assert not r1.isError
-            assert "import_file" in r1.content[0].text and "obj_zip" in r1.content[0].text
+            assert "import_file" in r1.content[0].text and "glb_direct" in r1.content[0].text
             assert r1.structuredContent and r1.structuredContent.get("ok") is True
 
             # 2. 离线状态下调用游戏桥：结构化 offline=True + NATIVE_BRIDGE_UNAVAILABLE，绝不引导回文件桥

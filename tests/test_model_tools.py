@@ -1,11 +1,12 @@
-"""Tests for GLB conversion, packaging, and model candidate string helpers."""
+"""Tests for GLB conversion, direct model import resolution, and candidate string helpers."""
 from __future__ import annotations
 
 import io
 import json
 import struct
-import zipfile
 from pathlib import Path
+
+import pytest
 
 from PIL import Image
 
@@ -75,27 +76,45 @@ def make_synthetic_glb(path: Path, height: float = 0.5) -> None:
         f.write(bbytes)
 
 
-def test_glb_to_obj_zip(tmp_path: Path):
+def test_glb_to_obj_png_conversion(tmp_path: Path):
     glb = tmp_path / "my_char.glb"
     make_synthetic_glb(glb, height=0.5)
 
-    pkg = prepare_model_package(glb, out_dir=tmp_path / "out", target_height=2.0)
-    assert pkg["ok"] is True
-    assert pkg["import_method"] == "obj_zip"
-    zpath = Path(pkg["import_file"])
-    assert zpath.exists()
-
-    with zipfile.ZipFile(zpath) as z:
-        assert sorted(z.namelist()) == ["my_char.obj", "my_char.png"]  # 扁平结构，无文件夹
-        obj_text = z.read("my_char.obj").decode("utf-8")
-        assert "o my_char\n" in obj_text  # 模型对象名与文件名一致
-        png_img = Image.open(io.BytesIO(z.read("my_char.png")))
-        assert png_img.size == (8, 8) and png_img.mode == "RGBA"
-
+    obj_p, png_p, base, stats = glb_to_obj_and_png(glb, tmp_path / "out", target_height=2.0)
+    assert base == "my_char" and obj_p.exists() and png_p.exists()
+    obj_text = obj_p.read_text(encoding="utf-8")
+    assert "o my_char\n" in obj_text  # 模型对象名与文件名一致
+    png_img = Image.open(png_p)
+    assert png_img.size == (8, 8) and png_img.mode == "RGBA"
     ys = [float(ln.split()[2]) for ln in obj_text.splitlines() if ln.startswith("v ")]
     assert abs(min(ys) - 0.0) < 1e-4  # 脚底对齐 y=0
     assert abs(max(ys) - 2.0) < 1e-4  # 高度缩放到 2.0
-    assert pkg["stats"]["triangles"] == 2
+    assert stats["triangles"] == 2
+
+
+def test_direct_model_import_formats(tmp_path: Path):
+    """游戏文件框只接受 .obj/.glb/.fbx/.bbmodel 原始模型文件（zip 会被拒绝）。"""
+    obj = tmp_path / "crate.obj"
+    obj.write_text("mtllib crate.mtl\no crate\nv 0 0 0\n", encoding="utf-8")
+    for p, method in (
+        (obj, "obj_direct"),
+        (tmp_path / "m.glb", "glb_direct"),
+        (tmp_path / "m.fbx", "fbx_direct"),
+        (tmp_path / "m.bbmodel", "bbmodel_direct"),
+    ):
+        if not p.exists():
+            p.write_bytes(b"x")
+        pkg = prepare_model_package(p, out_dir=tmp_path / "out", target_height=2.0)
+        assert pkg["ok"] is True and pkg["import_method"] == method
+        assert Path(pkg["import_file"]) == p.resolve()
+        assert pkg["model_object_name"] == p.stem
+
+    with pytest.raises(ValueError):
+        prepare_model_package(obj, package_format="obj_zip")
+    bad = tmp_path / "pack.zip"
+    bad.write_bytes(b"PK")
+    with pytest.raises(ValueError):
+        prepare_model_package(bad)
 
 
 def test_fbx_direct_package(tmp_path: Path):

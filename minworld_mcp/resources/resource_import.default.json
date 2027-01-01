@@ -1,16 +1,59 @@
 {
-  "version": 3,
+  "version": 4,
   "calibrated": false,
-  "comment": "v3 实测标定（迷你世界 2.8.1 FGUI 树）：btn_reslib 进入资源库 -> m2_cloudBtn 切云资源 -> n2(新增) -> 导入本地资源 -> 系统 choose file 对话框。语义选择器支持 text/fgui_name/fgui_cls/fgui_path 精确约束，避免误点同名文本。",
+  "comment": "v4 真机实测（迷你世界 2.8.1，2027-01-01）：文件框过滤为 *.fbx;*.bbmodel;*.obj;*.glb，只接受模型文件本身（传 zip 会提示「哎呀，文件不能正常解析..」）。选定后游戏调用 ModelImportExe.exe \"<安装目录>/UgcAssetCache/GameObject/upload<ts>/ModeImportSetting.ini\" Binary 异步转换（生成 <base>.mesh/.importer），随后弹出「导入设置」面板。注意「导入设置」文本节点常驻 FGUI 树（关闭时也 visible=true），不可作为就绪信号；面板的「确定」按钮 btnOk(groot/3/1/4) 仅在面板就绪后出现，用它等待并点击。点击后模型进入资源库 自定义 列表，资源 ID 形如 importmodel_s_<resId>（由 LoadResourceLibModel_UGC 捕获）。",
   "before_file_dialog": [
-    {"name": "open_resource_center", "action": "fgui_click", "fgui_name": "btn_reslib", "fgui_cls": "miniui.GButton", "wait_timeout_sec": 8, "wait_sec": 0.6},
-    {"name": "switch_cloud_tab", "action": "fgui_click", "text": "云资源", "fgui_cls": "miniui.GButton", "wait_timeout_sec": 6, "wait_sec": 0.6},
-    {"name": "click_add_model", "action": "fgui_click", "fgui_name": "n2", "text": "新增", "wait_timeout_sec": 6, "wait_sec": 0.6},
-    {"name": "click_import_local", "action": "fgui_click", "text": "导入本地资源", "wait_timeout_sec": 6, "wait_sec": 0.6}
+    {
+      "name": "open_resource_center",
+      "action": "fgui_click",
+      "fgui_name": "btn_reslib",
+      "fgui_cls": "miniui.GButton",
+      "wait_timeout_sec": 8,
+      "wait_sec": 0.6
+    },
+    {
+      "name": "switch_cloud_tab",
+      "action": "fgui_click",
+      "text": "云资源",
+      "fgui_cls": "miniui.GButton",
+      "wait_timeout_sec": 6,
+      "wait_sec": 0.6
+    },
+    {
+      "name": "click_add_model",
+      "action": "fgui_click",
+      "fgui_name": "n2",
+      "text": "新增",
+      "wait_timeout_sec": 6,
+      "wait_sec": 0.6
+    },
+    {
+      "name": "click_import_local",
+      "action": "fgui_click",
+      "text": "导入本地资源",
+      "wait_timeout_sec": 6,
+      "wait_sec": 0.6
+    }
   ],
-  "after_file_dialog": [],
+  "after_file_dialog": [
+    {
+      "name": "wait_import_settings_panel",
+      "action": "fgui_wait",
+      "fgui_path": "groot/3/1/4",
+      "wait_timeout_sec": 35,
+      "wait_sec": 0.2
+    },
+    {
+      "name": "confirm_import_settings",
+      "action": "fgui_click",
+      "fgui_path": "groot/3/1/4",
+      "text": "确定",
+      "wait_timeout_sec": 15,
+      "wait_sec": 0.8
+    }
+  ],
   "copy_id_steps": [],
-  "import_start_timeout_ms": 1500,
+  "import_start_timeout_ms": 600,
   "import_event_timeout_ms": 12000,
   "import_quiet_ms": 400,
   "import_wait_sec": 5.0

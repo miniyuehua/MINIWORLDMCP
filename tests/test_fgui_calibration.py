@@ -23,7 +23,7 @@ class _Bridge:
 
 def test_v3_profile_calibrated_steps():
     prof = json.loads(Path("minworld_mcp/resources/resource_import.default.json").read_text(encoding="utf-8"))
-    assert prof["version"] == 3
+    assert prof["version"] == 4
     steps = prof["before_file_dialog"]
     assert [s["name"] for s in steps] == [
         "open_resource_center", "switch_cloud_tab", "click_add_model", "click_import_local",
@@ -32,7 +32,11 @@ def test_v3_profile_calibrated_steps():
     assert steps[1]["text"] == "云资源" and steps[1]["fgui_cls"] == "miniui.GButton"
     assert steps[2]["fgui_name"] == "n2" and steps[2]["text"] == "新增"
     assert steps[3]["text"] == "导入本地资源"
-    assert prof["after_file_dialog"] == []
+    # v4：文件框选定模型后，游戏异步转换并弹出「导入设置」面板，必须点面板的「确定」才创建资源
+    after = prof["after_file_dialog"]
+    assert [s["name"] for s in after] == ["wait_import_settings_panel", "confirm_import_settings"]
+    assert after[0]["action"] == "fgui_wait" and after[0]["fgui_path"] == "groot/3/1/4"
+    assert after[1]["action"] == "fgui_click" and after[1]["fgui_path"] == "groot/3/1/4" and after[1]["text"] == "确定"
 
 
 def test_semantic_steps_pass_precise_selectors(monkeypatch):
@@ -75,7 +79,22 @@ def test_find_file_dialog_recognizes_choose_file_and_prefers_pid(monkeypatch):
     assert winops.find_file_dialog(timeout=0.1) == 11
 
 
-def test_import_profile_loads_v3():
+def test_import_profile_loads_v4():
     prof = importer.load_profile()
-    assert prof["version"] == 3
+    assert prof["version"] == 4
     assert prof["before_file_dialog"][0]["fgui_name"] == "btn_reslib"
+    assert prof["after_file_dialog"][0]["action"] == "fgui_wait"
+
+
+def test_fgui_wait_action_and_confirm_step(monkeypatch):
+    monkeypatch.setattr(fgui_client.time, "sleep", lambda _: None)
+    br = _Bridge()
+    steps = [
+        {"name": "wait_import_settings_panel", "action": "fgui_wait", "fgui_path": "groot/3/1/4", "wait_sec": 0},
+        {"name": "confirm_import_settings", "action": "fgui_click", "fgui_path": "groot/3/1/4", "text": "确定", "wait_sec": 0},
+    ]
+    log = fgui_client.run_semantic_steps(br, steps, hwnd=1)
+    assert log[0]["action"] == "fgui_wait" and log[0]["ok"] is True
+    assert br.queries[0] == {"path": "groot/3/1/4", "limit": 50}
+    assert log[1]["ok"] is True and "fgui_path" not in br.queries[-1]
+    assert br.queries[-1]["path"] == "groot/3/1/4"

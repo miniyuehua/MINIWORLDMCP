@@ -116,6 +116,17 @@ def run_semantic_steps(
                     r["fallback_result"] = _run_win32_step(fb, hwnd)
                     r["ok"] = True
                 log.append({"name": step.get("name"), "action": "fgui_click", "ok": bool(r.get("ok")), **r})
+            elif action == "fgui_wait":
+                sel = {
+                    "text": step.get("fgui_text") or step.get("text"),
+                    "name": step.get("name") if step.get("match_by_name") else step.get("fgui_name"),
+                    "cls": step.get("fgui_cls") or step.get("cls"),
+                    "path": step.get("fgui_path"),
+                    "root": step.get("fgui_root"),
+                }
+                sel = {k: v for k, v in sel.items() if v}
+                matches = wait_find_nodes(bridge, sel, timeout_sec=float(step.get("wait_timeout_sec", 8.0)))
+                log.append({"name": step.get("name"), "action": "fgui_wait", "ok": bool(matches), "matched_count": len(matches)})
             elif action == "fgui_set":
                 sel = {"name": step.get("target_name"), "text": step.get("target_text"), "cls": "TextInput"}
                 sel = {k: v for k, v in sel.items() if v}

@@ -52,6 +52,42 @@ def _run_steps(steps: list[dict[str, Any]], hwnd: int, bridge: Any | None = None
     return out
 
 
+_IMPORTED_MODELS_LUA = r"""
+local f=rawget(_G,"LoadResourceLibModel_UGC")
+if type(f)~="function" then return "__NO_API__" end
+local ok,ret=pcall(f,nil,nil,nil)
+if not ok or type(ret)~="table" then return "__ERR__" end
+local out={}
+for _,v in pairs(ret) do
+  if type(v)=="table" then
+    out[#out+1]={id=tostring(v.id or ""), resId=tostring(v.resId or ""), modelname=tostring(v.modelname or ""),
+      modelfilename=tostring(v.modelfilename or ""), resType=tonumber(v.resType or 0),
+      modeltype=tonumber(v.modeltype or 0), resourceStatus=tonumber(v.resourceStatus or 0)}
+  end
+end
+return out
+"""
+
+
+def list_imported_models(timeout_ms: int = 4000) -> list[dict[str, Any]]:
+    """列出资源库里已导入的自定义模型（真机实测：id=importmodel_s_<resId>，resId=s_<snowflake>）。
+
+    数据来源：游戏 Lua 全局 ``LoadResourceLibModel_UGC(nil,nil,nil)`` 返回当前可见的 UGC 模型条目；
+    这是「导入设置 -> 确定」后资源 ID 的唯一稳定读取点（落盘文件均为哈希名，不含 ID）。
+    """
+    try:
+        from . import native_bridge
+        res = native_bridge.lua(_IMPORTED_MODELS_LUA, timeout_ms=timeout_ms)
+        if not isinstance(res, dict) or not res.get("ok"):
+            return []
+        vals = res.get("results") or []
+        if not vals or not isinstance(vals[0], list):
+            return []
+        return [e for e in vals[0] if isinstance(e, dict) and e.get("id")]
+    except Exception:
+        return []
+
+
 def _looks_like_asset_or_model_str(s: str) -> bool:
     s = s.strip()
     if not s or len(s) > 200 or "\n" in s:
@@ -256,6 +292,12 @@ def _finish_ui_import_steps(
         time.sleep(1.5)
         result["stages"]["import_start_event"] = {"triggered": False, "backend": "fallback_sleep"}
 
+    # 清单基线在「确认导入设置」之前采样：LoadResourceLibModel_UGC 只返回 UI 已加载的资源库清单，
+    # 进资源库前的调用恒为空，且列表加载有延迟 —— 必须等前置点击/选文件之后、点「确定」之前才可靠；
+    # 若基线为空则无法区分历史模型，后续放弃 imported_model 捕获。
+    imported_before = {e["id"] for e in list_imported_models()} if br is not None else set()
+    result["stages"]["imported_before"] = sorted(imported_before)
+
     if use_profile_after:
         result["stages"]["ui_after"] = _run_steps(
             use_profile_after, hwnd, bridge=br if any(str(s.get("action", "")).startswith("fgui_") for s in use_profile_after) else None,
@@ -296,6 +338,27 @@ def _finish_ui_import_steps(
             asset_ids.append(m)
         else:
             model_strs.append(m)
+
+    # 导入设置确认后从游戏 Lua 清单里取回刚生成的资源 ID（importmodel_s_<resId>）
+    if br is not None:
+        new_models = [e for e in list_imported_models() if e["id"] not in imported_before]
+        base = Path(import_file).stem
+        picked = None
+        # 基线为空说明清单尚未加载（进资源库前 LoadResourceLibModel_UGC 恒返回空），此时无法区分历史模型，
+        # 绝不能把已有条目当成本次导入结果（曾因此把 crate 的 ID 错登记给 lantern）。
+        if imported_before:
+            picked = next((e for e in new_models if e.get("modelname") == base), None)
+            if picked is None and len(new_models) == 1:
+                picked = new_models[0]
+        if picked:
+            res_id = picked.get("resId") or ""
+            result["imported_model"] = picked
+            result["imported_models_new"] = new_models
+            if res_id:
+                result["resource_id"] = res_id
+            model_strs.insert(0, picked["id"])
+            if res_id:
+                model_strs.extend([f"UGCOmod_{res_id}", res_id])
 
     model_strs = list(dict.fromkeys(model_strs))
     asset_ids = list(dict.fromkeys(asset_ids))

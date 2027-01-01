@@ -381,6 +381,14 @@ def glb_to_obj_and_png(
     return obj_path, png_path, base, stats
 
 
+DIRECT_MODEL_FORMATS = {
+    ".obj": "obj_direct",
+    ".glb": "glb_direct",
+    ".fbx": "fbx_direct",
+    ".bbmodel": "bbmodel_direct",
+}
+
+
 def prepare_model_package(
     input_path: str | Path,
     out_dir: str | Path | None = None,
@@ -388,52 +396,35 @@ def prepare_model_package(
     target_height: float | None = 2.0,
     flip_z: bool = False,
 ) -> dict[str, Any]:
+    """Resolve the model file that the game's own import dialog consumes.
+
+    实测（迷你世界 2.8.1，2027-01-01）：资源库「新增 -> 导入本地资源」系统文件框的过滤串是
+    ``支持格式(*.fbx;*.FBX;*.bbmodel;*.BBMODEL;*.obj;*.OBJ;*.glb;*.GLB)``，需要直接选择模型文件；
+    传 zip 会被游戏拒绝并弹出「哎呀，文件不能正常解析..」。选定后游戏调用
+    ``data/ugc/tools/ModelImport/ModelImportExe.exe "<UgcAssetCache>/GameObject/upload<ts>/ModeImportSetting.ini" Binary``
+    （cwd=游戏安装目录）异步转换出 <base>.mesh / <base>.importer，再弹出「导入设置」面板等待点击「确定」。
+    所以这里不再打包 zip：直接返回原始模型文件；.obj 的 .mtl 与贴图由游戏转换器按相对路径读取
+    （目录中需保留同目录的 mtl/贴图文件）。glb/fbx/bbmodel 未在真机逐一验证，但均在文件框过滤串中。
+    """
     src = Path(input_path)
     if not src.exists():
         raise FileNotFoundError(str(src))
-    out_dir = Path(out_dir) if out_dir else RUNTIME_DIR / "models"
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     ext = src.suffix.lower()
-    fmt = package_format
-    if fmt == "auto":
-        fmt = "fbx" if ext == ".fbx" else "obj_zip"
+    if ext not in DIRECT_MODEL_FORMATS:
+        raise ValueError(f"暂不支持的文件格式 {ext}，支持 .obj / .glb / .fbx / .bbmodel（游戏文件框直接选择模型文件）")
+    if package_format not in ("auto", *DIRECT_MODEL_FORMATS.values()):
+        raise ValueError("package_format=%s 不受支持：游戏文件框只接受直接模型文件（*.fbx;*.bbmodel;*.obj;*.glb），zip 会被拒绝" % package_format)
 
-    if fmt == "fbx":
-        if ext != ".fbx":
-            raise ValueError("package_format=fbx 只适用于 .fbx 文件；其他格式请用 obj_zip（UGC3.0 PC 支持直接导入 FBX）")
-        return {
-            "ok": True,
-            "import_file": str(src.resolve()),
-            "import_method": "fbx_direct",
-            "note": "UGC3.0 PC 端支持直接导入外部 FBX 文件；在导入文件对话框中选择该 .fbx 即可。",
-        }
-
-    if ext == ".glb":
-        obj_p, png_p, base, stats = glb_to_obj_and_png(
-            src, out_dir, target_height=target_height, flip_z=flip_z
-        )
-    elif ext == ".obj":
-        obj_p, png_p, base = _parse_obj_with_texture(src, out_dir)
-        stats = {"source": "obj"}
-    else:
-        raise ValueError(f"暂不支持的文件格式 {ext}，支持 .glb / .obj / .fbx")
-
-    zip_path = out_dir / f"{base}_import.zip"
-    # 官方规范：zip 内不要文件夹层级，obj 名、模型对象名、png 名一致
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as z:
-        z.write(obj_p, arcname=f"{base}.obj")
-        z.write(png_p, arcname=f"{base}.png")
-
+    base = re.sub(r"[^A-Za-z0-9_]", "_", src.stem) or "model"
     return {
         "ok": True,
-        "import_file": str(zip_path.resolve()),
-        "import_method": "obj_zip",
-        "obj_name": f"{base}.obj",
-        "png_name": f"{base}.png",
+        "import_file": str(src.resolve()),
+        "import_method": DIRECT_MODEL_FORMATS[ext],
         "model_object_name": base,
-        "stats": stats,
-        "note": "已按官方规范打包：obj/png/对象名三者同名且 zip 内无目录。若你的资源库支持直接导入 FBX，带骨骼动画的角色模型建议优先用 FBX。",
+        "stats": {"source": ext.lstrip("."), "bytes": src.stat().st_size},
+        "note": ("游戏文件框直接选择模型文件（*.fbx;*.bbmodel;*.obj;*.glb，不支持 zip）。"
+                 ".obj 的 mtl/贴图需与 obj 同目录并保持相对路径引用；选定后需在「导入设置」面板点击「确定」，"
+                 "生成资源 ID 形如 importmodel_<resId>（如 importmodel_s_601249875678605317）。"),
     }
 
 
@@ -455,14 +446,18 @@ def _watch_dirs(world_id: str | None = None) -> list[Path]:
         data / "custommodel" / "fully",
         data / "custommodel_equip",
         data / "http" / "custommodels",
+        # 资源库「导入设置 -> 确定」后的真实落盘位置（2027-01-01 真机实测）：缩略图 / 下载缓存
+        data / "ugcres" / "uieditor",
+        data / "sandbox" / "download",
     ]
     if world_id:
-        dirs.extend([data / f"w{world_id}" / "custommodel", data / f"w{world_id}" / "ugcassets"])
+        w = data / f"w{world_id}"
+        dirs.extend([w, w / "custommodel", w / "ugcassets"])
     else:
         try:
             for w in data.glob("w*"):
                 if w.is_dir():
-                    dirs.extend([w / "custommodel", w / "ugcassets"])
+                    dirs.extend([w, w / "custommodel", w / "ugcassets"])
         except Exception:
             pass
     return [d for d in dirs if d.exists()]
@@ -473,7 +468,7 @@ def snapshot_model_files(world_id: str | None = None) -> dict[str, tuple[float, 
     for d in _watch_dirs(world_id):
         try:
             for p in d.rglob("*"):
-                if p.is_file() and p.suffix.lower() in (".cm", ".fcm", ".mf", ".fb", ".data", ".zip", ".prefab"):
+                if p.is_file() and p.suffix.lower() in (".cm", ".fcm", ".mf", ".fb", ".data", ".zip", ".prefab", ".mesh", ".importer"):
                     st = p.stat()
                     snap[str(p)] = (st.st_mtime, st.st_size)
         except Exception:

@@ -60,10 +60,19 @@ def file_sha256(path: str | Path) -> str:
     return h.hexdigest()
 
 
+_DIRECT_FORMAT_BY_EXT = {
+    ".obj": "obj_direct",
+    ".glb": "glb_direct",
+    ".fbx": "fbx_direct",
+    ".bbmodel": "bbmodel_direct",
+}
+
+
 def normalize_format(path: str | Path, package_format: str = "auto") -> str:
+    """导入方式标识：游戏文件框直接吃 .obj/.glb/.fbx/.bbmodel，不再有 zip 打包变体。"""
     if package_format != "auto":
         return package_format
-    return "fbx" if Path(path).suffix.lower() == ".fbx" else "obj_zip"
+    return _DIRECT_FORMAT_BY_EXT.get(Path(path).suffix.lower(), "raw")
 
 
 def variant_key(package_format: str = "auto", target_height: float | None = 2.0,
@@ -152,16 +161,31 @@ def entries() -> list[dict[str, Any]]:
 def record_import_result(input_path: str | Path, result: dict[str, Any], *,
                          package_format: str = "auto", target_height: float | None = 2.0,
                          flip_z: bool = False, import_file: str = "") -> dict[str, Any] | None:
-    """Register the resolved ID produced by ``run_full_import`` when one is known."""
-    model_str = result.get("model_str_used") or ""
-    asset_ids = result.get("asset_id_candidates") or []
-    candidates = result.get("model_str_candidates") or []
-    if not model_str and candidates:
-        model_str = str(candidates[0])
-    asset_id = str(asset_ids[0]) if asset_ids else ""
-    if not model_str and not asset_id:
+    """Register the resolved ID produced by ``run_full_import`` only when verified.
+
+    Only two sources count (never the raw ``model_str_candidates`` list — that list may
+    contain guesses from previous imports and poisoned the registry before):
+
+    * ``model_str_used``  — the game accepted the ID in ``set_model`` (confidence=applied)
+    * ``imported_model``  — ID freshly captured by diffing the in-game resource list
+      after confirming 「导入设置」 (confidence=imported)
+    """
+    if not result.get("ok"):
         return None
-    confidence = "applied" if result.get("model_str_used") else "candidate"
+    used = str(result.get("model_str_used") or "")
+    imported = result.get("imported_model")
+    imported_id = str(imported.get("id") or "") if isinstance(imported, dict) else ""
+    imported_res = str(result.get("resource_id") or "") if isinstance(imported, dict) else ""
+    asset_ids = [str(a) for a in (result.get("asset_id_candidates") or []) if a]
+
+    if used:
+        model_str, asset_id = used, (asset_ids[0] if asset_ids else imported_res)
+        confidence = "applied"
+    elif imported_id:
+        model_str, asset_id = imported_id, imported_res
+        confidence = "imported"
+    else:
+        return None
     return register(input_path, model_str=model_str, asset_id=asset_id,
                     import_file=import_file, package_format=package_format,
                     target_height=target_height, flip_z=flip_z, confidence=confidence)

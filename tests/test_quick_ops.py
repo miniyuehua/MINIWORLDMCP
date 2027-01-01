@@ -49,6 +49,31 @@ def test_record_import_result_prefers_applied_model(tmp_path):
     )
     assert rec["model_str"] == "UGCObj_999" and rec["confidence"] == "applied"
     assert asset_registry.record_import_result(src, {"ok": True}) is None
+    # 未验证的候选串（可能来自上一次导入的残留）绝不能写进登记表
+    poisoned = asset_registry.record_import_result(
+        src, {"ok": True, "model_str_candidates": ["UGCOmod_s_601249875678605317"]},
+        import_file="lantern.obj",
+    )
+    assert poisoned is None
+    # 失败结果即便带 imported_model / used 也不登记
+    assert asset_registry.record_import_result(
+        src, {"ok": False, "model_str_used": "UGCObj_bad",
+              "imported_model": {"id": "importmodel_s_1"}}) is None
+    assert asset_registry.lookup(src)["model_str"] == "UGCObj_999"
+
+
+def test_record_import_result_captures_freshly_imported_id(tmp_path):
+    """确认「导入设置」后从游戏 Lua 清单里新出现的 id 才可作为 imported 证据登记。"""
+    src = _source(tmp_path, "lantern.obj", b"OBJ-LANTERN")
+    rec = asset_registry.record_import_result(
+        src, {"ok": True, "imported_model": {"id": "importmodel_s_4242", "resId": "s_4242"},
+              "resource_id": "s_4242", "model_str_candidates": ["importmodel_s_4242", "UGCOmod_s_4242"]},
+        import_file="lantern.obj",
+    )
+    assert rec["model_str"] == "importmodel_s_4242"
+    assert rec["asset_id"] == "s_4242"
+    assert rec["confidence"] == "imported"
+    assert rec["import_file"] == "lantern.obj"
 
 
 def test_run_full_import_hash_fast_path(tmp_path, monkeypatch):

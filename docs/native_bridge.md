@@ -465,3 +465,24 @@ text='导入本地资源' (groot/4/3/5/0/2)           → 系统 choose file 对
 - `winops.find_file_dialog` 识别游戏 Chromium 层的 `"choose file"` 标题，并支持按 `pid` 优先匹配游戏进程对话框。
 - 真机验证：`run_full_import("box.obj")` 4 步全部 `ok=True`，`click_import_local` 弹出文件框，填包成功，事件驱动等待正常执行。
   示例包 `box.obj/box.png` 未产生落盘模型（导入工具 `data/ugc/tools/ModelImport` 已解压，待换真实合规模型包验证格式），与 FGUI 标定解耦。120 个测试全过。
+
+### 3.14.3 真实带材质/贴图 .obj 导入闭环（v4 profile + 资源 ID 捕获）
+
+实测迷你世界 2.8.1（2027-01-01）：
+- **文件框只吃模型文件本身**：`choose file` 过滤器为 `*.fbx;*.bbmodel;*.obj;*.glb`，传 `*_import.zip` 会提示
+  「哎呀，文件不能正常解析..」。`prepare_model_package` 改为直接返回原始模型文件（`obj_direct` 等），不再打包 zip。
+- **转换器**：选定 `.obj` 后游戏调 `data/ugc/tools/ModelImport/ModelImportExe.exe "<launcher>/UgcAssetCache/GameObject/upload<ts>/ModeImportSetting.ini" Binary`，
+  异步产出 `<base>.importer/.mesh` + 贴图，随后弹「导入设置」FGUI 面板（`groot/3/1`，`ComponentParamAutoGen`）。
+- **就绪判据**：「导入设置」文本节点常驻 FGUI 树（关闭时也 `visible=true`），不可作就绪信号；`btnOk = groot/3/1/4`
+  仅在面板就绪后出现 → `resource_import.default.json` 升 v4，`after_file_dialog = [fgui_wait groot/3/1/4, fgui_click groot/3/1/4 text=确定]`。
+- **资源 ID 唯一读取点**：`LoadResourceLibModel_UGC(nil,nil,nil)`（`importer.list_imported_models()`）返回
+  `{id='importmodel_s_<resId>', resId='s_<snowflake>', modelname=<名称>, resType=4, resourceStatus=0}`；
+  落盘文件均为哈希名不含 ID。`mw_model_set` 接受 `importmodel_s_…`（裸名 `crate` 被 `Actor:ChangeCustomModel` 拒）。
+- **登记表只收已验证 ID**（`asset_registry.record_import_result`）：`model_str_used`（applied）或本次导入新增捕获的
+  `imported_model`（imported）；**绝不**把 `model_str_candidates` 兜底写入（曾把 crate 的 ID 错登记给 lantern）。
+  `imported_before` 基线须在选完文件、点「确定」之前采样（列表加载有延迟，过早/过晚都会误判）。
+- **真机结果**：`runtime/models/crate.obj`（1.6×2.0×1.6 木箱，256×256 贴图）手动全流程成功：资源库「自定义」出现 `crate`
+  （角标审核中）→ `importmodel_s_601249875678605317` → `set_model` accepted；旧引擎会话中同一流程的自动化可跑通。
+- **阻塞（未解决）**：首次导入成功后，该账号/会话再发起任何导入（含重启游戏进程、换回已验证的 `crate.obj`、移走/还原工具目录）
+  均不再拉起转换器：不生成 `UgcAssetCache/GameObject/upload<ts>`、无 `ModelImportExe.exe` 进程、面板空白（无 `groot/3/1/4`）、
+  Lua 全局回调 `UGCImportFBXModelCallback` 从未触发。疑似游戏侧对「审核中」自定义模型的数量/状态限制（待审核通过或换账号再验）。
