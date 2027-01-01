@@ -163,3 +163,44 @@ def test_cache_hit_feedback_ledgers_separate_arm(tmp_path, monkeypatch):
         assert sel["arm"] in rl.CASCADE_ARMS
     finally:
         rl._CASCADE = None
+
+
+# ---------------------------------------------------------------- 教师 few-shot 范例库
+
+def test_put_stores_example_task_and_exemplars_rank_by_similarity(_tmp_cache, monkeypatch):
+    monkeypatch.setattr(pc, "student_hash", lambda: "S1")
+    near = {"task": "wall", "params": {"origin": [9, 8, 9], "axis": "x", "length": 5,
+                                       "height": 3, "thickness": 1, "blockid": 605}}
+    far = {"task": "tower", "params": {"origin": [0, 7, 0], "height": 6, "blockid": 410}}
+    pc.put_skeleton(TASK, [{"op": "block_fill", "id": "wall"}])
+    pc.put_skeleton(far, [{"op": "block_fill", "id": "tower"}])
+    ex = pc.exemplars(near, k=2)
+    assert len(ex) == 2
+    assert ex[0]["task"]["task"] == "wall"          # 同类型+参数接近 → 排第一
+    assert ex[0]["score"] > ex[1]["score"]
+    assert ex[0]["origin_src"] == "plan_cache"
+    assert ex[0]["skeleton"] == [{"op": "block_fill", "id": "wall"}]
+
+
+def test_task_similarity_origin_free_and_deterministic():
+    a = TASK
+    b = {**TASK, "params": {**TASK["params"], "origin": [500, 20, -500]}}
+    assert pc.task_similarity(a, b) == pc.task_similarity(a, b)  # 确定性
+    assert pc.task_similarity(a, b) >= 4.5  # 类型 2 + 键 Jaccard 1 + blockid 0.5 + 数值接近 1
+    c = {"task": "tower", "params": {"height": 9, "blockid": 1}}
+    assert pc.task_similarity(a, c) < 2.5
+
+
+def test_exemplars_skips_legacy_entries_without_example_task(_tmp_cache, monkeypatch):
+    monkeypatch.setattr(pc, "student_hash", lambda: "S1")
+    pc.put_skeleton(TASK, [{"op": "block_fill"}])
+    # 人为降级为旧 schema（无 example_task）
+    st = pc._state()
+    for ent in st.doc["entries"].values():
+        ent.pop("example_task")
+    assert pc.exemplars(TASK, k=3) == []
+
+
+def test_exemplars_rejects_bad_task_loudly(_tmp_cache):
+    with pytest.raises(ValueError):
+        pc.exemplars({"params": {}})

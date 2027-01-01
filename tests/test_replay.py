@@ -100,3 +100,51 @@ def test_record_feedback_unverified_student_not_buffered(tmp_env):
     ps._remember_proposal("p3", _TASK, _GOLD)
     r = record_feedback("p3", accepted=True)
     assert r["replay"] is None and replay.stats()["count"] == 0
+
+
+# ------------------------------------------------ 教师 few-shot：replay 真值范例
+
+def test_replay_exemplars_rank_verified_pairs_first(tmp_env):
+    t_near = {"task": "wall", "params": {"origin": [5, 7, 5], "axis": "x", "length": 4,
+                                         "height": 3, "thickness": 1, "blockid": 410}}
+    t_far = {"task": "tower", "params": {"origin": [0, 7, 0], "height": 8, "blockid": 605}}
+    assert replay.add(t_near, _GOLD, source="teacher_revision")["ok"] is True
+    assert replay.add(t_far, _GOLD, source="student_verified")["ok"] is True
+    ex = replay.exemplars(t_near, k=2)
+    assert len(ex) == 2
+    assert ex[0]["origin_src"] == "replay_verified"
+    assert ex[0]["task"]["task"] == "wall"      # 同类型+参数接近优先
+    assert ex[0]["plan"] == _GOLD               # 完整金标 plan 供教师 few-shot
+    assert ex[0]["score"] > 3.0                 # 含 +1.0 真值信任加权
+
+
+def test_replay_exemplars_empty_buffer(tmp_env):
+    assert replay.exemplars({"task": "wall", "params": {}}) == []
+
+
+# ------------------------------------- buffer 解析指纹缓存（EV-CACHE-2 剖析副产品）
+
+def test_load_buffer_memoized_until_append(tmp_env, monkeypatch):
+    """buffer 未变 → 复用解析结果不重读；add 追加 → 指纹失效重解析。"""
+    calls = {"n": 0}
+    real_loads = json.loads
+
+    def counted(s, **kw):
+        calls["n"] += 1
+        return real_loads(s, **kw)
+
+    monkeypatch.setattr(replay.json, "loads", counted)
+    try:
+        replay.add({"task": "wall", "params": {"origin": [0, 7, 0]}},
+                   _GOLD, source="student_verified")
+        replay.load()                    # 初始解析（预热指纹缓存）
+        n1 = calls["n"]
+        replay.load()
+        replay.load()
+        assert calls["n"] == n1          # 指纹未变 → 解析复用
+        replay.add({"task": "tower", "params": {"origin": [1, 7, 1], "height": 4}},
+                   _GOLD, source="teacher_revision")
+        replay.load()
+        assert calls["n"] > n1           # append → 重解析
+    finally:
+        replay._BUF_CACHE["fp"], replay._BUF_CACHE["recs"] = None, None

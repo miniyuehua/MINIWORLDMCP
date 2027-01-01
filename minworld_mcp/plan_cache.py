@@ -159,7 +159,9 @@ def get_skeleton(task: dict) -> tuple[list, dict] | None:
 
 
 def put_skeleton(task: dict, skeleton: list, source: str = "student_forward") -> None:
-    """登记形状键 → 骨架。哈希不匹配（重训）先整表失效再写。失败静默。"""
+    """登记形状键 → 骨架。哈希不匹配（重训）先整表失效再写。失败静默。
+
+    同时存 example_task（首见任务描述符）供教师 few-shot 范例库取用。"""
     try:
         st = _state()
         st._sync()
@@ -171,10 +173,68 @@ def put_skeleton(task: dict, skeleton: list, source: str = "student_forward") ->
             st.doc["student_hash"] = cur
         st.doc["entries"][shape_key(task)] = {
             "skeleton": skeleton, "source": source,
+            "example_task": json.loads(json.dumps(task)),
             "ts": round(time.time(), 3), "hits": 0}
         st._save()
     except Exception:
         pass
+
+
+# ------------------------------------------------------- 教师 few-shot 范例库
+
+def task_similarity(a: dict, b: dict) -> float:
+    """结构化任务描述符确定性相似度（零 embedding，封闭词表世界不需要）。
+
+    = 类型相等(2.0) + 参数键 Jaccard(0..1) + blockid 相等(0.5) + 共享数值键
+    归一化接近度均值(0..1)。origin 不参与（形状键语义）。"""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return 0.0
+    score = 2.0 if a.get("task") == b.get("task") else 0.0
+    pa = {k: v for k, v in (a.get("params") or {}).items() if k != "origin"} \
+        if isinstance(a.get("params"), dict) else {}
+    pb = {k: v for k, v in (b.get("params") or {}).items() if k != "origin"} \
+        if isinstance(b.get("params"), dict) else {}
+    keys = set(pa) | set(pb)
+    if keys:
+        score += len(set(pa) & set(pb)) / len(keys)
+    if pa.get("blockid") is not None and pa.get("blockid") == pb.get("blockid"):
+        score += 0.5
+    num_a, num_b, n = [], [], 0
+    for k in set(pa) & set(pb):
+        va, vb = pa[k], pb[k]
+        if isinstance(va, (int, float)) and isinstance(vb, (int, float)) \
+                and not isinstance(va, bool):
+            num_a.append(va)
+            num_b.append(vb)
+            n += 1
+    if n:
+        close = sum(1.0 - min(abs(x - y) / max(abs(x), abs(y), 1.0), 1.0)
+                    for x, y in zip(num_a, num_b)) / n
+        score += close
+    return round(score, 4)
+
+
+def exemplars(task: dict, k: int = 3) -> list[dict[str, Any]]:
+    """与 task 最相似的 k 个缓存范例（同类型优先，确定性排序）。
+
+    返回项：{"task": example_task, "skeleton", "hits", "source", "score",
+    "origin_src": "plan_cache"}。无 example_task 的旧条目跳过；坏任务 loudly。"""
+    shape_key(task)  # 任务描述符校验（loudly）
+    out: list[dict[str, Any]] = []
+    try:
+        st = _state()
+        st._sync()
+        for ent in st.doc.get("entries", {}).values():
+            if not isinstance(ent, dict) or not isinstance(ent.get("example_task"), dict):
+                continue  # 旧 schema 条目（无 example_task）不参与
+            out.append({"task": ent["example_task"], "skeleton": ent.get("skeleton"),
+                        "hits": ent.get("hits", 0), "source": ent.get("source"),
+                        "score": task_similarity(task, ent["example_task"]),
+                        "origin_src": "plan_cache"})
+    except Exception:
+        pass
+    out.sort(key=lambda e: -e["score"])
+    return out[:max(int(k), 0)]
 
 
 def invalidate(reason: str = "manual") -> dict[str, Any]:

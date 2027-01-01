@@ -86,19 +86,59 @@ def stats() -> dict[str, Any]:
             "retrigger_n": RETRIGGER_N, "mix_old_new": MIX_OLD_NEW}
 
 
+# buffer 解析指纹缓存（EV-CACHE-2 剖析）：教师范例查询每次全量重读 ~1ms；
+# append 改 mtime_ns/size → 自动失效重解析（与 route_learner._parse_ledger 同模式）
+_BUF_CACHE: dict[str, Any] = {"fp": None, "recs": None}
+
+
+def _load_buffer() -> list[dict]:
+    try:
+        st = REPLAY_PATH.stat()
+        fp = (st.st_mtime_ns, st.st_size)
+    except Exception:
+        return []
+    if _BUF_CACHE["fp"] == fp and _BUF_CACHE["recs"] is not None:
+        return _BUF_CACHE["recs"]
+    recs: list[dict] = []
+    try:
+        for line in REPLAY_PATH.read_text(encoding="utf-8").splitlines():
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(rec.get("task"), dict) and isinstance(rec.get("plan"), list):
+                recs.append(rec)
+    except Exception:
+        return []
+    _BUF_CACHE["fp"], _BUF_CACHE["recs"] = fp, recs
+    return recs
+
+
 def load() -> list[dict]:
     """重训脚本用：读出全部有效样本（坏行跳过）。"""
-    if not REPLAY_PATH.exists():
+    return list(_load_buffer())
+
+
+def exemplars(task: dict, k: int = 3) -> list[dict[str, Any]]:
+    """与 task 最相似的 k 条真值对（task→完整 Plan IR，教师 few-shot 最高信任层）。
+
+    replay 存的是验证过的金标对——比 plan_cache 骨架更适合做教师标注范例。
+    相似度复用 plan_cache.task_similarity（确定性，零 embedding）。失败静默返回空。"""
+    try:
+        from . import plan_cache
+        out = []
+        for rec in _load_buffer():
+            t = rec.get("task")
+            if not isinstance(t, dict):
+                continue
+            out.append({"task": t, "plan": rec.get("plan"), "source": rec.get("source"),
+                        "ts": rec.get("ts"),
+                        "score": round(plan_cache.task_similarity(task, t) + 1.0, 4),
+                        "origin_src": "replay_verified"})  # +1.0 真值信任加权
+        out.sort(key=lambda e: -e["score"])
+        return out[:max(int(k), 0)]
+    except Exception:
         return []
-    out = []
-    for line in REPLAY_PATH.read_text(encoding="utf-8").splitlines():
-        try:
-            rec = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(rec.get("task"), dict) and isinstance(rec.get("plan"), list):
-            out.append(rec)
-    return out
 
 
 def clear() -> dict[str, Any]:

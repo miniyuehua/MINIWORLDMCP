@@ -626,8 +626,9 @@ def mw_plan_student(task_type: str = "", params: dict[str, Any] | None = None,
                     proposal_id: str = "", note: str = "") -> Any:
     """【D1 蒸馏学生·plan 提案者 + D2 级联路由】纯 numpy 小网络（约 34 万参数，微秒级前向）：结构化任务描述符 → op 骨架 → 确定性组合引擎填数值槽 → validate+dry_run。训练侧 torch/CUDA（tools/train_plan_proposer.py），服务侧不 import torch。
 
-    mode=propose（默认）：task_type∈{wall,platform,shell_box,pillar_row,cleanup_region}（封闭词表，训练分布外 loudly 拒绝）+ params（结构化数值槽，零自然语言）→ 返回完整 Plan IR 草案 + 成本估算 + router 建议（LinUCB 级联：student_first=信任草案直接走 mw_plan(execute)；teacher_direct=先让云端修订再执行，奖励语义见反馈）。**提案绝不执行**。
+    mode=propose（默认）：task_type∈{wall,platform,shell_box,pillar_row,cleanup_region,box_fill,tower,stair_row}（封闭词表 8 类，训练分布外 loudly 拒绝）+ params（结构化数值槽，零自然语言）→ 返回完整 Plan IR 草案 + 成本估算 + router 建议（LinUCB 级联：student_first=信任草案直接走 mw_plan(execute)；teacher_direct=先让云端修订再执行，奖励语义见反馈；建议调教师时附 teacher_exemplars 最相似已验证对供标注一致性）。**提案绝不执行**。
     mode=feedback：云端确认结果回流（schema v2，两阶段）——①决策阶段：accepted=True/False（学生原样接受/教师修订）+ teacher_plan（教师最终 plan，用于 agr 精确比对：哈希相等=多余调用 reward-1，不同=有用调用 reward+(1-τ)/τ）②验证阶段：执行回读后 verified=True/False 二次调用（自动合并第一阶段；student_first verified=True→+1/False→-1，真值来自 verify_blocks 回读）。奖励实时喂 cascade LinUCB（探索红利仅 teacher_direct，arXiv:2612.45373 消融）。
+    mode=exemplars：教师 few-shot 范例查询——replay 真值对（信任加权）+ plan_cache 缓存骨架按结构相似度合并排序（零 embedding）。
     mode=stats：接受率+奖励+分臂统计。mode=info：权重元信息。三铁律见 plan_student.py docstring。"""
     started = time.monotonic()
     act = (mode or "propose").strip().lower()
@@ -651,9 +652,13 @@ def mw_plan_student(task_type: str = "", params: dict[str, Any] | None = None,
             out = {"ok": True, **plan_student.stats()}
         elif act == "info":
             out = {"ok": True, **plan_student.info()}
+        elif act == "exemplars":
+            from minworld_mcp import exemplars as _ex
+            out = _ex.for_task({"task": (task_type or "").strip(),
+                                "params": dict(params or {})}, k=3)
         else:
             out = {"ok": False, "error": {"code": "MODE_UNKNOWN",
-                                          "message": f"mode='{act}' 不支持，可选 propose/feedback/stats/info"}}
+                                          "message": f"mode='{act}' 不支持，可选 propose/feedback/exemplars/stats/info"}}
     except FileNotFoundError as e:
         out = {"ok": False, "error": {"code": "STUDENT_NOT_TRAINED", "message": str(e)}}
     except ValueError as e:

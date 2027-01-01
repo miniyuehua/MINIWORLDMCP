@@ -107,23 +107,48 @@ def _trim(p: Path, keep: int = 4000) -> None:
         pass
 
 
-def _load(intent: str) -> list[dict[str, Any]]:
-    """Records whose intent matches exactly or is a child (hierarchical roll-up)."""
-    if not LEDGER_PATH.exists():
-        return []
-    out: list[dict[str, Any]] = []
+def _ledger_fp() -> tuple | None:
+    try:
+        if LEDGER_PATH.exists():
+            st = LEDGER_PATH.stat()
+            return (st.st_mtime_ns, st.st_size)
+    except Exception:
+        pass
+    return None
+
+
+# 账本解析指纹缓存（EV-CACHE-2 剖析）：_load 每次全量重读+重解析 ~1.7ms，
+# 是 suggest/record 热路径的常驻开销。指纹未变直接复用解析结果；append 改
+# mtime/size → 自动失效重解析。
+_PARSED: dict[str, Any] = {"fp": None, "recs": []}
+
+
+def _parse_ledger() -> list[dict[str, Any]]:
+    fp = _ledger_fp()
+    if _PARSED["fp"] == fp:
+        return _PARSED["recs"]
+    recs: list[dict[str, Any]] = []
     try:
         data = LEDGER_PATH.read_text(encoding="utf-8")[-512 * 1024:]
         for line in data.splitlines():
             try:
-                rec = json.loads(line)
+                recs.append(json.loads(line))
             except Exception:
                 continue
-            ri = rec.get("intent", "")
-            if ri == intent or ri.startswith(intent + "."):
-                out.append(rec)
     except Exception:
-        return []
+        pass
+    _PARSED["fp"] = fp
+    _PARSED["recs"] = recs
+    return recs
+
+
+def _load(intent: str) -> list[dict[str, Any]]:
+    """Records whose intent matches exactly or is a child (hierarchical roll-up)."""
+    out: list[dict[str, Any]] = []
+    for rec in _parse_ledger():
+        ri = rec.get("intent", "")
+        if ri == intent or ri.startswith(intent + "."):
+            out.append(rec)
     return out
 
 
@@ -188,16 +213,6 @@ def _sigmoid(z: float) -> float:
 # 为失效键：账本未变直接复用权重，变化即重拟合。键数有限（route×指纹），超限清空。）
 _FIT_WEIGHTS: dict[tuple, list[float]] = {}
 _FIT_WEIGHTS_MAX = 64
-
-
-def _ledger_fp() -> tuple | None:
-    try:
-        if LEDGER_PATH.exists():
-            st = LEDGER_PATH.stat()
-            return (st.st_mtime_ns, st.st_size)
-    except Exception:
-        pass
-    return None
 
 
 def _fit_logistic_cached(route: str, X: list[list[float]], y: list[float]) -> list[float]:
@@ -276,12 +291,8 @@ def suggest_for_recent(top_k: int = 3) -> list[dict[str, Any]]:
     """Suggestions for the most frequent intents in recent experience."""
     counts: dict[str, int] = defaultdict(int)
     try:
-        if LEDGER_PATH.exists():
-            for line in LEDGER_PATH.read_text(encoding="utf-8")[-256 * 1024:].splitlines()[-500:]:
-                try:
-                    counts[json.loads(line).get("intent", "")] += 1
-                except Exception:
-                    continue
+        for rec in _parse_ledger()[-500:]:
+            counts[rec.get("intent", "")] += 1
     except Exception:
         return []
     out = []
@@ -303,15 +314,10 @@ def stats() -> dict[str, Any]:
     total = 0
     per: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     try:
-        if LEDGER_PATH.exists():
-            for line in LEDGER_PATH.read_text(encoding="utf-8")[-512 * 1024:].splitlines()[-3000:]:
-                try:
-                    r = json.loads(line)
-                except Exception:
-                    continue
-                it = r.get("intent", "?")
-                per[it][r.get("route", "?")] += 1
-                total += 1
+        for r in _parse_ledger()[-3000:]:
+            it = r.get("intent", "?")
+            per[it][r.get("route", "?")] += 1
+            total += 1
     except Exception:
         pass
     return {"total_samples": total, "intents": {k: dict(v) for k, v in per.items()},

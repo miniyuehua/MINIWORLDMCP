@@ -295,10 +295,23 @@ def propose(task: dict) -> dict[str, Any]:
     cost = plans.dry_run(validated)           # 成本估算，绝不执行
     pid = plans.plan_id(validated)
     _remember_proposal(pid, task, validated, via)
-    return {"proposal_id": pid, "via": via, "cache": cache_info, "task": task,
-            "plan": validated, "dry_run": cost,
-            "router": _router_hint(task),
-            "gate": "execution_requires_mw_plan_confirm"}
+    router = _router_hint(task)
+    out = {"proposal_id": pid, "via": via, "cache": cache_info, "task": task,
+           "plan": validated, "dry_run": cost, "router": router,
+           "gate": "execution_requires_mw_plan_confirm"}
+    if router.get("arm") == "teacher_direct":
+        # 教师 few-shot 范例库（EV-CACHE-2 延伸）：路由建议调教师时，附上
+        # 最相似的已验证对/缓存骨架，供教师标注保持一致（故障绝不阻塞）。
+        try:
+            from . import exemplars
+            out["teacher_exemplars"] = exemplars.for_task(task, k=2)
+        except Exception as e:
+            out["teacher_exemplars"] = {"ok": False, "error": str(e)}
+    return out
+
+
+_PROPOSAL_FPS: dict[str, Any] = {}  # path -> 持久追加句柄（EV-CACHE-2 剖析：每次
+# propose 重开文件 ~1.7ms，是缓存命中路径的最大头；按路径键控，异常即弃）
 
 
 def _remember_proposal(pid: str, task: dict, plan: list[dict],
@@ -306,27 +319,36 @@ def _remember_proposal(pid: str, task: dict, plan: list[dict],
     """提案登记（反馈回流时按 proposal_id 取回 task/plan/via/接受状态）。失败不阻塞提案。"""
     try:
         PROPOSALS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with PROPOSALS_PATH.open("a", encoding="utf-8") as f:
-            f.write(json.dumps({"ts": time.time(), "proposal_id": pid, "task": task,
-                                "plan": plan, "via": via}, ensure_ascii=False) + "\n")
+        key = str(PROPOSALS_PATH)
+        f = _PROPOSAL_FPS.get(key)
+        if f is None or f.closed:
+            f = PROPOSALS_PATH.open("a", encoding="utf-8")
+            _PROPOSAL_FPS[key] = f
+        f.write(json.dumps({"ts": time.time(), "proposal_id": pid, "task": task,
+                            "plan": plan, "via": via}, ensure_ascii=False) + "\n")
+        f.flush()
     except Exception:
-        pass
+        try:
+            _PROPOSAL_FPS.pop(str(PROPOSALS_PATH), None)  # 句柄损坏 → 下次重开
+        except Exception:
+            pass
 
 
 def _load_proposal(pid: str) -> dict[str, Any]:
-    """取最后一次匹配的提案登记（含此前 feedback 合并进去的 accepted/teacher_plan）。"""
+    """取最后一次匹配的提案登记（含此前 feedback 合并进去的 accepted/teacher_plan）。
+
+    性能（EV-CACHE-2 剖析）：倒序扫描首个命中即返回——登记是追加式，
+    最新记录在文件尾部；此前全量正向扫描 512KB 尾巴是反馈热路径瓶颈。"""
     try:
         if PROPOSALS_PATH.exists():
             data = PROPOSALS_PATH.read_text(encoding="utf-8")[-512 * 1024:]
-            found: dict[str, Any] = {}
-            for line in data.splitlines():
+            for line in reversed(data.splitlines()):
                 try:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
                 if rec.get("proposal_id") == pid:
-                    found = rec
-            return found
+                    return rec
     except Exception:
         pass
     return {}

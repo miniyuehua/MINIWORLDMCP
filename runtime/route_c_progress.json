@@ -3,7 +3,7 @@
   "project": "MINIWORLDMCP Route C (offline model import -> local .uasset -> local registration -> local mesh load, zero UI / zero cloud upload)",
   "rea_reference": "https://github.com/morluto/rea (evidence_format:2 concepts, residual unknowns, reconstruction obligation ledgers, guided workflow check-first)",
   "created_at": "2027-01-01 19:16:06",
-  "updated_at": "2027-01-02 02:58:23",
+  "updated_at": "2027-01-02 03:13:08",
   "current_focus": "Architecture converged to 37 pure-API MCP tools + 2 gated emergency FGUI fallback tools (39 total) (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
   "subject_identities": {
     "libSandboxGame.dll": {
@@ -400,6 +400,21 @@
       "path": "tests/test_plan_cache.py",
       "what": "11 用例：键语义/持久层/失效链路/平移等价/独立记账",
       "recorded_at": "2027-01-02 02:58:23"
+    },
+    {
+      "path": "minworld_mcp/exemplars.py",
+      "what": "教师 few-shot 双源合并层",
+      "recorded_at": "2027-01-02 03:13:08"
+    },
+    {
+      "path": "minworld_mcp/server.py",
+      "what": "mw_plan_student mode=exemplars + docstring 8 类词表修正",
+      "recorded_at": "2027-01-02 03:13:08"
+    },
+    {
+      "path": "tests/test_exemplars.py",
+      "what": "5 用例：双源合并/信任加权/k 截断/容错/propose 附带",
+      "recorded_at": "2027-01-02 03:13:08"
     }
   ],
   "obligations": [
@@ -876,6 +891,11 @@
       "time": "2027-01-02 02:58:23",
       "title": "EV-CACHE-2 plan_cache 形状键缓存落地 + 通用路由拟合缓存性能修复（propose 19-27ms→4ms）",
       "summary": "按既定形态实现 minworld_mcp/plan_cache.py：内存热层+runtime/plan_cache.json 原子持久层（mtime 跨进程感知）；propose 形状键快路径（命中复用骨架重组，via=cache_skeleton）；学生重训（npz sha256 指纹）整表失效；version_rebase verdict≠no_module_change 钩子整表失效；缓存命中奖励归 ledger-only 臂 cache_hit（cascade_select 永不推荐，防污染 student/teacher 臂）。brief.routing 与 mw_plan_student info 透传缓存账本。剖析副产品：propose 瓶颈其实是 dry_run→suggest 每次重跑 120 轮 SGD（43ms）而非前向（25ms）——route_learner 增 _fit_logistic_cached（账本指纹 mtime_ns+size 失效键）。实测：全暖态 propose 均值 4.02ms（5-7×）；W1 缓存服务率 100%、W3 86.7%、W2 31.7%；第二进程冷启动即全缓存命中（跨会话预热验证）。197 passed / 1 skipped。"
+    },
+    {
+      "time": "2027-01-02 03:13:08",
+      "title": "EV-CACHE-3 教师 few-shot 范例库（exemplars.py 双源合并）+ 四项热路径性能修复（缓存命中 propose 4ms→0.98ms）",
+      "summary": "教师读缓存落地：minworld_mcp/exemplars.py 合并双源——replay 真值对（完整金标 plan，信任加权 +1.0，runtime/training/replay_buffer.jsonl 实测 9 条 6 student_verified+3 teacher_revision）+ plan_cache 骨架（put_skeleton 现存 example_task）；plan_cache.task_similarity 确定性相似度（类型 2.0 + 键 Jaccard + blockid 0.5 + 数值接近度，零 embedding）。消费入口：①propose 响应在 router=teacher_direct 时自动附 teacher_exemplars(k=2) ②mw_plan_student mode=exemplars 显式查询（45 工具数不变）。性能修复（全部 cProfile 实证）：①route_learner._parse_ledger 账本解析指纹缓存（原每次 suggest 全量重解析 ~1.7ms，stats/suggest_for_recent 同步收敛）②plan_student._load_proposal 倒序早退（原全量正向扫描 512KB）③_remember_proposal 持久追加句柄（原每次 propose 重开文件 1.7ms）④replay._load_buffer 指纹缓存（原教师范例查询每次全量重读）。缓存命中 propose 均值 4ms→0.98ms（相对最初 19-27ms 累计 ~20-27×）。210 passed / 1 skipped（+13）。"
     }
   ],
   "safety_red_lines": [

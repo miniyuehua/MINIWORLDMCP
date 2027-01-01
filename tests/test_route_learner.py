@@ -309,3 +309,29 @@ def test_linear_fit_memoized_by_ledger_fingerprint(ledger, monkeypatch):
         assert calls["n"] == 2  # 指纹变化 → 重拟合
     finally:
         rl._FIT_WEIGHTS.clear()
+
+
+# ------------------------------------- 账本解析指纹缓存（EV-CACHE-2 剖析副产品）
+
+def test_parse_ledger_memoized_by_fingerprint(ledger, monkeypatch):
+    """账本未变 → suggest 不再重解析文件；append 改指纹 → 重新解析。"""
+    _rec(ledger, "block_write", "mw_native_block_write", True, n_items=3)
+    _rec(ledger, "block_write", "mw_block_place_blocks", False, n_items=1)
+    rl._PARSED["fp"], rl._PARSED["recs"] = None, []
+    calls = {"n": 0}
+    real_loads = json.loads
+
+    def counted(s, **kw):
+        calls["n"] += 1
+        return real_loads(s, **kw)
+
+    monkeypatch.setattr(rl.json, "loads", counted)
+    r1 = rl.suggest("block_write")
+    n1 = calls["n"]
+    assert n1 >= 2
+    r2 = rl.suggest("block_write")
+    assert calls["n"] == n1        # 指纹未变 → 解析结果复用
+    _rec(ledger, "block_write", "mw_native_block_write", True, n_items=2)
+    r3 = rl.suggest("block_write")
+    assert calls["n"] > n1         # append → 指纹变化 → 重新解析
+    assert r3["samples"] == 3
