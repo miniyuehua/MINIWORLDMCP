@@ -155,12 +155,21 @@ def _routing(window: int = 200) -> dict[str, Any]:
     lua_cnt = counts.get("mw_lua_exec", 0)
     if lua_cnt >= 10 and counts.get("mw_native_batch", 0) == 0 and counts.get("mw_native_session", 0) == 0:
         warnings.append(f"mw_lua_exec 调用 {lua_cnt} 次且无 batch/session：多步 Lua 应合并减少往返")
+    # 学习型路由：经验账本反哺的建议（冷启动自动回落静态表）
+    try:
+        from . import route_learner
+        suggestions = route_learner.suggest_for_recent()
+        ledger_stats = route_learner.stats()
+    except Exception:
+        suggestions, ledger_stats = [], {"total_samples": 0, "intents": {}}
     return {
         "metrics": _ROUTE_METRICS,
         "recent_window": len(seq),
         "tool_distribution": dict(sorted(counts.items(), key=lambda kv: -kv[1])[:12]),
         "longest_same_tool_run": longest_run,
         "collapse_warnings": warnings,
+        "suggestions": suggestions,
+        "experience": ledger_stats,
         "table": "docs/skills/README.md #路由表",
     }
 

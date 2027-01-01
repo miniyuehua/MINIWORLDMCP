@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 00:09:24 — 学习型路由核心 route_learner：经验账本 + 三段学习阶梯 + 递归上卷
+
+MoE router 从静态表升级为学习体：每次工具调用自动写 routing_experience.jsonl（intent/route/成败/耗时/批量）；三段阶梯（冷启动静态表 → Beta 频带臂 UCB1 → ≥50 样本纯 python logistic 上下文模型，特征 [1,log1p(n),bridge_online]，退化臂 Beta 外推打标）；brief.routing 新增 suggestions（仅真实分叉 intent）与 experience 统计；子 intent 递归上卷父 intent；真机账本自动积累 16 样本。神经网络（numpy MLP）升级路径文档化，留待数千样本；明确路由推理微秒级、禁 GPU/Vulkan。
+- 新增/更新证据 ID：`EV-ROUTE-LEARNER`
+
+
 ### 2027-01-01 23:52:45 — MoE/Strata 路由机制落地：三维路由表 + 实测基准 + brief.routing 自检
 
 三维判据（性能强度×危险度×版本抗性）取代强弱二元路由。真机基准：HTTP 往返 11.2ms；C++ 槽85 批量写 1000 块 31.2ms（31µs/格）；同能力单发 10.4ms/块（334×差距，全在往返）；LuaJIT 纯执行 22ns/op。路由表写入 docs/skills/README.md；brief.py 新增 routing 节（工具调用分布+塌缩信号：同工具 run>15、lua 无 batch），真机自检当场抓到探索期 24 次 lua_exec 无 batch 的退化信号。

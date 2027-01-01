@@ -19,7 +19,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from . import asset_registry, brief, deep_ops, input_helper, launcher, native_bridge, native_ops, quick_ops, route_c_local, session_cache, toolsets, ui_fallback, winops
+from . import asset_registry, brief, deep_ops, input_helper, launcher, native_bridge, native_ops, quick_ops, route_c_local, route_learner, session_cache, toolsets, ui_fallback, winops
 from .config import RUNTIME_DIR, get_config, update_config
 from .model_tools import candidate_model_strings
 
@@ -136,6 +136,10 @@ def _respond(tool_name: str, data: dict[str, Any], is_error: bool = False, image
     if audit_detail is None and isinstance(data.get("error"), dict):
         audit_detail = {"error_code": data["error"].get("code")}
     _audit(tool_name, bool(data.get("ok", data.get("success", True))) and not is_error, is_error, elapsed, audit_detail)
+    try:  # 学习型路由：执行结果反哺路由决策（失败绝不阻塞业务）
+        route_learner.record_call(tool_name, bool(data.get("ok", data.get("success", True))) and not is_error, elapsed, data)
+    except Exception:
+        pass
     max_chars = int(get_config().get("result_summary_chars", 4000) or 4000)
     full_text = json.dumps(data, ensure_ascii=False, default=str)
     if len(full_text) > max_chars:

@@ -274,3 +274,12 @@
 | 真机基准：`nb.health`×50 / `nb.block_write(1000 items)` / `nb.block_write(1 item)`×100 / LuaJIT 1M table 循环 | 往返 11.2ms；批量 1000 块 31.2ms（31µs/格，桥内 21.6ms）；单发 10.4ms/块；Lua 22ns/op → 路由决定变量=往返次数 | ✅ 实测（EV-ROUTING-BENCH） | docs/skills/README.md#路由表 |
 | `brief._routing` ← `runtime/logs/audit.jsonl` 尾部 200 条 | 分布统计 + 塌缩信号（同工具 run>15、lua_exec≥10 无 batch/session）；真机当场抓到 24 次 lua_exec 无 batch 退化信号 | ✅ 实测 | tests/test_deep_and_brief.py routing 4 用例 |
 | `World.setBlockEx(World, x,y,z,id)` 显式 self | 返回 nil 且未写入（回读 4095 空）——Lua 侧参数语义未确认，禁止继续盲猜 | ⚠️ open → RU-LUA-SETBLOCK-EX | 真机试探记录 |
+
+### 6.10 2027-01-01 学习型路由核心 route_learner（EV-ROUTE-LEARNER）
+
+| 联系 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| `server._respond` → `route_learner.record_call` → `routing_experience.jsonl` | tool→intent 归组（INTENT_OF 8 组）；每次调用自动记录 intent/route/ok/latency_ms/n_items；失败绝不阻塞业务 | ✅ verified | tests/test_route_learner.py::test_record_call_maps_tools_to_intents；真机账本自动积累 16 样本 |
+| `brief._routing` → `route_learner.suggest_for_recent/stats` | brief.routing 新增 suggestions（仅 ≥2 臂的真实分叉 intent）与 experience（账本统计）；冷启动回落静态表 | ✅ verified | tests/test_route_learner.py::test_suggest_for_recent_skips_single_arm_intents |
+| `route_learner.suggest` 三段阶梯 | <3 样本=cold_static 静态表；3–49=Beta(1,1) 后验均值+UCB1 探索红利 0.1/√n；≥50=纯 python logistic 上下文模型（特征 [1, log1p(n_items), bridge_online]，L2+SGD，全成功/全失败退化臂 Beta 外推并打标 extrapolated） | ✅ verified | test_bandit_prefers_proven_route；test_linear_context_learns_size_dependent_route（p_success 尺寸依赖 <0.5/✓>0.7） |
+| 递归上卷 | 子 intent（如 block_write.bulk）样本不足时自动上卷父 intent 取证据；plan IR 落地后路由递归 plan→op 两级、深度受预算门控 | ✅ verified（v1 上卷） | test_hierarchical_rollup_child_to_parent |

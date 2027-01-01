@@ -24,6 +24,8 @@
 | **T3 深层原生** | 仅 T1+T2 均无法达成 | `mw_native_callv`、`mw_native_probe` | `confirm=True` + 非空 `reason`（必须引用证据）；`MW_DEEP_NATIVE=0` 可停用 |
 | **T3-offline 离线重算** | 版本更新后 | `python tools/version_rebase.py`、`tools/vtable_disasm.py`、`tools/extract_lua_bindings.py` | 不碰游戏进程，无需门控 |
 
+**学习型路由（route_learner.py，闭环 L3/L4 的第一块实体）**：每次工具调用自动写入经验账本 `runtime/routing_experience.jsonl`（intent/路线/成败/耗时/批量特征）。三段学习阶梯：冷启动（<3 样本）回落静态路由表 → Beta(1,1) 频带臂（UCB1 探索红利）→ ≥50 样本启用线性上下文模型（纯 python logistic，特征 [1, log1p(n_items), bridge_online]）。`mw_brief.routing.suggestions` 输出存在真实分叉 intent 的已证实路线；子 intent（`block_write.bulk`）样本不足自动递归上卷父 intent。子神经网络（numpy MLP）升级路径留待账本数千样本后——冷启动上神经网络是过拟合制造机。路由推理是微秒级任务，禁止为此引入 GPU/Vulkan/网络推理。
+
 **b 路线（运行时工具面管理）**：轻任务用 `mw_toolset(action="apply", profile="compact")` 把暴露面裁到 18 个工具并压缩描述（实测省 83% 描述 token），完成大任务后切回 `full`；`build`（建图全集）/`debug`（排错全集，含 T2/T3）两档按需。`mw_toolset` 与 `mw_brief` 任何档位常驻。
 
 ## 路由表（MoE Router 静态化；三维判据：性能强度 × 危险度 × 版本抗性）
