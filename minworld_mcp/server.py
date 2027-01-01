@@ -516,7 +516,14 @@ def mw_asset_registry(input_path: str = "", key: str = "", package_format: str =
             hit = asset_registry.lookup(input_path or None, package_format, target_height, flip_z, key=key or None)
             return {"ok": True, "hit": hit is not None, "entry": hit}
         items = asset_registry.entries()
+        try:
+            from . import import_events
+            w = import_events.get_watcher()
+            ev_status = {"backend": w.backend, "watch_dirs": len(w.dirs), "errors": w.errors[:3]}
+        except Exception as e:
+            ev_status = {"backend": "unavailable", "error": str(e)}
         return {"ok": True, "count": len(items), "entries": items,
+                "import_events": ev_status,
                 "next": ["把 entry.model_str 传给 mw_model_quick(model_str=...) 可直接挂载"]}
     return _safe_call("mw_asset_registry", _query)
 

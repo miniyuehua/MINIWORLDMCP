@@ -481,8 +481,9 @@ def snapshot_model_files(world_id: str | None = None) -> dict[str, tuple[float, 
     return snap
 
 
-def find_new_model_candidates(before: dict[str, tuple[float, int]], world_id: str | None = None) -> dict[str, Any]:
-    after = snapshot_model_files(world_id)
+def find_new_model_candidates(before: dict[str, tuple[float, int]], world_id: str | None = None,
+                              after_snap: dict[str, tuple[float, int]] | None = None) -> dict[str, Any]:
+    after = after_snap if after_snap is not None else snapshot_model_files(world_id)
     new_files = sorted(
         [p for p, meta in after.items() if p not in before or meta != before[p]],
         key=lambda p: after[p][0],

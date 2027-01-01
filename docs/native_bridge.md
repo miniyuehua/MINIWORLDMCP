@@ -429,3 +429,21 @@ RTTI 层（§3.11）解决了「类 → vtable RVA」；对象层解决「这个
 **真机验证（pid 31484，地图 31024076992189）**：World 首次扫描 2094ms，第二次缓存命中；
 `mw_scene_commit` 5 格写块总耗时 9ms（104µs 引擎侧），逐格 `GetBlockID` 回读全 605；
 MCP 工具 confirm 守卫与坏句柄刷新路径通过，106 个测试全过，工具总数 86。
+
+### 3.14.1 事件驱动导入（第 ③ 项，未命中哈希时消除固定等待）
+
+`minworld_mcp/import_events.py` 用进程级单例 `ImportEventWatcher` 订阅游戏模型目录的
+Windows `ReadDirectoryChangesW` 事件（20 个目录、零轮询、daemon 线程），替代原导入流程中的
+`time.sleep(1.5)` + `time.sleep(import_wait_sec=5.0)` + 两次全盘 `rglob`：
+
+- `wait_first_event`：`fill_file_dialog` 后首个相关文件事件即推进，超时 `import_start_timeout_ms=1500`。
+- `wait_for_import`：首个事件后连续 `import_quiet_ms=400` 静默即判定落盘完成，超时 `import_event_timeout_ms=12000`；
+  期间只做一次全盘快照，结果通过 `find_new_model_candidates(after_snap=...)` 复用，不重复扫描。
+- 后端不可用时自动退回原固定 `sleep`，保证不退化；`mw_asset_registry` 返回 `import_events` 状态便于自检。
+- 同步修复两处既有 bug：剪贴板 `r2_` 分支的 `mstrs` 未定义、`_finish_ui_import_steps` 的 `apply_after` 未透传。
+
+**真机实测**：事件 0ms 捕获、`wait_for_import` 501.7ms 静默返回（含 94.2ms 快照）、候选 ID 正确提取；
+对比原固定 6.5s + 两次全盘扫描（~416ms），导入等待从秒级降到 ~0.5s。114 个测试全过。
+
+**遗留（非本轮范围）**：完整 UI 导入的 profile 步骤 `{"text": "模型"}` 在资源库弹窗里当前匹配不到，
+需后续按实际 FGUI 树重标定 `before_file_dialog`；事件驱动层与该 UI 导航解耦，可独立复用。

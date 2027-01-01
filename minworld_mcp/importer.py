@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import asset_registry, fgui_client, winops
+from . import asset_registry, fgui_client, import_events, winops
 from .native_ops import NativeBridgeAdapter
 from .config import PROFILE_PATH, RUNTIME_DIR, RUNTIME_PROFILE_PATH, get_config
 from .model_tools import (
@@ -208,7 +208,7 @@ def run_full_import(
                     if all(item.get("ok") for item in log):
                         steps_before = safe_steps
                         # 直接进入后续文件对话框流程（跳过重复前置点击）
-                        return _remember(_finish_ui_import_steps(br, hwnd, import_file, result, steps_before, use_profile_after, use_copy_steps, profile, steps_already_run=True, apply_target=target), import_file)
+                        return _remember(_finish_ui_import_steps(br, hwnd, import_file, result, steps_before, use_profile_after, use_copy_steps, profile, steps_already_run=True, apply_target=target, apply_after=apply_after), import_file)
             except Exception as e:
                 result["stages"]["ui_semantic_probe_error"] = str(e)
 
@@ -225,14 +225,14 @@ def run_full_import(
         })
         return result
 
-    return _remember(_finish_ui_import_steps(br, hwnd, import_file, result, steps_before, use_profile_after, use_copy_steps, profile, steps_already_run=False, apply_target=target), import_file)
+    return _remember(_finish_ui_import_steps(br, hwnd, import_file, result, steps_before, use_profile_after, use_copy_steps, profile, steps_already_run=False, apply_target=target, apply_after=apply_after), import_file)
 
 
 def _finish_ui_import_steps(
     br: Any, hwnd: int, import_file: str, result: dict[str, Any],
     steps_before: list[dict[str, Any]], use_profile_after: list[dict[str, Any]],
     use_copy_steps: list[dict[str, Any]], profile: dict[str, Any], steps_already_run: bool,
-    apply_target: str = "host_player",
+    apply_target: str = "host_player", apply_after: bool = False,
 ) -> dict[str, Any]:
     before_snap = snapshot_model_files()
     since_ts = time.time()
@@ -244,8 +244,17 @@ def _finish_ui_import_steps(
         use_br = br if has_semantic else None
         result["stages"]["ui_before"] = _run_steps(steps_before, hwnd, bridge=use_br, allow_win32_fallback=bool(profile.get("calibrated", False)))
 
+    # 事件驱动导入（替代固定 sleep + 全盘 rglob）：进程级单例 watcher 订阅游戏模型目录的
+    # ReadDirectoryChangesW 事件；仅当事件后端不可用时退回原固定等待，保证不退化。
+    watcher = import_events.get_watcher()
+    watcher.drain()  # 丢弃导入前 UI 操作产生的历史事件
     result["stages"]["file_dialog"] = winops.fill_file_dialog(import_file, timeout=25.0)
-    time.sleep(1.5)
+    if watcher.backend == "win32":
+        result["stages"]["import_start_event"] = import_events.wait_first_event(
+            watcher, timeout_ms=int(profile.get("import_start_timeout_ms", 1500)))
+    else:
+        time.sleep(1.5)
+        result["stages"]["import_start_event"] = {"triggered": False, "backend": "fallback_sleep"}
 
     if use_profile_after:
         result["stages"]["ui_after"] = _run_steps(
@@ -253,8 +262,19 @@ def _finish_ui_import_steps(
             allow_win32_fallback=True,
         )
 
-    time.sleep(float(profile.get("import_wait_sec", 5.0)))
-    result["stages"]["post_import_candidates"] = find_new_model_candidates(before_snap)
+    if watcher.backend == "win32":
+        done = import_events.wait_for_import(
+            before_snap, watcher,
+            timeout_ms=int(profile.get("import_event_timeout_ms", 12000)),
+            quiet_ms=int(profile.get("import_quiet_ms", 400)),
+        )
+        after_snap = done.pop("after_snap", {})
+        result["stages"]["import_done_event"] = done
+        result["stages"]["post_import_candidates"] = find_new_model_candidates(before_snap, after_snap=after_snap)
+    else:
+        time.sleep(float(profile.get("import_wait_sec", 5.0)))
+        result["stages"]["import_done_event"] = {"triggered": False, "backend": "fallback_sleep"}
+        result["stages"]["post_import_candidates"] = find_new_model_candidates(before_snap)
 
     model_strs: list[str] = []
     asset_ids: list[str] = []
@@ -265,7 +285,7 @@ def _finish_ui_import_steps(
             result["stages"]["clipboard_id"] = copied
             if copied.startswith("r2_"):
                 asset_ids.append(copied)
-                mstrs.extend(candidate_model_strings(copied))
+                model_strs.extend(candidate_model_strings(copied))
             elif copied.startswith(("UGCObj_", "UGCOmod_", "UGCPackage_", "mob_", "item_")):
                 model_strs.insert(0, copied)
             else:

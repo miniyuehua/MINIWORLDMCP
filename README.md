@@ -21,7 +21,7 @@
 - **官方 7800 MCP 代理与高层 IO**：`mw_7800_*`（9 个）+ `mw_official_mcp_status` / `mw_official_mcp_call`，操作资源、预制体、节点组件、属性、UI 工程与蓝图；`delete_*` / `remove_*` 等强制 `confirm=true`。
 - **Lua 模块工具直调**：`mw_official_tool(module="luascript.ugc.mcp.tools.*", tool_name=..., args=...)` 在游戏 Lua 主状态直接调用官方工具模块（支持函数与带 `run` 方法的表，限制模块前缀与返回深度）。
 - **外部 3D 模型导入与挂载**：`.glb` / `.obj` / `.fbx` 转换打包（`mw_model_prepare_package`）、导入编排（`mw_model_import_auto`）、`mw_model_*` 挂载与动画、`mw_item_*` 道具部件。
-- **智能体急速调用**：`mw_model_quick` 用内容哈希资产登记表（sha256+打包变体→已导入 ID）跳过重复 UI 导入；`mw_scene_commit(confirm=true)` 一次提交批量原生写块 + 模型挂载 + 传送，会话级缓存 World 句柄免重复扫堆；详见 [`docs/native_bridge.md`](docs/native_bridge.md) §3.14。
+- **智能体急速调用**：`mw_model_quick` 用内容哈希资产登记表（sha256+打包变体→已导入 ID）跳过重复 UI 导入；未命中时用 `ReadDirectoryChangesW` 事件驱动等待替代固定 6.5s 等待与全盘扫描；`mw_scene_commit(confirm=true)` 一次提交批量原生写块 + 模型挂载 + 传送，会话级缓存 World 句柄免重复扫堆；详见 [`docs/native_bridge.md`](docs/native_bridge.md) §3.14。
 
 > **安全边界**：仅用于**开发者/编辑模式**。原生桥助手只监听 `127.0.0.1`、使用随机 192-bit Token 与严格操作白名单；`inject` 仅允许注入随包 `mw_bridge.dll` 且目标进程名必须为 `MiniGameApp.exe`。DLL 只绑回环地址、校验 `X-MW-Token`（先鉴权再读 body），不做反作弊绕过或外连。原生桥只有在用户显式运行提权脚本并同意一次 UAC 后才工作（每会话一次，后续 `reload` 继承管理员令牌免 UAC）。
 

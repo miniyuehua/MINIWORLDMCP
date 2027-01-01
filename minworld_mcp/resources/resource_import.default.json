@@ -12,5 +12,8 @@
     {"name": "confirm_import", "action": "fgui_click", "text": "确定", "wait_timeout_sec": 5, "wait_sec": 3.0, "optional": true, "fallback": {"action": "click", "x": 0.63, "y": 0.78}}
   ],
   "copy_id_steps": [],
+  "import_start_timeout_ms": 1500,
+  "import_event_timeout_ms": 12000,
+  "import_quiet_ms": 400,
   "import_wait_sec": 5.0
 }
