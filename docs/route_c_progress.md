@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 02:58:23 — EV-CACHE-2 plan_cache 形状键缓存落地 + 通用路由拟合缓存性能修复（propose 19-27ms→4ms）
+
+按既定形态实现 minworld_mcp/plan_cache.py：内存热层+runtime/plan_cache.json 原子持久层（mtime 跨进程感知）；propose 形状键快路径（命中复用骨架重组，via=cache_skeleton）；学生重训（npz sha256 指纹）整表失效；version_rebase verdict≠no_module_change 钩子整表失效；缓存命中奖励归 ledger-only 臂 cache_hit（cascade_select 永不推荐，防污染 student/teacher 臂）。brief.routing 与 mw_plan_student info 透传缓存账本。剖析副产品：propose 瓶颈其实是 dry_run→suggest 每次重跑 120 轮 SGD（43ms）而非前向（25ms）——route_learner 增 _fit_logistic_cached（账本指纹 mtime_ns+size 失效键）。实测：全暖态 propose 均值 4.02ms（5-7×）；W1 缓存服务率 100%、W3 86.7%、W2 31.7%；第二进程冷启动即全缓存命中（跨会话预热验证）。197 passed / 1 skipped。
+- 新增/更新证据 ID：
+
+
 ### 2027-01-02 02:39:45 — EV-CACHE-1 缓存命中率实测：形状键 60.1% 混合命中，骨架一致+平移等价全 1.0
 
 tools/eval_cache_hitrate.py 三负载族回放（W1 村庄程序化建造 108 / W2 探索式 60 / W3 修复重做 30）驱动真实学生前向：精确键命中率 W1 7.4% / W2 0% / W3 60%（重试语义）；形状键（剥 origin）命中率 81.5% / 8.3% / 86.7%，三族加权 60.1%。全部形状命中上骨架一致 1.0 + 平移等价 1.0 → 同形状任务的网络骨架与 origin 无关，形状键缓存语义精确成立（可跳过前向，复用骨架重组，无需平移换算）。结论：精确键缓存只对重试场景有效；形状键缓存是主价值（程序化建造负载下约 6 成推理/教师调用可省）；落地形态 = plan_cache.py（内存热层 + runtime/plan_cache.jsonl 持久层）+ propose 形状键快路径，缓存命中在 LinUCB 独立记账，version_rebase verdict≠no_module_change 时失效。

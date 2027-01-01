@@ -279,3 +279,33 @@ def test_cascade_no_false_drift_when_dims_match(cascade):
     rl.cascade_select(_WALL)
     st = rl.cascade_stats()
     assert st["vocab_drift"] is None and st["arms"]["student_first"] == 3
+
+
+# ------------------------------------- 拟合权重指纹缓存（EV-CACHE-1 剖析副产品）
+
+def test_linear_fit_memoized_by_ledger_fingerprint(ledger, monkeypatch):
+    """账本未变 → 复用拟合权重（不重跑 SGD）；账本变化 → 立即重拟合。"""
+    monkeypatch.setattr(rl, "N_WARM", 3)
+    rl._FIT_WEIGHTS.clear()
+    calls = {"n": 0}
+    orig = rl._fit_logistic
+
+    def counted(X, y, **kw):
+        calls["n"] += 1
+        return orig(X, y, **kw)
+
+    monkeypatch.setattr(rl, "_fit_logistic", counted)
+    try:
+        for i in range(4):
+            _rec(ledger, "block_write", "mw_native_block_write", i % 4 != 3, n_items=10 * i)
+        _rec(ledger, "block_write", "mw_block_place_blocks", True, n_items=5)
+        r1 = rl.suggest("block_write", n_items=20, bridge_online=True)
+        r2 = rl.suggest("block_write", n_items=30, bridge_online=True)
+        assert r1["method"] == "linear_context" and r2["method"] == "linear_context"
+        assert calls["n"] == 1  # 账本指纹未变 → 权重复用
+        _rec(ledger, "block_write", "mw_native_block_write", True, n_items=1)
+        r3 = rl.suggest("block_write", n_items=20, bridge_online=True)
+        assert r3["method"] == "linear_context"
+        assert calls["n"] == 2  # 指纹变化 → 重拟合
+    finally:
+        rl._FIT_WEIGHTS.clear()

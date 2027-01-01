@@ -26,6 +26,7 @@ from typing import Any
 import numpy as np
 
 from . import plans
+from . import plan_cache
 
 REPO = Path(__file__).resolve().parents[1]
 TRAIN_DIR = REPO / "runtime" / "training"
@@ -272,29 +273,42 @@ def compose_plan(task: dict, skeleton: list[dict]) -> list[dict]:
 
 
 def propose(task: dict) -> dict[str, Any]:
-    """学生提案：任务描述符 → 骨架 → 完整 Plan IR → validate + dry_run。"""
+    """学生提案：任务描述符 → 骨架 → 完整 Plan IR → validate + dry_run。
+
+    形状键快路径（EV-CACHE-1）：形状命中缓存 → 复用骨架重组（实测骨架一致
+    1.0 + 平移等价 1.0，语义精确），跳过网络前向；未命中走正常前向并回填缓存。
+    via 区分两种来源；缓存命中在级联路由中独立记账（record_feedback）。"""
     rt = get_runtime()
-    skeleton = rt.tokens_to_skeleton(rt.greedy_decode(task))
+    hit = plan_cache.get_skeleton(task)
+    if hit is not None:
+        skeleton, cache_info = hit
+        via = "cache_skeleton"
+    else:
+        skeleton = rt.tokens_to_skeleton(rt.greedy_decode(task))
+        plan_cache.put_skeleton(task, skeleton)
+        cache_info = None
+        via = "distilled_student"
     if not skeleton:
         raise ValueError("学生解码为空骨架（任务描述符超出训练分布？）")
     plan = compose_plan(task, skeleton)
     validated = plans.validate_ops(plan)      # 结构 loudly 验证
     cost = plans.dry_run(validated)           # 成本估算，绝不执行
     pid = plans.plan_id(validated)
-    _remember_proposal(pid, task, validated)
-    return {"proposal_id": pid, "via": "distilled_student", "task": task,
+    _remember_proposal(pid, task, validated, via)
+    return {"proposal_id": pid, "via": via, "cache": cache_info, "task": task,
             "plan": validated, "dry_run": cost,
             "router": _router_hint(task),
             "gate": "execution_requires_mw_plan_confirm"}
 
 
-def _remember_proposal(pid: str, task: dict, plan: list[dict]) -> None:
-    """提案登记（反馈回流时按 proposal_id 取回 task/plan/接受状态）。失败不阻塞提案。"""
+def _remember_proposal(pid: str, task: dict, plan: list[dict],
+                       via: str = "distilled_student") -> None:
+    """提案登记（反馈回流时按 proposal_id 取回 task/plan/via/接受状态）。失败不阻塞提案。"""
     try:
         PROPOSALS_PATH.parent.mkdir(parents=True, exist_ok=True)
         with PROPOSALS_PATH.open("a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": time.time(), "proposal_id": pid, "task": task,
-                                "plan": plan}, ensure_ascii=False) + "\n")
+                                "plan": plan, "via": via}, ensure_ascii=False) + "\n")
     except Exception:
         pass
 
@@ -410,9 +424,14 @@ def record_feedback(proposal_id: str, accepted: bool | None = None,
     agr = _agr_of(teacher_plan, proposal_id)
     t = CASCADE_TAU if tau is None else float(tau)
     arm, reward = _reward_of(accepted, agr, verified, t)
+    # 缓存命中独立记账（EV-CACHE-1）：跳过前向的提案奖励不污染学生/教师臂统计，
+    # 归入 ledger-only 臂 cache_hit（cascade_select 永不推荐，仅账本可观测）。
+    via = prop.get("via")
+    if via == "cache_skeleton":
+        arm = "cache_hit"
     _remember_feedback_state(proposal_id, task, accepted, teacher_plan)
     rec = {"ts": round(time.time(), 3), "proposal_id": proposal_id, "arm": arm,
-           "accepted": accepted, "agr": agr, "verified": verified,
+           "accepted": accepted, "agr": agr, "verified": verified, "via": via,
            "reward": round(reward, 4), "tau": t, "note": note}
     FEEDBACK_PATH.parent.mkdir(parents=True, exist_ok=True)
     with FEEDBACK_PATH.open("a", encoding="utf-8") as f:
@@ -484,4 +503,5 @@ def info() -> dict[str, Any]:
               rt.w_enc2, rt.b_enc2, rt.w_out, rt.b_out])),
             "val_exact_match": rt.meta.get("metrics", {}).get("val_exact_match"),
             "dec_tokens": len(rt.tok), "max_len": rt.max_len,
-            "npz": rt.meta.get("npz"), "feedback": stats()}
+            "npz": rt.meta.get("npz"), "feedback": stats(),
+            "plan_cache": plan_cache.stats()}

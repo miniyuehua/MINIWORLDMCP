@@ -470,6 +470,18 @@ def run_rebase(game_dir: Path, data_root: Path, sample_arg: str, apply: bool, up
         except Exception as e:  # 路由联动失败只记录，不影响重算主链
             cascade_decay_info = {"ok": False, "error": str(e)}
 
+    # EV-CACHE-1 联动：版本漂移 → 形状键计划缓存整表失效（骨架分布可能漂移；
+    # 保守但自愈——缓存一个会话内自然回填）。plan_cache.invalidate 纯 stdlib，
+    # system python 可安全执行；失败绝不阻塞重算。
+    plan_cache_info: dict = {"ok": False, "skipped": "verdict=no_module_change"}
+    if verdict != "no_module_change":
+        try:
+            sys.path.insert(0, str(REPO_ROOT))
+            from minworld_mcp import plan_cache as _pc
+            plan_cache_info = _pc.invalidate(reason=f"version_rebase verdict={verdict}")
+        except Exception as e:
+            plan_cache_info = {"ok": False, "error": str(e)}
+
     report = {
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "baseline_created_at": manifest.get("created_at"),
@@ -491,6 +503,7 @@ def run_rebase(game_dir: Path, data_root: Path, sample_arg: str, apply: bool, up
         "slots_kb": {"vetted_slots": slots_summary, "module": slot_kb.get("module")},
         "rebuild_mw_bridge_recommended": rebuild_bridge,
         "cascade_router_decay": cascade_decay_info,
+        "plan_cache_invalidate": plan_cache_info,
         "verdict": verdict,
         "next_actions": next_actions,
     }
@@ -528,6 +541,8 @@ def main():
     if r.get("cascade_router_decay", {}).get("ok"):
         d = r["cascade_router_decay"]
         print(f"cascade router decay: arms={d['decayed_arms']} alpha={d['alpha']}（漂移期探索预算已提升）")
+    if r.get("plan_cache_invalidate", {}).get("ok"):
+        print(f"plan cache invalidated: cleared={r['plan_cache_invalidate']['cleared']}（形状键缓存已整表失效，会话内自然回填）")
     print(f"ZipCrypto password: verified={r['zipcrypto']['verified']} value={r['zipcrypto'].get('recovered_password')!r} method={r['zipcrypto']['method']}")
     print(f"Lua bindings: reg={r['lua_bindings']['reg_func_range']} count={r['lua_bindings']['count_new']} removed={r['lua_bindings']['removed_count']} added={r['lua_bindings']['added_count']}")
     for k, v in r["anchors"].items():

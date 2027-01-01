@@ -181,6 +181,7 @@ def measure(stream: list[dict], trace_every: int = 0) -> dict[str, Any]:
     shape_seen: dict[str, dict] = {}
     n = exact_hits = shape_hits = 0
     skel_agree = shift_ok = 0
+    via_counts: dict[str, int] = {}
     by_type: dict[str, dict[str, int]] = {}
     trace: list[dict] = []
     t0 = time.perf_counter()
@@ -192,6 +193,7 @@ def measure(stream: list[dict], trace_every: int = 0) -> dict[str, Any]:
         n += 1
         res = plan_student.propose(task)
         plan = res["plan"]
+        via_counts[res.get("via", "?")] = via_counts.get(res.get("via", "?"), 0) + 1
         exact, shape = _keys(task)
         is_hit = exact in exact_seen
         bt["exact_hit"] += is_hit
@@ -224,6 +226,8 @@ def measure(stream: list[dict], trace_every: int = 0) -> dict[str, Any]:
         "skeleton_agreement_on_shape_hits": round(skel_agree / shape_hits, 4) if shape_hits else None,
         "shift_equivalence_on_shape_hits": round(shift_ok / shape_hits, 4) if shape_hits else None,
         "mean_propose_ms": round(wall_ms, 2),
+        "via": via_counts,
+        "cache_served_rate": round(via_counts.get("cache_skeleton", 0) / n, 4),
         "by_type": by_type,
         "hit_rate_trace": trace,
     }
@@ -247,7 +251,8 @@ def main() -> None:
               f"  形状键命中率 {r['shape_hit_rate']:.1%}")
         print(f"  形状命中可靠性: 骨架一致 {r['skeleton_agreement_on_shape_hits']}"
               f"  平移等价 {r['shift_equivalence_on_shape_hits']}")
-        print(f"  学生前向均值 {r['mean_propose_ms']}ms")
+        print(f"  学生前向均值 {r['mean_propose_ms']}ms  缓存实际服务率 {r['cache_served_rate']:.1%}"
+              f"  via 分布 {r['via']}")
         if deep:
             print("  -- 逐任务类型 --")
             for tt, d in sorted(r["by_type"].items(), key=lambda x: -x[1]["n"]):

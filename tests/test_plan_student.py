@@ -14,9 +14,19 @@ import pytest
 
 from minworld_mcp import plan_student as ps
 from minworld_mcp import plans
+from minworld_mcp import plan_cache as pc
 
 TRAIN_DIR = Path(__file__).resolve().parents[1] / "runtime" / "training"
 DS_PATH = TRAIN_DIR / "plans_dataset.jsonl"
+
+
+@pytest.fixture(autouse=True)
+def _isolate_plan_cache(tmp_path, monkeypatch):
+    """plan_cache 指向 tmp：磁盘持久缓存不得跨 pytest 运行污染 via 断言。"""
+    monkeypatch.setattr(pc, "CACHE_PATH", tmp_path / "plan_cache.json")
+    pc._reset()
+    yield
+    pc._reset()
 
 # scene_commit 的 name 是装饰性哈希，对比时剔除
 NORM = lambda ops: [{k: v for k, v in o.items()

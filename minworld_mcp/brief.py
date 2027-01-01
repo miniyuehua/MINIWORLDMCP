@@ -164,6 +164,12 @@ def _routing(window: int = 200) -> dict[str, Any]:
     except Exception:
         suggestions, ledger_stats = [], {"total_samples": 0, "intents": {}}
         cascade = {"error": "route_learner unavailable"}
+    # EV-CACHE-1：形状键计划缓存账本（命中率/失效事件自报，防缓存闲置或被遗忘）
+    try:
+        from . import plan_cache
+        plan_cache_stats = plan_cache.stats()
+    except Exception:
+        plan_cache_stats = {"error": "plan_cache unavailable"}
     return {
         "metrics": _ROUTE_METRICS,
         "recent_window": len(seq),
@@ -173,6 +179,7 @@ def _routing(window: int = 200) -> dict[str, Any]:
         "suggestions": suggestions,
         "experience": ledger_stats,
         "cascade": cascade,
+        "plan_cache": plan_cache_stats,
         "table": "docs/skills/README.md #路由表",
     }
 

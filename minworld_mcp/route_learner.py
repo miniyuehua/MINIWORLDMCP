@@ -183,6 +183,34 @@ def _sigmoid(z: float) -> float:
     return 1.0 / (1.0 + math.exp(-max(min(z, 30.0), -30.0)))
 
 
+# 拟合权重缓存（剖析发现：dry_run→suggest 热路径每次 propose 重跑 120 轮 SGD ~43ms，
+# 学生前向反而只有 ~25ms——缓存跳了前向却省不了墙钟。账本指纹（mtime_ns, size）
+# 为失效键：账本未变直接复用权重，变化即重拟合。键数有限（route×指纹），超限清空。）
+_FIT_WEIGHTS: dict[tuple, list[float]] = {}
+_FIT_WEIGHTS_MAX = 64
+
+
+def _ledger_fp() -> tuple | None:
+    try:
+        if LEDGER_PATH.exists():
+            st = LEDGER_PATH.stat()
+            return (st.st_mtime_ns, st.st_size)
+    except Exception:
+        pass
+    return None
+
+
+def _fit_logistic_cached(route: str, X: list[list[float]], y: list[float]) -> list[float]:
+    ck = (route, _ledger_fp())
+    w = _FIT_WEIGHTS.get(ck)
+    if w is None:
+        w = _fit_logistic(X, y)
+        if len(_FIT_WEIGHTS) >= _FIT_WEIGHTS_MAX:
+            _FIT_WEIGHTS.clear()
+        _FIT_WEIGHTS[ck] = w
+    return w
+
+
 def _linear_rank(intent: str, recs: list[dict[str, Any]],
                  n_items: int, bridge_online: bool | None) -> dict[str, Any] | None:
     """Per-route logistic P(success | features). Returns None if data degenerate."""
@@ -200,7 +228,7 @@ def _linear_rank(intent: str, recs: list[dict[str, Any]],
                            "success_rate": round(p_ext, 3), "score": round(p_ext, 4),
                            "extrapolated": True})
             continue
-        w = _fit_logistic(X, y)
+        w = _fit_logistic_cached(route, X, y)
         p = _sigmoid(sum(wj * xj for wj, xj in zip(w, xq)))
         lats = [r["latency_ms"] for r in rr if r.get("ok") and isinstance(r.get("latency_ms"), (int, float))]
         ranked.append({"route": route, "n": len(rr), "p_success": round(p, 3),
@@ -308,6 +336,9 @@ def stats() -> dict[str, Any]:
 # ============================================================================
 
 CASCADE_ARMS = ("student_first", "teacher_direct")
+# ledger-only 臂：cache_hit（EV-CACHE-1 形状键缓存命中的独立记账）。可回流奖励
+# 供账本观测，但 select 永不推荐（缓存是学生路径的透明优化，不是路由分叉）。
+CASCADE_LEDGER_ARMS = CASCADE_ARMS + ("cache_hit",)
 CASCADE_STATE_PATH = RUNTIME_DIR / "cascade_router.json"
 CASCADE_TAU_DEFAULT = 0.5   # reward: 有用教师调用 = (1-tau)/tau；tau 越大越少调教师
 CASCADE_ALPHA_DEFAULT = 0.10
@@ -374,7 +405,11 @@ class _CascadeLinUCB:
                 d = json.loads(CASCADE_STATE_PATH.read_text(encoding="utf-8"))
                 self.A = d.get("A", {})
                 self.b = d.get("b", {})
-                self.n = {a: int(d.get("n", {}).get(a, 0)) for a in CASCADE_ARMS}
+                n_in = d.get("n", {}) if isinstance(d.get("n"), dict) else {}
+                self.n = {a: int(n_in.get(a, 0)) for a in CASCADE_ARMS}
+                for a, v in n_in.items():   # ledger-only 臂（cache_hit）计数也保留
+                    if a not in self.n:
+                        self.n[a] = int(v)
                 self.tau = float(d.get("tau", CASCADE_TAU_DEFAULT))
                 self.alpha = float(d.get("alpha", CASCADE_ALPHA_DEFAULT))
                 lr = d.get("last_rebase")
@@ -410,7 +445,7 @@ class _CascadeLinUCB:
         （A/b 丢弃、n 清零），教师臂回到冷启动探索——与 cascade_decay 同一哲学。
         """
         d = len(x)
-        stale = [arm for arm in CASCADE_ARMS
+        stale = [arm for arm in CASCADE_LEDGER_ARMS
                  if (arm in self.A or self.n.get(arm, 0)) and not self._dims_ok(arm, d)]
         if stale:
             for arm in stale:
@@ -454,8 +489,10 @@ class _CascadeLinUCB:
         return out
 
     def update(self, arm: str, x: list[float], reward: float) -> None:
-        """A += xxᵀ, b += reward·x。reward=0 的不可观察样本只收缩 A 不动 b。"""
-        if arm not in CASCADE_ARMS:
+        """A += xxᵀ, b += reward·x。reward=0 的不可观察样本只收缩 A 不动 b。
+
+        ledger-only 臂（cache_hit）同样可回流记账，但 select 不迭代它。"""
+        if arm not in CASCADE_LEDGER_ARMS:
             return
         d = len(x)
         A = self.A.get(arm)
