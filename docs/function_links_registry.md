@@ -293,3 +293,17 @@
 | 残留 RU-SLOT85-UNLOADED-CHUNK | 未加载区块的 slot85 写语义（done/failed 含义与 4095 回读）待确认；MoE 基准(10000,20,10000) 的清理"验证"当时未严格回读 | ⚠️ open | 本节真机记录 |
 | D0 数据集 | tools/gen_plan_dataset.py：5 模板×60=300 样本（279 train/21 val），零自然语言（结构化任务描述符→封闭 op 词表）；avg 4.01 ops/plan | ✅ verified | runtime/training/plans_dataset.jsonl + vocab.json |
 | 蒸馏三铁律 | ①API 事实进注册表不进权重②数值由代码填槽不进网络③特异性靠封闭词表强制——学生只学组合 | ✅ 定案 | docs/skills/README.md Plan 引擎节 |
+
+### 6.12 2027-01-02 D1 蒸馏学生 plan 提案者（EV-STUDENT-D1）
+
+| 联系 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| `tools/train_plan_proposer.py` → `plan_student.npz` + `student_vocab.json` | seq2seq：MLP 编码器（任务描述符 32 维特征→h0）+ GRU 解码器（26 token 封闭词表：3 特殊 + 6 op + 7 参数键 + 10 id 字面量）；34.4 万参数；RTX 5060 训练 400 epoch 约 36s | ✅ verified（val_exact=1.000） | 训练日志（ep120 起收敛 1.000） |
+| `minworld_mcp/plan_student.py` numpy 前向 | 服务侧零 torch：emb 查表 + 手写 GRUCell（r/z/n 三门）+ 输出投影；懒加载 npz 进程内复用；贪心解码 ≤ max_len=56 | ✅ verified | tests/test_plan_student.py 10 用例 |
+| `plan_student.compose_plan` 组合引擎 | 网络产骨架（op+参数键+id 字面量），数值由确定性代码填槽：`_origin_adj`（壳体拓扑偏移）、`DIMS_OF`（int=字面量/str=参数键）、`VERIFY_RATE`（按任务类型）、verify 包围盒由前置 block_fill 聚合、pillar 按序 i*gap 偏移；未知 id/op loudly 拒绝 | ✅ verified（300/300 金标全中） | test_propose_full_dataset_exact_match |
+| `server.mw_plan_student` | mode=propose（提案绝不执行，gate=execution_requires_mw_plan_confirm）/ feedback（accepted 显式必填，回流 runtime/student_feedback.jsonl）/ stats / info；训练分布外任务 loudly 拒绝（STUDENT_COMPOSE_ERROR） | ✅ verified | MCP 44→45；真机 propose 18.7ms（首推含权重加载） |
+| 反馈闭环 | 云端确认结果 → record_feedback → 接受率账本（真指标）；被接受提案成为下一轮训练数据 | ✅ 真机首条：acceptance_rate=1.0 | runtime/student_feedback.jsonl |
+| 训练坑 ① | numpy 侧编码器末层是 Linear 无激活（对齐 torch Sequential(Linear,Tanh,Linear)），误加 tanh 导致前向发散 | ✅ 修复 | 逐步对拍（maxdiff 15→0） |
+| 训练坑 ② | MAX_LEN=44 截断 pillar_row count=8 金标（需 ~54 token），且"截断对截断"eval 假阳性 1.000；MAX_LEN→56 + 截断 loudly 告警 | ✅ 修复 | test_pillar_row_max_count_not_truncated 回归 |
+| 训练坑 ③ | greedy_decode 漏乘输出投影层，argmax 落在 256 维隐状态上触发 CUDA embedding 断言 | ✅ 修复 | CUDA_LAUNCH_BLOCKING 定位 |
+| 真机端到端 | 学生提案 wall 4×2@已加载区块 → mw_plan execute → 全量回读 8/8 匹配 blockid=410 → 清理回读 8/8 空；propose→执行→验证全程 4.7s | ✅ verified | proposal_id=da3f42dd0f91ca6f |

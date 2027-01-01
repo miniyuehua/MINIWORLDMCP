@@ -12,7 +12,7 @@
 - **已关闭义务**：`RC-O1`、`RC-O2`、`RC-O3`、`RC-O4`、`RC-O5`、`RC-O6`、`BOOT-O1`（全部 `closed`）。
 - **路线 C 阶段**：Stage 1–5 全部 verified（OBJ 通道纯 API 本地导入→加密→零上传注册→真实几何挂载→安全清理全闭环）。
 - **登录引导**：桥 v2.7.7 + session_bootstrap.py 冷启动到地图编辑态实测 45.5s，ui_timeouts=0。
-- **MCP 工具面**：88 -> 44 个工具（37 纯 API + 2 门控应急 UI 备选 + mw_brief 决策证据包 + 2 个 T3 门控深层原生逃生舱 + mw_toolset 运行时工具面管理），分层模型 docs/skills/README.md；轻任务 compact 档实测省 83% 描述 token；pytest 全绿。
+- **MCP 工具面**：88 -> 45 个工具（37 纯 API + 2 门控应急 UI 备选 + mw_brief 决策证据包 + 2 个 T3 门控深层原生逃生舱 + mw_toolset 运行时工具面管理 + mw_plan_student D1 蒸馏学生提案者），分层模型 docs/skills/README.md；轻任务 compact 档实测省 83% 描述 token；pytest 全绿。
 - **当前未决项（全部非阻塞主链）**：
   - OMOD 通道（assetType=1，根目录 body.omod，ModelImportExe .mesh 产物可能归属此通道）尚未打通 —— 可选扩展
   - .fbx 直接路线 C 未封装（当前先离线转 .obj 或 .glb，.glb 已内置支持） —— 可选扩展
@@ -22,7 +22,7 @@
 
 ---
 
-## 1. MCP 工具索引（共 44 个，全部走纯 API / 原生桥）
+## 1. MCP 工具索引（共 45 个，全部走纯 API / 原生桥）
 
 ### Lua 与原生桥核心
 
@@ -123,6 +123,12 @@
 |---|---|---|---|---|---|
 | `mw_plan` | T1 | `mw_plan(ops=None, mode='dry_run', confirm=False)` | 【Plan IR 执行引擎】声明式操作计划：mode=validate 封闭词表+参数校验 / dry_run 批量合并+后端调度+成本估算报告 / execute 幂等执行（写操作需 confirm=True，失败即停断点重放）；封闭词表由注册表强制，未知 op loudly 拒绝；API 事实进注册表（version_rebase 跟随更新），蒸馏学生网络只学组合 | 是 | `mw_plan(ops=[{"op": "block_fill", "origin": [10000, 20, 10000], "dims": [32, 1, 32], "blockid": 410}], mode="dry_run")` |
 
+### 蒸馏学生提案者（D1）
+
+| 工具 | 层级 | 精确签名 | 用途与说明 | 需 confirm | 调用示例 |
+|---|---|---|---|---|---|
+| `mw_plan_student` | T1 | `mw_plan_student(task_type='', params=None, mode='propose', accepted=None, proposal_id='', note='')` | 【plan 提案者】纯 numpy 小网络（约 34 万参数，训练侧 torch/CUDA tools/train_plan_proposer.py，服务侧零 torch）：mode=propose 结构化任务描述符（wall/platform/shell_box/pillar_row/cleanup_region 封闭词表 + params 数值槽，零自然语言）→ op 骨架 → 确定性组合引擎填槽 → validate+dry_run；mode=feedback 云端确认结果回流（接受率=真指标，被接受提案成为下一轮训练数据）；mode=stats/info。提案绝不执行——确认后交 mw_plan(execute, confirm=True) | 否 | `mw_plan_student(task_type="wall", params={"origin": [3, 7, 3], "axis": "x", "length": 8, "height": 3, "thickness": 1, "blockid": 410})` |
+
 ---
 
 ## 1.5 技能配方索引（类 Skill 架构；证据先行纪律见 docs/skills/README.md）
@@ -186,7 +192,7 @@
 | `docs/high_value_knowledge.md` | 是 | 高价值未公开资产册 | ZipCrypto 密码与格式、Lua↔C 关联、槽 85、未公开 API、FR2 编码、桥重编命令的置顶权威索引 |
 | `docs/function_links_registry.md` | 是 | 函数联系总表（强制登记） | 所有已逆向/实测函数联系的参数、栈位、RVA/行号与证据路径（先查表再逆向，禁止重复反汇编） |
 | `docs/capability_index.md` | 是 | 任务进度与工具索引（人读） | 本文件：由 tools/build_capability_index.py 生成，勿手改工具表 |
-| `runtime/capability_index.json` | 是 | 工具与资产索引（机器读） | 44 个工具精确签名与元数据（含层级标签）+ 技能索引 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取 |
+| `runtime/capability_index.json` | 是 | 工具与资产索引（机器读） | 45 个工具精确签名与元数据（含层级标签）+ 技能索引 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取 |
 | `docs/route_c_progress.md` | 是 | 任务进度主档 | 当前阶段状态、纯 API 标准序列、方法论与近期进展流水 |
 | `runtime/route_c_progress.json` | 是 | REA 机器进度台账 | Evidence（区分 static_disasm / runtime_observed）/ Obligations（RC-O1~O6 全 closed）/ Residual unknowns / key_mappings |
 | `docs/version_rebase_playbook.md` | 是 | 版本重算手册 | 版本更新后什么变什么不变、重算路线、手工字符串锚点法、槽/桥/opcode 重算与冒烟清单 |

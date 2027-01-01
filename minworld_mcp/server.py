@@ -19,7 +19,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from . import asset_registry, brief, deep_ops, input_helper, launcher, native_bridge, native_ops, plans, quick_ops, route_c_local, route_learner, session_cache, toolsets, ui_fallback, winops
+from . import asset_registry, brief, deep_ops, input_helper, launcher, native_bridge, native_ops, plan_student, plans, quick_ops, route_c_local, route_learner, session_cache, toolsets, ui_fallback, winops
 from .config import RUNTIME_DIR, get_config, update_config
 from .model_tools import candidate_model_strings
 
@@ -116,6 +116,9 @@ _NEXT_HINTS: dict[str, list[str]] = {
     "mw_plan": [
         "先 dry_run 看成本报告（批量合并/后端/RTT 数）再 execute；执行失败重放会从断点续跑",
         "学生网络（蒸馏）产出的 plan 草案必须过 validate+dry_run 再请求确认",
+    ],
+    "mw_plan_student": [
+        "轻量结构化建图任务优先用学生提案（毫秒级、零往返），确认后交 mw_plan(execute) 执行；反馈结果经 mode=feedback 回流",
     ],
     "mw_toolset": [
         "轻任务切 compact 档省 token，完成后切回 full；切换在下次 tools/list 对客户端可见",
@@ -613,6 +616,48 @@ def mw_plan(ops: list[dict[str, Any]] | None = None, mode: str = "dry_run", conf
     except plans.PlanError as e:
         out = {"ok": False, "error": {"code": e.code, "message": e.message}}
     return _respond("mw_plan", out, is_error=not out.get("ok", False), started=started)
+
+
+@mcp.tool(annotations=RO)
+def mw_plan_student(task_type: str = "", params: dict[str, Any] | None = None,
+                    mode: str = "propose", accepted: bool | None = None,
+                    proposal_id: str = "", note: str = "") -> Any:
+    """【D1 蒸馏学生·plan 提案者】纯 numpy 小网络（约 34 万参数，微秒级前向）：结构化任务描述符 → op 骨架 → 确定性组合引擎填数值槽 → validate+dry_run。训练侧 torch/CUDA（tools/train_plan_proposer.py），服务侧不 import torch。
+
+    mode=propose（默认）：task_type∈{wall,platform,shell_box,pillar_row,cleanup_region}（封闭词表，训练分布外 loudly 拒绝）+ params（结构化数值槽，零自然语言）→ 返回完整 Plan IR 草案 + 成本估算。**提案绝不执行**——确认后把草案喂给 mw_plan(mode=execute, confirm=True)。
+    mode=feedback：云端确认结果回流（accepted=True/False + proposal_id），被接受提案进入 runtime/student_feedback.jsonl 成为下一轮训练数据——提案接受率是真指标。
+    mode=stats：接受率账本统计。mode=info：权重元信息。三铁律（API 事实不进权重/数值由代码填槽/封闭词表强制）见 plan_student.py docstring。"""
+    started = time.monotonic()
+    act = (mode or "propose").strip().lower()
+    try:
+        if act == "propose":
+            task = {"task": (task_type or "").strip(),
+                    "params": dict(params or {})}
+            out = plan_student.propose(task)
+        elif act == "feedback":
+            if not proposal_id:
+                out = {"ok": False, "error": {"code": "PROPOSAL_ID_REQUIRED",
+                                              "message": "feedback 需要提供 propose 返回的 proposal_id"}}
+            elif accepted is None:
+                out = {"ok": False, "error": {"code": "ACCEPTED_REQUIRED",
+                                              "message": "feedback 需要显式 accepted=True/False（云端确认结果）"}}
+            else:
+                out = {"ok": True, **plan_student.record_feedback(proposal_id, accepted, note)}
+        elif act == "stats":
+            out = {"ok": True, **plan_student.stats()}
+        elif act == "info":
+            out = {"ok": True, **plan_student.info()}
+        else:
+            out = {"ok": False, "error": {"code": "MODE_UNKNOWN",
+                                          "message": f"mode='{act}' 不支持，可选 propose/feedback/stats/info"}}
+    except FileNotFoundError as e:
+        out = {"ok": False, "error": {"code": "STUDENT_NOT_TRAINED", "message": str(e)}}
+    except ValueError as e:
+        out = {"ok": False, "error": {"code": "STUDENT_COMPOSE_ERROR", "message": str(e)},
+               "hint": "任务描述符可能超出训练分布（封闭词表强制）；扩数据集后重跑 tools/train_plan_proposer.py"}
+    except plans.PlanError as e:
+        out = {"ok": False, "error": {"code": e.code, "message": e.message}}
+    return _respond("mw_plan_student", out, is_error=not out.get("ok", False), started=started)
 
 
 @mcp.tool(annotations=IDEM)

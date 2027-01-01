@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 01:15:36 — D1 蒸馏学生 plan 提案者落地（torch 训练 → npz → numpy 服务层 → MCP 接入）
+
+seq2seq 学生（MLP 编码器+GRU 解码器，34.4 万参数，26 token 封闭词表）在 RTX 5060 训练 400ep 约 36s，val 精确匹配 1.000；服务层 minworld_mcp/plan_student.py 纯 numpy 前向（零 torch）+确定性组合引擎（骨架填槽：壳体拓扑/包围盒/pillar 按序偏移），全量 300 样本提案与金标逐字段一致；mw_plan_student 接入（44→45 工具），mode=propose/feedback/stats/info，提案绝不执行（gate=execution_requires_mw_plan_confirm），云端确认结果经 mode=feedback 回流 runtime/student_feedback.jsonl（接受率=真指标，真机首条 1.0）。真机端到端：propose 18.7ms → wall 4x2 执行 → 全量回读 8/8 匹配 → 清理 8/8 空，全程 4.7s。修复三坑：numpy 编码器末层误加 tanh、MAX_LEN=44 截断 pillar_row count=8（假阳性 eval）、greedy_decode 漏输出投影。152 passed 1 skipped；capability_index --check True。
+- 新增/更新证据 ID：`EV-STUDENT-D1`
+
+
 ### 2027-01-02 00:45:27 — Plan IR 执行引擎 + D0 蒸馏数据集（mw_plan 落地，llama.cpp/Vulkan 模式映射）
 
 mw_plan（mode=validate/dry_run/execute）：封闭词表 6 op 校验、block_fill 展开+相邻写块合并（≤20000/批）、route_learner 经验选后端、成本干跑（RTT 11.2ms 基准）、幂等重放断点续跑、写操作 confirm 门控。D0 数据集生成器（5 模板×60=300 样本零自然语言+vocab.json 学生词表）。蒸馏三铁律定案：API 事实进注册表不进权重/数值代码填槽/特异性靠封闭词表。真机发现并修复：slot85 写 ok 判定必须看 done/failed 计数（verify_blocks 首次抓出远端坐标 failed=1+回读4095 的历史盲区——已加载区块端到端全绿）。

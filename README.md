@@ -2,7 +2,7 @@
 
 面向智能体自动建图、模型导入与场景控制的标准 **Model Context Protocol（MCP）** 服务端（支持 `stdio` 与 `streamable-http`），可直接接入 WorkBuddy、Claude Desktop、Cursor 等 MCP 客户端。
 
-当前版本 **0.8.0**，原生桥 **`mw_bridge.dll` v2.7.7**（进程内注入，监听 `127.0.0.1:7801` + 隔离会话助手库 `native_stdlib.lua` 1.4.1），默认暴露 **43 个分层工具：37 个纯 API 主链 + 2 个门控应急 FGUI 备选（T2）+ `mw_brief` 决策证据包（T0）+ 2 个 T3 深层原生逃生舱 + `mw_toolset` 运行时工具面管理（b 路线：轻任务 compact 档省 83% 描述 token）**（分层模型与证据先行纪律见 `docs/skills/README.md`）。
+当前版本 **0.8.0**，原生桥 **`mw_bridge.dll` v2.7.7**（进程内注入，监听 `127.0.0.1:7801` + 隔离会话助手库 `native_stdlib.lua` 1.4.1），默认暴露 **45 个分层工具：37 个纯 API 主链 + 2 个门控应急 FGUI 备选（T2）+ `mw_brief` 决策证据包（T0）+ 2 个 T3 深层原生逃生舱 + `mw_toolset` 运行时工具面管理（b 路线：轻任务 compact 档省 83% 描述 token）+ `mw_plan` Plan IR 执行引擎 + `mw_plan_student` D1 蒸馏学生提案者（纯 numpy，毫秒级 plan 草案）**（分层模型与证据先行纪律见 `docs/skills/README.md`）。
 
 > **架构与能力纪律（2027-01-01 收敛）**：
 > - **单一主通道**：只走 **7801 原生桥**在游戏主 LuaJIT 状态同步执行 Lua 并回读结构化结果，或走带准入护栏的 C++ 原生端点（如槽 85 批量写块）。

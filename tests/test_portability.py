@@ -150,7 +150,7 @@ def test_package_runs_from_foreign_cwd_with_isolated_runtime(tmp_path):
     data = json.loads(out.stdout.strip().splitlines()[-1])
     assert Path(data["runtime"]) == (tmp_path / "isolated_runtime").resolve()
     assert data["stdlib_ok"] and data["dll_ok"]
-    assert data["tools"] == 44 and data["has_bridge_tool"] is False
+    assert data["tools"] == 45 and data["has_bridge_tool"] is False
 
 
 def test_module_entrypoint_and_console_script_declared():
@@ -216,4 +216,4 @@ def test_wheel_tag_and_clean_install_outside_repo(tmp_path):
     assert out.returncode == 0, out.stderr
     data = json.loads(out.stdout.strip().splitlines()[-1])
     assert Path(data["pkg"]).resolve().is_relative_to(target.resolve())
-    assert data["dll_in_target"] is True and data["ver"] == "1.4.1" and data["tools"] == 44
+    assert data["dll_in_target"] is True and data["ver"] == "1.4.1" and data["tools"] == 45

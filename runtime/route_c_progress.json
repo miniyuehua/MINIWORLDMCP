@@ -3,7 +3,7 @@
   "project": "MINIWORLDMCP Route C (offline model import -> local .uasset -> local registration -> local mesh load, zero UI / zero cloud upload)",
   "rea_reference": "https://github.com/morluto/rea (evidence_format:2 concepts, residual unknowns, reconstruction obligation ledgers, guided workflow check-first)",
   "created_at": "2027-01-01 19:16:06",
-  "updated_at": "2027-01-02 00:45:27",
+  "updated_at": "2027-01-02 01:15:36",
   "current_focus": "Architecture converged to 37 pure-API MCP tools + 2 gated emergency FGUI fallback tools (39 total) (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
   "subject_identities": {
     "libSandboxGame.dll": {
@@ -288,6 +288,24 @@
       ],
       "status": "pass",
       "recorded_at": "2027-01-02 00:45:27"
+    },
+    {
+      "evidence_id": "EV-STUDENT-D1",
+      "kind": "runtime_observed",
+      "claim": "蒸馏学生端到端：任务描述符→numpy 前向→组合引擎→validate+dry_run→云端确认→mw_plan 执行→回读验证；300/300 金标全中；接受率账本回流闭环",
+      "verifier": "pytest 152 passed（test_plan_student 10 用例）; 真机 proposal_id=da3f42dd0f91ca6f 全绿（propose 18.7ms, 回读 8/8, 清理 8/8）",
+      "paths": [
+        "tools/train_plan_proposer.py",
+        "minworld_mcp/plan_student.py",
+        "minworld_mcp/server.py#mw_plan_student",
+        "runtime/training/plan_student.npz",
+        "runtime/training/student_vocab.json",
+        "runtime/student_feedback.jsonl",
+        "tests/test_plan_student.py",
+        "docs/function_links_registry.md#6.12"
+      ],
+      "status": "pass",
+      "recorded_at": "2027-01-02 01:15:36"
     }
   ],
   "obligations": [
@@ -478,7 +496,7 @@
     ],
     "host_model_restore_reverse_order": "cmp:SetCustomModel(true); cmp:SetModel(origModel); sleep(1.2); cmp:SetCustomModel(origCustom)",
     "methodology_and_compaction_recovery_protocol": "docs/route_c_progress.md 末尾「方法论与上下文压缩恢复/定期回看协议」（含 A 突破/工具落盘规则、B 定期回看节奏、C 路线 C 方法论速查、D 压缩恢复步骤）",
-    "mcp_tool_count": "44（+mw_plan）",
+    "mcp_tool_count": 45,
     "mcp_tool_surface_policy": "pure_api_only_37_tools_no_7800_no_fgui_no_unverified_slot",
     "mcp_tool_renames_current": {
       "mw_model_import_local_api": "mw_model_import",
@@ -523,7 +541,10 @@
     "route_learner": "runtime/routing_experience.jsonl；cold<3→static / 3-49→Beta bandit / ≥50→logistic context；递归上卷子→父 intent",
     "brief_routing": "suggestions（真实分叉 intent）+ experience（账本统计）",
     "plan_engine": "mw_plan(mode=validate|dry_run|execute)；封闭词表 6 op；幂等重放 plan_id=sha256[0:16]；后端调度=route_learner 经验",
-    "distill_d0": "tools/gen_plan_dataset.py → runtime/training/plans_dataset.jsonl(300 样本)+vocab.json；学生输入=结构化任务描述符、输出=op 词表序列、数值代码填槽"
+    "distill_d0": "tools/gen_plan_dataset.py → runtime/training/plans_dataset.jsonl(300 样本)+vocab.json；学生输入=结构化任务描述符、输出=op 词表序列、数值代码填槽",
+    "plan_student": "minworld_mcp/plan_student.py（numpy 前向+组合引擎+反馈账本）",
+    "train_student": "tools/train_plan_proposer.py（torch 训练→npz 导出；D1）",
+    "student_weights": "runtime/training/plan_student.npz + student_vocab.json（npz 不进 git LFS 外部？已随仓库）"
   },
   "reusable_assets_and_mappings_index": [
     {
@@ -717,6 +738,11 @@
       "time": "2027-01-02 00:45:27",
       "title": "Plan IR 执行引擎 + D0 蒸馏数据集（mw_plan 落地，llama.cpp/Vulkan 模式映射）",
       "summary": "mw_plan（mode=validate/dry_run/execute）：封闭词表 6 op 校验、block_fill 展开+相邻写块合并（≤20000/批）、route_learner 经验选后端、成本干跑（RTT 11.2ms 基准）、幂等重放断点续跑、写操作 confirm 门控。D0 数据集生成器（5 模板×60=300 样本零自然语言+vocab.json 学生词表）。蒸馏三铁律定案：API 事实进注册表不进权重/数值代码填槽/特异性靠封闭词表。真机发现并修复：slot85 写 ok 判定必须看 done/failed 计数（verify_blocks 首次抓出远端坐标 failed=1+回读4095 的历史盲区——已加载区块端到端全绿）。"
+    },
+    {
+      "time": "2027-01-02 01:15:36",
+      "title": "D1 蒸馏学生 plan 提案者落地（torch 训练 → npz → numpy 服务层 → MCP 接入）",
+      "summary": "seq2seq 学生（MLP 编码器+GRU 解码器，34.4 万参数，26 token 封闭词表）在 RTX 5060 训练 400ep 约 36s，val 精确匹配 1.000；服务层 minworld_mcp/plan_student.py 纯 numpy 前向（零 torch）+确定性组合引擎（骨架填槽：壳体拓扑/包围盒/pillar 按序偏移），全量 300 样本提案与金标逐字段一致；mw_plan_student 接入（44→45 工具），mode=propose/feedback/stats/info，提案绝不执行（gate=execution_requires_mw_plan_confirm），云端确认结果经 mode=feedback 回流 runtime/student_feedback.jsonl（接受率=真指标，真机首条 1.0）。真机端到端：propose 18.7ms → wall 4x2 执行 → 全量回读 8/8 匹配 → 清理 8/8 空，全程 4.7s。修复三坑：numpy 编码器末层误加 tanh、MAX_LEN=44 截断 pillar_row count=8（假阳性 eval）、greedy_decode 漏输出投影。152 passed 1 skipped；capability_index --check True。"
     }
   ],
   "safety_red_lines": [

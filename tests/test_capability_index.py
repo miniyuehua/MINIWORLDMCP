@@ -21,7 +21,7 @@ def test_capability_index_files_match_generator():
     assert (REPO / "docs" / "capability_index.md").read_text(encoding="utf-8") == md
     import json
     disk_json = json.loads((REPO / "runtime" / "capability_index.json").read_text(encoding="utf-8"))
-    assert disk_json == machine and machine["mcp_tool_count"] == 44
+    assert disk_json == machine and machine["mcp_tool_count"] == 45
 
 
 def test_capability_index_matches_live_server_tools():
@@ -30,7 +30,7 @@ def test_capability_index_matches_live_server_tools():
     import json
     data = json.loads((REPO / "runtime" / "capability_index.json").read_text(encoding="utf-8"))
     indexed = {t["name"] for t in data["mcp_tools"]}
-    assert live == indexed and len(live) == 44
+    assert live == indexed and len(live) == 45
 
 
 def test_version_rebase_pattern_search_handles_wildcards_and_shift():

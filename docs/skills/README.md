@@ -54,6 +54,18 @@
 **T3 存在的意义**：让 AI 知道深层能力存在（调试、逆向验证、未封装能力的临时通道），但绝不轻易使用——
 它不是 T1 的替代品。每次 T3 调用都带 `via="deep_native"` 标签与 `reason` 留痕，事后可审计。
 
+## D1 蒸馏学生：plan 提案者（2027-01-02）
+
+**分工**：训练侧 torch/CUDA（`tools/train_plan_proposer.py`，34.4 万参数 seq2seq，val 精确匹配 1.000）→ 导出 `plan_student.npz`；服务侧 `minworld_mcp/plan_student.py` 纯 numpy 前向（零 torch，微秒级）→ `mw_plan_student` 工具。
+
+**链路**：结构化任务描述符（封闭词表 5 任务类型 + params 数值槽，零自然语言）→ 学生产 op 骨架（26 token 词表）→ 确定性组合引擎填数值槽（`compose_plan`：壳体拓扑/包围盒/pillar 按序偏移）→ `validate_ops` + `dry_run` → **提案绝不执行**，云端确认后交 `mw_plan(execute, confirm=True)`。
+
+**门控与回流**：`mode=feedback` 把云端确认结果（accepted 显式必填）写 `runtime/student_feedback.jsonl`——**提案接受率是真指标**；被接受提案回流为下一轮训练数据。训练分布外任务 loudly 拒绝，绝不静默编造。
+
+**真机基准**：propose 18.7ms（首推含权重懒加载；稳态 ~4ms）vs 云端大模型生成 plan 的秒级往返；真机端到端 wall 4×2 执行 8/8 回读匹配、清理 8/8 空。
+
+**三铁律**（继承 D0）：①API 事实在 `plans.OP_SPECS` 注册表（version_rebase 跟随），不进权重 ②数值由代码填槽，网络只产骨架 ③封闭词表强制（未知 op/id loudly 拒绝），不靠权重记忆。
+
 ## 配方索引
 
 机器可读版：`index.json`（`mw_brief` 的 skills 节直接读取此文件）。
