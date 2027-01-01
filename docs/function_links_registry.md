@@ -318,3 +318,15 @@
 | cascade 接入点 | propose 响应带 router 建议；mw_brief.routing.cascade 报告；奖励回流 route_learner.cascade_update（故障不阻塞） | ✅ verified | brief.py/_routing；真机闭环 |
 | 真机 v2 闭环 | propose（router 冷启动 teacher_direct，scores 0.9149）→ platform 3×3 execute → verify 9/9 匹配 → 两阶段反馈 0→+1.0 → cascade samples student_first=5 → 清理 0 失配；全程 8.9s | ✅ verified | proposal_id=ac893089893a8981 |
 | 修复 | LinUCB update() 新建矩阵未写回 self.A（局部变量陷阱），A 恒空 → 冷启动兜底掩盖了学习失效；测试 test_cascade_student_wins_after_verified_successes 抓出 | ✅ 修复 | 本节 |
+
+### 6.14 2027-01-02 D2 ③④：replay buffer 缓冲触发重训 + 流族评测 Pareto（EV-REPLAY-EVAL-D2）
+
+| 联系 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| `minworld_mcp/replay.py` | replay buffer：`add(task, plan, source)`（source∈teacher_revision/student_verified，plan 必先过 validate_ops 封闭词表，坏数据 loudly 拒绝绝不污染训练）/ `stats` / `load` / `clear`（原子替换）；`RETRIGGER_N=20` 每满 N 条给 `retrain_hint`（离线重训命令，MCP 进程零 torch）；`MIX_OLD_NEW=0.5` 防遗忘回放比例 | ✅ verified | tests/test_replay.py 8 用例 |
+| `plan_student.record_feedback` replay 钩子 | 教师修订（accepted=False+teacher_plan+verified≠False）→ teacher_revision；学生提案验证通过（accepted+verified=True）→ student_verified；verified=None 不入 buffer（未经环境终审的数据不回流） | ✅ verified | test_record_feedback_*_flows_to_replay |
+| `tools/train_plan_proposer.py --replay [--replay-ratio]` | 重训时混合 runtime/training/replay_buffer.jsonl（replay 至多占 base 的 ratio 份，超限随机采样，种子 20270103）；npz 原子替换不变 | ✅ verified | 训练脚本 smoke |
+| `tools/eval_cascade_stream.py` | S1 均匀/S2 abrupt swap（version_rebase 类比）/S3 incremental（教师标注新模板类比）三流族；**驱动真实 cascade LinUCB + 真实奖励表**（route_learner.cascade_select/update + plan_student._reward_of），学生/教师概率模拟器（p_in=0.95/p_out=0.55）；扫 (α,τ) 网格输出 (teacher_call_rate, agreement, mean_reward) Pareto + always_student/always_teacher 锚点 → runtime/eval/cascade_pareto.json | ✅ verified | S2 n=120 实测 |
+| 评测关键发现 | ①S2 漂移流 α=0.3/τ=0.25：41% 教师调用率把 agreement 0.75→0.95；②小 α（0.05/0.1）塌缩回纯学生（agreement 停在 0.75）——漂移期需要足够探索预算，**version_rebase 事件应触发 α 提升/状态衰减**（留待接入）；③τ 只缩放奖励不影响探索红利（路由影响是间接的，select 不消费 τ），与论文 τ 直控路由的差异已记录 | ✅ observed | cascade_pareto.json |
+| 修复 | `_remember_feedback_state` 追加记录不含 plan 字段，`_load_proposal` 取最后一条时把提案 plan 冲掉 → replay 钩子拿到 None；修复为合并保留既有字段 | ✅ 修复 | test_record_feedback_verified_student_flows_to_replay |
+| 真机 v2 闭环 | propose → platform 3×3 execute → verify 0 失配 → 两阶段反馈 0→+1.0 → student_verified 入 buffer → 清理 0 失配 → 演示 buffer 清空（真实回流只来自日常云端确认） | ✅ verified | bridge 2.7.7 |

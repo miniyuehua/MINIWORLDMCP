@@ -80,6 +80,12 @@
 
 **真机闭环**：propose（router 冷启动 teacher_direct）→ platform 3×3 execute → 回读 9/9 → 两阶段反馈 0→+1.0 → cascade 收回流 → 清理 0 失配。
 
+## D2 ③④：replay buffer + 流族评测（2027-01-02）
+
+**③ 蒸馏 replay buffer（`minworld_mcp/replay.py`）**：有用的教师修订 / 真值验证通过的学生提案回流为训练金标（plan 必先过封闭词表 validate_ops，坏数据 loudly 拒绝）。`RETRIGGER_N=20` 每满 N 条给 `retrain_hint`（离线重训命令）；**MCP 进程零 torch**——重训 job 在训练 venv 跑 `tools/train_plan_proposer.py --replay`（replay:base ≤ 0.5 混合回放防遗忘，npz 原子替换 + 金标回归冒烟）。`verified=None` 的数据不经环境终审，绝不入 buffer。
+
+**④ 流族评测（`tools/eval_cascade_stream.py`）**：S1 均匀 / S2 abrupt swap（版本更新类比）/ S3 incremental（新模板逐步引入类比）；驱动**真实** cascade LinUCB 与奖励表，学生/教师用概率模拟器；扫 (α, τ) 输出 (teacher_call_rate, agreement) Pareto → `runtime/eval/cascade_pareto.json`。已观测：S2 中 α=0.3 以 41% 教师调用率把 agreement 0.75→0.95；小 α 塌缩回纯学生——**version_rebase 事件应触发 α 提升/路由状态衰减**（待接入）。
+
 ## 配方索引
 
 机器可读版：`index.json`（`mw_brief` 的 skills 节直接读取此文件）。

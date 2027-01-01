@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 01:53:31 — D2 ③④落地：replay buffer 缓冲触发重训 + 流族评测 Pareto（EV-REPLAY-EVAL-D2）
+
+③minworld_mcp/replay.py：教师修订/验证通过的学生提案回流训练金标（封闭词表 loudly 拒绝坏数据），RETRIGGER_N=20 缓冲触发 retrain_hint（离线重训，MCP 零 torch），train_plan_proposer --replay 按 replay:base<=0.5 混合回放防遗忘；verified=None 不经环境终审绝不入 buffer。④tools/eval_cascade_stream.py：S1/S2/S3 三流族驱动真实 cascade LinUCB+奖励表，扫 (alpha,tau) 输出 (teacher_call_rate, agreement) Pareto 到 runtime/eval/cascade_pareto.json。关键观测：S2 漂移流 alpha=0.3/tau=0.25 以 41% 教师调用率把 agreement 0.75->0.95；小 alpha 塌缩回纯学生——version_rebase 事件应触发 alpha 提升/路由状态衰减（留待接入）；tau 只缩放奖励不进 select 探索红利（与论文 tau 直控路由的差异已记录）。修复 _remember_feedback_state 覆盖丢失 plan 字段（replay 钩子拿 None）。真机闭环：propose->platform 3x3 execute->verify 0 失配->反馈 0->+1.0->student_verified 入 buffer。175 passed 1 skipped（+8 用例）；capability_index --check True。
+- 新增/更新证据 ID：`EV-REPLAY-EVAL-D2`
+
+
 ### 2027-01-02 01:43:18 — D2 修订版落地：级联路由 LinUCB（探索加权修正）+ 反馈 schema v2（方法论 arXiv:2612.45373）
 
 按论文 Hua & Artzi (Cornell) adaptive cascade 方法论完成两条改进：①route_learner 新增两臂 LinUCB 决策层（student_first/teacher_direct），7 维任务特征，纯 python 逆矩阵，状态持久化 cascade_router.json；移植探索加权修正——红利只给可观察奖励的 teacher_direct 臂（学生臂恒 0），冷启动教师臂 bonus=α 天然先探索教师；propose 响应带 router 建议，mw_brief.routing.cascade 报告。②plan_student 反馈 schema v2：两阶段（决策 accepted+teacher_plan → 验证 verified 二次调用，提案登记自动合并）；奖励表对齐论文并做真值增强（student_first verified ±1，论文此臂恒 0——我们独有的 verify_blocks 环境终审）；agr=plan 哈希精确比对（优于论文 NL 比对）；τ 旋钮默认 0.5；奖励实时喂 cascade LinUCB，故障不阻塞业务。修复 LinUCB update() 矩阵未写回 self.A 的局部变量陷阱（学生获胜测试抓出）。真机闭环：propose(router 冷启动 teacher_direct) → platform 3x3 execute → 回读 9/9 → 两阶段反馈 0→+1.0 → cascade 收回流 → 清理 0 失配，全程 8.9s。167 passed 1 skipped（新增 15 用例）；capability_index --check True。

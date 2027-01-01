@@ -259,20 +259,20 @@ def propose(task: dict) -> dict[str, Any]:
     validated = plans.validate_ops(plan)      # 结构 loudly 验证
     cost = plans.dry_run(validated)           # 成本估算，绝不执行
     pid = plans.plan_id(validated)
-    _remember_proposal(pid, task)
+    _remember_proposal(pid, task, validated)
     return {"proposal_id": pid, "via": "distilled_student", "task": task,
             "plan": validated, "dry_run": cost,
             "router": _router_hint(task),
             "gate": "execution_requires_mw_plan_confirm"}
 
 
-def _remember_proposal(pid: str, task: dict) -> None:
-    """提案登记（反馈回流时按 proposal_id 取回 task/接受状态）。失败不阻塞提案。"""
+def _remember_proposal(pid: str, task: dict, plan: list[dict]) -> None:
+    """提案登记（反馈回流时按 proposal_id 取回 task/plan/接受状态）。失败不阻塞提案。"""
     try:
         PROPOSALS_PATH.parent.mkdir(parents=True, exist_ok=True)
         with PROPOSALS_PATH.open("a", encoding="utf-8") as f:
-            f.write(json.dumps({"ts": time.time(), "proposal_id": pid, "task": task},
-                               ensure_ascii=False) + "\n")
+            f.write(json.dumps({"ts": time.time(), "proposal_id": pid, "task": task,
+                                "plan": plan}, ensure_ascii=False) + "\n")
     except Exception:
         pass
 
@@ -298,13 +298,17 @@ def _load_proposal(pid: str) -> dict[str, Any]:
 
 def _remember_feedback_state(pid: str, task: dict, accepted: Any,
                              teacher_plan: Any) -> None:
-    """把接受状态合并进提案登记（两阶段反馈：先决策后验证）。"""
+    """把接受状态合并进提案登记（两阶段反馈：先决策后验证）。
+
+    合并而非覆盖：保留此前登记的 plan 等字段（replay 回流要取学生原 plan）。"""
     try:
+        prev = _load_proposal(pid)
+        merged = {k: v for k, v in prev.items() if k not in ("ts", "proposal_id")}
+        merged.update({"ts": time.time(), "proposal_id": pid, "task": task,
+                       "accepted": accepted, "teacher_plan": teacher_plan})
         PROPOSALS_PATH.parent.mkdir(parents=True, exist_ok=True)
         with PROPOSALS_PATH.open("a", encoding="utf-8") as f:
-            f.write(json.dumps({"ts": time.time(), "proposal_id": pid, "task": task,
-                                "accepted": accepted, "teacher_plan": teacher_plan},
-                               ensure_ascii=False) + "\n")
+            f.write(json.dumps(merged, ensure_ascii=False) + "\n")
     except Exception:
         pass
 
@@ -397,8 +401,18 @@ def record_feedback(proposal_id: str, accepted: bool | None = None,
         router = route_learner.cascade_update(arm, reward, task)
     except Exception as e:
         router = {"ok": False, "error": str(e)}  # 路由器故障绝不阻塞业务回流
+    # replay 回流（D2 ③）：有用的教师修订 / 真值验证通过的学生提案 → 训练 buffer
+    replay_ret = None
+    if accepted and verified is True and task:
+        student_plan = _load_proposal(proposal_id).get("plan")
+        if isinstance(student_plan, list) and student_plan:
+            from . import replay
+            replay_ret = replay.add(task, student_plan, source="student_verified")
+    elif not accepted and teacher_plan and verified is not False and task:
+        from . import replay
+        replay_ret = replay.add(task, teacher_plan, source="teacher_revision")
     return {"recorded": True, "reward": rec["reward"], "agr": agr, "arm": arm,
-            "verified": verified, "router": router, **stats()}
+            "verified": verified, "router": router, "replay": replay_ret, **stats()}
 
 
 def stats() -> dict[str, Any]:

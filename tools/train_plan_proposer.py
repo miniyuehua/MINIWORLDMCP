@@ -178,11 +178,40 @@ def tokens_to_plan_preview(ids: list[int]) -> list[dict]:
 # ---------------------------------------------------------------- 训练
 
 def main() -> None:
+    import argparse
+    ap = argparse.ArgumentParser(description="D1 蒸馏学生训练（--replay 混合回流样本）")
+    ap.add_argument("--replay", action="store_true",
+                    help="混合 runtime/training/replay_buffer.jsonl 回流样本（D2 ③ 缓冲触发重训）")
+    ap.add_argument("--replay-ratio", type=float, default=0.5,
+                    help="replay:base 混合比例上限（防遗忘回放，默认 0.5）")
+    args = ap.parse_args()
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     samples = [json.loads(l) for l in DS_PATH.read_text(encoding="utf-8").splitlines() if l.strip()]
     train = [s for s in samples if s["split"] == "train"]
     val = [s for s in samples if s["split"] == "val"]
-    print(f"device={device}  train={len(train)} val={len(val)}  tokens={len(DEC_TOKENS)}")
+    n_base = len(train)
+    if args.replay:
+        rp = TRAIN_DIR / "replay_buffer.jsonl"
+        replay_samples = []
+        if rp.exists():
+            for line in rp.read_text(encoding="utf-8").splitlines():
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec.get("task"), dict) and isinstance(rec.get("plan"), list):
+                    replay_samples.append({"task": rec["task"], "plan": rec["plan"],
+                                           "split": "train", "replay": True})
+        # 混合比例：replay 至多占 base 的 ratio 份（防遗忘回放；不足则全量并入）
+        cap = max(1, int(n_base * args.replay_ratio))
+        if len(replay_samples) > cap:
+            rng0 = np.random.default_rng(20270103)
+            pick = rng0.choice(len(replay_samples), size=cap, replace=False)
+            replay_samples = [replay_samples[i] for i in sorted(pick)]
+        train = train + replay_samples
+        print(f"replay: +{len(replay_samples)} (buffer cap={cap}, ratio={args.replay_ratio})")
+    print(f"device={device}  train={len(train)}(base={n_base}) val={len(val)}  tokens={len(DEC_TOKENS)}")
 
     model = Student().to(device)
     n_params = sum(p.numel() for p in model.parameters())

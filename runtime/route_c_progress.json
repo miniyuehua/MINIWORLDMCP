@@ -3,7 +3,7 @@
   "project": "MINIWORLDMCP Route C (offline model import -> local .uasset -> local registration -> local mesh load, zero UI / zero cloud upload)",
   "rea_reference": "https://github.com/morluto/rea (evidence_format:2 concepts, residual unknowns, reconstruction obligation ledgers, guided workflow check-first)",
   "created_at": "2027-01-01 19:16:06",
-  "updated_at": "2027-01-02 01:43:18",
+  "updated_at": "2027-01-02 01:53:31",
   "current_focus": "Architecture converged to 37 pure-API MCP tools + 2 gated emergency FGUI fallback tools (39 total) (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
   "subject_identities": {
     "libSandboxGame.dll": {
@@ -324,6 +324,23 @@
       ],
       "status": "pass",
       "recorded_at": "2027-01-02 01:43:18"
+    },
+    {
+      "evidence_id": "EV-REPLAY-EVAL-D2",
+      "kind": "runtime_observed",
+      "claim": "replay 回流闭环（教师修订/验证学生提案->buffer->--replay 重训）+ 三流族 Pareto 评测（真实路由代码+概率模拟器）",
+      "verifier": "pytest 175 passed（test_replay 8 用例）; 真机闭环全绿; S2 n=120 Pareto 实测",
+      "paths": [
+        "minworld_mcp/replay.py",
+        "minworld_mcp/plan_student.py#replay-hook",
+        "tools/train_plan_proposer.py#--replay",
+        "tools/eval_cascade_stream.py",
+        "runtime/eval/cascade_pareto.json",
+        "tests/test_replay.py",
+        "docs/function_links_registry.md#6.14"
+      ],
+      "status": "pass",
+      "recorded_at": "2027-01-02 01:53:31"
     }
   ],
   "obligations": [
@@ -564,7 +581,9 @@
     "train_student": "tools/train_plan_proposer.py（torch 训练→npz 导出；D1）",
     "student_weights": "runtime/training/plan_student.npz + student_vocab.json（npz 不进 git LFS 外部？已随仓库）",
     "cascade_router": "route_learner.cascade_*（LinUCB 两臂 + 探索加权修正，arXiv:2612.45373）",
-    "feedback_v2": "plan_student.record_feedback（两阶段：决策→验证；奖励表含真值增强）"
+    "feedback_v2": "plan_student.record_feedback（两阶段：决策→验证；奖励表含真值增强）",
+    "replay_buffer": "minworld_mcp/replay.py（RETIGGER_N=20 触发，MIX_OLD_NEW=0.5 防遗忘）",
+    "stream_eval": "tools/eval_cascade_stream.py（S1/S2/S3 Pareto；version_rebase 应触发 alpha 提升）"
   },
   "reusable_assets_and_mappings_index": [
     {
@@ -768,6 +787,11 @@
       "time": "2027-01-02 01:43:18",
       "title": "D2 修订版落地：级联路由 LinUCB（探索加权修正）+ 反馈 schema v2（方法论 arXiv:2612.45373）",
       "summary": "按论文 Hua & Artzi (Cornell) adaptive cascade 方法论完成两条改进：①route_learner 新增两臂 LinUCB 决策层（student_first/teacher_direct），7 维任务特征，纯 python 逆矩阵，状态持久化 cascade_router.json；移植探索加权修正——红利只给可观察奖励的 teacher_direct 臂（学生臂恒 0），冷启动教师臂 bonus=α 天然先探索教师；propose 响应带 router 建议，mw_brief.routing.cascade 报告。②plan_student 反馈 schema v2：两阶段（决策 accepted+teacher_plan → 验证 verified 二次调用，提案登记自动合并）；奖励表对齐论文并做真值增强（student_first verified ±1，论文此臂恒 0——我们独有的 verify_blocks 环境终审）；agr=plan 哈希精确比对（优于论文 NL 比对）；τ 旋钮默认 0.5；奖励实时喂 cascade LinUCB，故障不阻塞业务。修复 LinUCB update() 矩阵未写回 self.A 的局部变量陷阱（学生获胜测试抓出）。真机闭环：propose(router 冷启动 teacher_direct) → platform 3x3 execute → 回读 9/9 → 两阶段反馈 0→+1.0 → cascade 收回流 → 清理 0 失配，全程 8.9s。167 passed 1 skipped（新增 15 用例）；capability_index --check True。"
+    },
+    {
+      "time": "2027-01-02 01:53:31",
+      "title": "D2 ③④落地：replay buffer 缓冲触发重训 + 流族评测 Pareto（EV-REPLAY-EVAL-D2）",
+      "summary": "③minworld_mcp/replay.py：教师修订/验证通过的学生提案回流训练金标（封闭词表 loudly 拒绝坏数据），RETRIGGER_N=20 缓冲触发 retrain_hint（离线重训，MCP 零 torch），train_plan_proposer --replay 按 replay:base<=0.5 混合回放防遗忘；verified=None 不经环境终审绝不入 buffer。④tools/eval_cascade_stream.py：S1/S2/S3 三流族驱动真实 cascade LinUCB+奖励表，扫 (alpha,tau) 输出 (teacher_call_rate, agreement) Pareto 到 runtime/eval/cascade_pareto.json。关键观测：S2 漂移流 alpha=0.3/tau=0.25 以 41% 教师调用率把 agreement 0.75->0.95；小 alpha 塌缩回纯学生——version_rebase 事件应触发 alpha 提升/路由状态衰减（留待接入）；tau 只缩放奖励不进 select 探索红利（与论文 tau 直控路由的差异已记录）。修复 _remember_feedback_state 覆盖丢失 plan 字段（replay 钩子拿 None）。真机闭环：propose->platform 3x3 execute->verify 0 失配->反馈 0->+1.0->student_verified 入 buffer。175 passed 1 skipped（+8 用例）；capability_index --check True。"
     }
   ],
   "safety_red_lines": [
