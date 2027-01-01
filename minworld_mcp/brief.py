@@ -35,6 +35,16 @@ _TIER_SUMMARY = {
     "upgrade_rule": "逐级升级 T0→T1→T2→T3；每次升级必须在 reason 中引用实际证据；禁止跨层盲调",
 }
 
+# 路由参考常数（2027-01-01 真机实测，桥 v2.7.7；详见 docs/skills/README.md 路由表）
+_ROUTE_METRICS = {
+    "http_roundtrip_ms": 11.2,
+    "cpp_batch_1000_blocks_ms": 31.2,
+    "cpp_single_block_ms": 10.4,
+    "batch_vs_single_speedup": "334x（决定变量是往返次数，不是执行层语言）",
+    "lua_exec_ns_per_op": 22,
+    "rule": "大批量高频写→C++批量；胶水/探索→Lua(session/batch 摊薄往返)；界面卡点→T2；未封装→T3",
+}
+
 
 def _section(fn: Callable[[], Any]) -> Any:
     try:
@@ -114,6 +124,47 @@ def _skills() -> dict[str, Any]:
     return {"count": 0, "skills": [], "note": "docs/skills/index.json 不存在"}
 
 
+def _routing(window: int = 200) -> dict[str, Any]:
+    """Route health self-check: recent tool usage distribution + collapse signals.
+
+    目的：防止路由机制建立后被闲置（注意力腐化）。让"没用起来"自己报警，
+    而不是靠提醒文字。反 MoE 塌缩：同一个专家被连续过载调用时显式警告。
+    """
+    counts: dict[str, int] = {}
+    seq: list[str] = []
+    if AUDIT_PATH.exists():
+        data = AUDIT_PATH.read_bytes()[-512 * 1024:].decode("utf-8", "replace")
+        for line in data.splitlines()[-window:]:
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            name = rec.get("tool")
+            if name:
+                counts[name] = counts.get(name, 0) + 1
+                seq.append(name)
+    # 塌缩信号 1：同工具最长连续 run
+    longest_run, cur = 0, 0
+    for i, n in enumerate(seq):
+        cur = cur + 1 if i and n == seq[i - 1] else 1
+        longest_run = max(longest_run, cur)
+    warnings: list[str] = []
+    if longest_run > 15:
+        hot = max(counts, key=counts.get) if counts else "?"
+        warnings.append(f"同一工具连续调用 {longest_run} 次（疑似 {hot}）：检查是否该批量/换通道")
+    lua_cnt = counts.get("mw_lua_exec", 0)
+    if lua_cnt >= 10 and counts.get("mw_native_batch", 0) == 0 and counts.get("mw_native_session", 0) == 0:
+        warnings.append(f"mw_lua_exec 调用 {lua_cnt} 次且无 batch/session：多步 Lua 应合并减少往返")
+    return {
+        "metrics": _ROUTE_METRICS,
+        "recent_window": len(seq),
+        "tool_distribution": dict(sorted(counts.items(), key=lambda kv: -kv[1])[:12]),
+        "longest_same_tool_run": longest_run,
+        "collapse_warnings": warnings,
+        "table": "docs/skills/README.md #路由表",
+    }
+
+
 def build_brief() -> dict[str, Any]:
     """Assemble the one-call evidence snapshot (all sections fault-tolerant)."""
     out: dict[str, Any] = {
@@ -123,6 +174,7 @@ def build_brief() -> dict[str, Any]:
         "route_c": _section(_route_c),
         "assets": _section(_assets),
         "audit": _section(_audit_tail),
+        "routing": _section(_routing),
         "skills": _section(_skills),
         "tiers": _TIER_SUMMARY,
         "next": ["先读 tiers 与 route_c.open_obligations；升级层级必须在 reason 里引用本快照字段作为证据"],

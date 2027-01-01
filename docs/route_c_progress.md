@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-01 23:52:45 — MoE/Strata 路由机制落地：三维路由表 + 实测基准 + brief.routing 自检
+
+三维判据（性能强度×危险度×版本抗性）取代强弱二元路由。真机基准：HTTP 往返 11.2ms；C++ 槽85 批量写 1000 块 31.2ms（31µs/格）；同能力单发 10.4ms/块（334×差距，全在往返）；LuaJIT 纯执行 22ns/op。路由表写入 docs/skills/README.md；brief.py 新增 routing 节（工具调用分布+塌缩信号：同工具 run>15、lua 无 batch），真机自检当场抓到探索期 24 次 lua_exec 无 batch 的退化信号。
+- 新增/更新证据 ID：`EV-ROUTING-BENCH`
+
+
 ### 2027-01-01 23:31:02 — b 路线落地：mw_toolset 运行时工具面管理（compact/build/debug/full）
 
 按任务强度动态增删暴露的 MCP 工具：首调快照全部 Tool 对象，apply 幂等全量赋值目标档；compact 档 18 工具+描述压缩，实测 full 7936→1419 描述字符（省 83%），切回 full 逐字还原。mw_toolset/mw_brief 任何档位常驻；未知档位零变更拒绝。已知边界：SDK 不发 list_changed 通知，客户端下次 tools/list 可见。MCP 工具 42→43。

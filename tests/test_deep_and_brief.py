@@ -117,3 +117,51 @@ def test_brief_skills_index_loaded():
     sk = out["skills"]
     if sk.get("count"):
         assert sk["skills"][0]["tier"] and sk["skills"][0]["path"].startswith("docs/skills/")
+
+
+# ---------------------------------------------------------------- routing self-check
+
+def test_routing_metrics_and_distribution(monkeypatch):
+    import json as _json
+    lines = "\n".join(
+        _json.dumps({"ts": 1, "tool": t, "ok": True})
+        for t in ["mw_lua_exec"] * 18 + ["mw_ping", "mw_brief"]
+    ) + "\n"
+    from pathlib import Path
+    import tempfile
+    tmp = Path(tempfile.mkdtemp()) / "audit.jsonl"
+    tmp.write_text(lines, encoding="utf-8")
+    monkeypatch.setattr(brief, "AUDIT_PATH", tmp)
+    r = brief._routing()
+    assert r["metrics"]["batch_vs_single_speedup"] == "334x（决定变量是往返次数，不是执行层语言）"
+    assert r["longest_same_tool_run"] == 18
+    assert r["collapse_warnings"] and "连续调用" in r["collapse_warnings"][0]
+    assert r["tool_distribution"]["mw_lua_exec"] == 18
+
+
+def test_routing_lua_without_batch_warning(monkeypatch):
+    import json as _json, tempfile
+    from pathlib import Path
+    lines = "\n".join(_json.dumps({"ts": 1, "tool": "mw_lua_exec", "ok": True}) for _ in range(12)) + "\n"
+    tmp = Path(tempfile.mkdtemp()) / "audit.jsonl"
+    tmp.write_text(lines, encoding="utf-8")
+    monkeypatch.setattr(brief, "AUDIT_PATH", tmp)
+    r = brief._routing()
+    assert any("无 batch/session" in w for w in r["collapse_warnings"])
+
+
+def test_routing_quiet_when_healthy(monkeypatch):
+    import json as _json, tempfile
+    from pathlib import Path
+    tools = ["mw_brief", "mw_ping", "mw_native_batch"] * 4
+    lines = "\n".join(_json.dumps({"ts": 1, "tool": t, "ok": True}) for t in tools) + "\n"
+    tmp = Path(tempfile.mkdtemp()) / "audit.jsonl"
+    tmp.write_text(lines, encoding="utf-8")
+    monkeypatch.setattr(brief, "AUDIT_PATH", tmp)
+    r = brief._routing()
+    assert r["collapse_warnings"] == [] and r["longest_same_tool_run"] == 1
+
+
+def test_brief_includes_routing_section():
+    out = brief.build_brief()
+    assert "routing" in out and out["routing"]["table"].endswith("#路由表")

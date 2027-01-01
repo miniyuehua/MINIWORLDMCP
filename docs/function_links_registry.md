@@ -266,3 +266,11 @@
 | `server.mw_toolset` → `toolsets.apply/current` → `FastMCP._tool_manager._tools` 直接增删 | 首调快照全部 Tool 对象（还原基准）；apply(profile) 幂等全量赋值目标档（compact 额外 `Tool.model_copy` 换压缩描述）；`mw_toolset`/`mw_brief` 永久保留；未知档位结构化拒绝且零变更 | ✅ verified | tests/test_toolsets.py 7 用例（含还原逐字一致） |
 | 档位语义 | full=43 全量；compact=18 轻任务（描述压缩）；build=compact∪16 建图扩展；debug=22 排错（T2/T3 保留，业务模型让位） | ✅ verified | 真机实测 full 7936 字符描述 → compact 1419 字符（省 83%），切回 full 还原一致 |
 | 已知边界 | 本 SDK 版本不发 notifications/tools/list_changed；客户端下次 tools/list 可见新暴露面 | 🔍 documented | toolsets.py 模块 docstring |
+
+### 6.9 2027-01-01 MoE/Strata 路由机制（EV-ROUTING-BENCH）
+
+| 联系 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| 真机基准：`nb.health`×50 / `nb.block_write(1000 items)` / `nb.block_write(1 item)`×100 / LuaJIT 1M table 循环 | 往返 11.2ms；批量 1000 块 31.2ms（31µs/格，桥内 21.6ms）；单发 10.4ms/块；Lua 22ns/op → 路由决定变量=往返次数 | ✅ 实测（EV-ROUTING-BENCH） | docs/skills/README.md#路由表 |
+| `brief._routing` ← `runtime/logs/audit.jsonl` 尾部 200 条 | 分布统计 + 塌缩信号（同工具 run>15、lua_exec≥10 无 batch/session）；真机当场抓到 24 次 lua_exec 无 batch 退化信号 | ✅ 实测 | tests/test_deep_and_brief.py routing 4 用例 |
+| `World.setBlockEx(World, x,y,z,id)` 显式 self | 返回 nil 且未写入（回读 4095 空）——Lua 侧参数语义未确认，禁止继续盲猜 | ⚠️ open → RU-LUA-SETBLOCK-EX | 真机试探记录 |
