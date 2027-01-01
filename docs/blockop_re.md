@@ -145,3 +145,62 @@ payload 疑似**序列化命令/字符串缓冲**（op+0x30/0x38 = ptr/len 结�
 - `runtime/blockop_vt1_map.json` / `blockop_vt2_map.json` / `blockop_op_vt_map.json` — 槽位→真实实现映射
 - `tools/thunk_map.py` — 混淆导入全链路解析（可复用于任意类）
 - `tools/blockop_disasm.py` — 带间接跳转解析的虚表反汇编
+
+## 9. 阶段 3 结果（buffer 路线评估 + 绕过 Lua 引擎入口打通）
+
+### 9.1 结论：buffer 路线降级，Lua 绑定路线升为主线
+
+运行时嗅探证明 L0 Lua 写入不走 BlockOperation/StreamBuffer；
+跟踪 PlaceBlock 的真实调用链后确认：**Lua 快路径本身就是引擎直写**，
+且绑定链全部可静态解析。BlockOperation/StreamBuffer 路线保留作引擎编辑器
+事件面（BlockOptPlace 通知）参考，不再是写入主目标。
+
+### 9.2 Lua → C 绑定链（完整解出）
+
+```
+Block.lua PlaceBlock(svc, blockid, x, y, z, face, color, worldId, btrigger)   [Lua 层校验/染色转换]
+  → setBlockEx(world_userdata, blockid, x, y, z, face)          [C 闭包 0x16bede0]
+    → 0x1bf5560(world_unwrapped, blockid, x, y, z, face)        [复合函数: 写入+Lua回调]
+      → World 虚表槽 128 ([+0x400]): world→state 转换
+      → **World 虚表槽 85 ([+0x2a8])**: 纯写入
+      → OnCreate/Block.Add Lua 回调触发（字符串拼接 OnUse→_OnCreate）
+```
+
+- 全部 2007 个 Lua↔C 注册对已从巨型注册函数 0x16c63a0-0x16d6e53 恢复（明文名→C函数）。
+  写入口候选：setBlockEx 0x16bede0 / setBlockAll A 0x16be4c0（内核=槽85）/
+  setBlockAir / destroyBlock(Ex) / replaceBlock / setBlockData 等。
+- 实参验证（debug hook 捕获）：PlaceBlock 传给 setBlockEx 的就是
+  (world_userdata, 605, 9, 60, 8, 0)，blockid 无需预转换（605 与 GetBlockID 同空间）。
+
+### 9.3 World 虚表槽 85 —— 纯写入原语（下一步直调目标）
+
+```
+bool World::slot85(WCoord* pos, int blockid, int state, int src)
+  - pos    = &{int32 x, int32 y, int32 z}（栈上三连 dword）
+  - blockid= 与 GetBlockID 同 id 空间（605 可直接用）
+  - state  = slot128(world, blockid) 的返回值（r9d）
+  - src    = 常量 3（来源枚举，脚本路径恒 3）
+  - 批量形态：循环内 slot85(world, &pos2, blockid, state|8, 3)（多格方块 stamping）
+```
+
+调用方式：/callv **槽模式**（name=World&slot=85），实例归属护栏自动生效，
+arg1 传坐标缓冲指针。所需 DLL 改动（v2.7.4 计划）：/callv 新增 `coord=X,Y,Z`
+参数，在桥线程栈上构造 WCoord 并把指针作为 arg1 —— 无需引入任意内存写。
+
+### 9.4 事故与教训（2027-01-01 崩溃 #2）
+
+- 直接 /callv 调 0x1bf5560（传 World 实例指针）→ ret al=1 但无副作用（幂等无害）；
+  传 Lua userdata 0x0205c44c20 → **游戏崩溃**。
+- 根因：0x1bf5560 是「写入+Lua 回调」复合函数，尾部触发 OnCreate/Block.Add
+  回调链，必须在 Lua VM 调用上下文内执行；桥 HTTP 线程直接调用缺 VM 上下文。
+- **规则**：凡静态分析发现"函数内引用 lua51 导入或拼 Lua 回调名"的函数，
+  禁止 /callv 直调，一律降级到其内部纯引擎函数（虚表槽模式）。
+- userdata 地址不可作为 arg1 传给引擎函数：tolua userdata 首_qword 是
+  World 指针（+0x00=0xe4458d50），引擎解包函数 0x2fa9e00 才做 unwrap。
+
+### 9.5 v2.7.3 已落地（commit b06c96b）
+
+- /callv 支持 arg4/arg5（MS x64 栈参数），5 参引擎函数可调。
+- 桥 DLL 重注入流程验证通过：launch_game(force=True) → helper 自动注入 →
+  FGUI ui_act 点登录（simulateClick 绕 UIPI）→ mw_open_map 无 UI 开图 →
+  方块读回 (8,60,8)=605 存档持久化成功。
