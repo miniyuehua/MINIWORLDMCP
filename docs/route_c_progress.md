@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 02:39:45 — EV-CACHE-1 缓存命中率实测：形状键 60.1% 混合命中，骨架一致+平移等价全 1.0
+
+tools/eval_cache_hitrate.py 三负载族回放（W1 村庄程序化建造 108 / W2 探索式 60 / W3 修复重做 30）驱动真实学生前向：精确键命中率 W1 7.4% / W2 0% / W3 60%（重试语义）；形状键（剥 origin）命中率 81.5% / 8.3% / 86.7%，三族加权 60.1%。全部形状命中上骨架一致 1.0 + 平移等价 1.0 → 同形状任务的网络骨架与 origin 无关，形状键缓存语义精确成立（可跳过前向，复用骨架重组，无需平移换算）。结论：精确键缓存只对重试场景有效；形状键缓存是主价值（程序化建造负载下约 6 成推理/教师调用可省）；落地形态 = plan_cache.py（内存热层 + runtime/plan_cache.jsonl 持久层）+ propose 形状键快路径，缓存命中在 LinUCB 独立记账，version_rebase verdict≠no_module_change 时失效。
+- 新增/更新证据 ID：
+
+
 ### 2027-01-02 02:16:29 — 语义面扩展 v2：8 类任务词表 + 级联维度漂移遗忘 + verify_blocks 形状化验证（EV-SEM-V2）
 
 学生词表 5->8 任务类型（+box_fill/tower/stair_row），token 26->29，数据集 480，重训 59.5s val_exact=1.000；480/480 numpy 前向与金标逐字段一致。级联特征 7->10 维 -> select 检测陈旧维度臂自动遗忘（vocab_drift 事件持久化，教师臂回探索）。重大修复：verify_blocks 形状化语义（allow_empty+expect_count）——旧实心语义把阶梯/柱阵 bbox 合法空格判成失配，真机 stair_row 写入全成功却收假 -1.0 奖励（污染级联训练信号）；修复后 occupied 精确校验，纠正性反馈 +1.0。rate 体积感知（<=512 全量精确，>512 抽样查异料）。另观测：幂等重放使完全相同的清理计划被跳过（差异化 op 绕过）。真机：tower + stair_row 端到端全绿，清理 0 失配。185 passed 1 skipped（+6 用例）。
