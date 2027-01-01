@@ -176,12 +176,13 @@ def _shift_equiv(plan_a: list[dict], plan_b: list[dict],
     return True
 
 
-def measure(stream: list[dict]) -> dict[str, Any]:
+def measure(stream: list[dict], trace_every: int = 0) -> dict[str, Any]:
     exact_seen: dict[str, dict] = {}
     shape_seen: dict[str, dict] = {}
     n = exact_hits = shape_hits = 0
     skel_agree = shift_ok = 0
     by_type: dict[str, dict[str, int]] = {}
+    trace: list[dict] = []
     t0 = time.perf_counter()
     for task in stream:
         ttype = task["task"]
@@ -210,6 +211,9 @@ def measure(stream: list[dict]) -> dict[str, Any]:
                 bt["shift_ok"] += 1
         else:
             shape_seen[shape] = {"task": task, "plan": plan}
+        if trace_every and n % trace_every == 0:
+            trace.append({"at_task": n, "exact_hit_rate": round(exact_hits / n, 4),
+                          "shape_hit_rate": round(shape_hits / n, 4)})
     wall_ms = (time.perf_counter() - t0) * 1000 / max(n, 1)
     return {
         "n_tasks": n,
@@ -221,17 +225,22 @@ def measure(stream: list[dict]) -> dict[str, Any]:
         "shift_equivalence_on_shape_hits": round(shift_ok / shape_hits, 4) if shape_hits else None,
         "mean_propose_ms": round(wall_ms, 2),
         "by_type": by_type,
+        "hit_rate_trace": trace,
     }
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="缓存命中率实测（EV-CACHE-1）")
     ap.add_argument("--seed", type=int, default=20270102)
+    ap.add_argument("--workload", choices=["all", *WORKLOADS], default="all",
+                    help="单负载族深跑（输出逐类型明细+累计命中曲线）")
     args = ap.parse_args()
     rng = random.Random(args.seed)
     report: dict[str, Any] = {"seed": args.seed, "workloads": {}}
-    for name, gen in WORKLOADS.items():
-        r = measure(gen(random.Random(args.seed)))
+    selected = WORKLOADS if args.workload == "all" else {args.workload: WORKLOADS[args.workload]}
+    for name, gen in selected.items():
+        deep = args.workload != "all"
+        r = measure(gen(random.Random(args.seed)), trace_every=11 if deep else 0)
         report["workloads"][name] = r
         print(f"\n== {name} ==")
         print(f"  任务数 {r['n_tasks']}  精确键命中率 {r['exact_hit_rate']:.1%}"
@@ -239,18 +248,29 @@ def main() -> None:
         print(f"  形状命中可靠性: 骨架一致 {r['skeleton_agreement_on_shape_hits']}"
               f"  平移等价 {r['shift_equivalence_on_shape_hits']}")
         print(f"  学生前向均值 {r['mean_propose_ms']}ms")
-    # 汇总上限估计：三层缓存的推理跳过率
-    w1 = report["workloads"]["W1_village_build"]
-    w2 = report["workloads"]["W2_exploration"]
-    w3 = report["workloads"]["W3_maintenance"]
-    tot = sum(w["n_tasks"] for w in report["workloads"].values())
-    blended_shape = sum(w["shape_hit_rate"] * w["n_tasks"] for w in report["workloads"].values()) / tot
-    report["summary"] = {
-        "blended_shape_hit_rate": round(blended_shape, 4),
-        "note": ("blended = 三负载族按任务数加权；形状命中可靠性=1 时，"
-                 "形状键缓存可跳过学生网络前向与教师调用（真值计划回流后）"),
-    }
-    print(f"\n== 汇总 ==\n  三族加权形状命中率: {blended_shape:.1%}  (总任务 {tot})")
+        if deep:
+            print("  -- 逐任务类型 --")
+            for tt, d in sorted(r["by_type"].items(), key=lambda x: -x[1]["n"]):
+                print(f"    {tt:14s} n={d['n']:3d}  形状命中 {d['shape_hit']:3d}"
+                      f" ({d['shape_hit'] / d['n']:.0%})  骨架一致 {d['skel_agree']}"
+                      f"  平移等价 {d['shift_ok']}")
+            print("  -- 累计形状命中率曲线（预热效应） --")
+            for p in r["hit_rate_trace"]:
+                print(f"    任务 {p['at_task']:3d}: 形状 {p['shape_hit_rate']:.1%}"
+                      f"  精确 {p['exact_hit_rate']:.1%}")
+    # 汇总上限估计：三层缓存的推理跳过率（仅全量模式）
+    if args.workload == "all":
+        w1 = report["workloads"]["W1_village_build"]
+        w2 = report["workloads"]["W2_exploration"]
+        w3 = report["workloads"]["W3_maintenance"]
+        tot = sum(w["n_tasks"] for w in report["workloads"].values())
+        blended_shape = sum(w["shape_hit_rate"] * w["n_tasks"] for w in report["workloads"].values()) / tot
+        report["summary"] = {
+            "blended_shape_hit_rate": round(blended_shape, 4),
+            "note": ("blended = 三负载族按任务数加权；形状命中可靠性=1 时，"
+                     "形状键缓存可跳过学生网络前向与教师调用（真值计划回流后）"),
+        }
+        print(f"\n== 汇总 ==\n  三族加权形状命中率: {blended_shape:.1%}  (总任务 {tot})")
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(report, ensure_ascii=False, indent=2),
                         encoding="utf-8")
