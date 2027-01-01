@@ -193,8 +193,11 @@ class _FakeBridge(BaseHTTPRequestHandler):
             elif int(obj, 16) == 0xDEAD:
                 self._send(200, {"ok": False, "error": "obj_not_readable", "obj": obj})
             else:
-                self._send(200, {"ok": True, "version": "2.7.1", "obj": obj, "func": func,
-                                 "ret": hex(int(obj, 16) + 0x10), "elapsed_us": 0.42})
+                self._send(200, {"ok": True, "version": "2.7.3", "obj": obj, "func": func,
+                                 "ret": hex(int(obj, 16) + 0x10), "elapsed_us": 0.42,
+                                 "args": [q.get("arg1", ["0"])[0], q.get("arg2", ["0"])[0],
+                                          q.get("arg3", ["0"])[0], q.get("arg4", ["0"])[0],
+                                          q.get("arg5", ["0"])[0]]})
         else:
             self._send(404, {"ok": False, "error": "not found"})
 
@@ -1033,3 +1036,23 @@ def test_callv_slot_mode(fake_bridge):
     # wrong instance -> not_instance guard
     w = nb.callv_slot("0x1f2a3b41", "MainWorldProxy", 25)
     assert w["ok"] is False and w["error"] == "not_instance"
+
+
+def test_callv_stack_args_forwarded(fake_bridge):
+    """v2.7.3: arg4/arg5 reach the bridge query (stack params for 5-arg engine fns)."""
+    import json as _json
+    r = nb.callv("0x1f2a3b40", "0x1801b06dd0", 1, 2, 3, 4, 5)
+    assert r["ok"] and r["version"] == "2.7.3"
+    assert r["args"] == ["1", "2", "3", "4", "5"]
+    r2 = nb.callv_slot("0x1f2a3b40", "MainWorldProxy", 25, 7, 8, 9, 10, 11)
+    assert r2["ok"]
+
+
+def test_callv_stack_args_forwarded(fake_bridge):
+    """v2.7.3: arg4/arg5 reach the bridge query (stack params for 5-arg engine fns)."""
+    import json as _json
+    r = nb.callv("0x1f2a3b40", "0x1801b06dd0", 1, 2, 3, 4, 5)
+    assert r["ok"] and r["version"] == "2.7.3"
+    assert r["args"] == ["1", "2", "3", "4", "5"]
+    r2 = nb.callv_slot("0x1f2a3b40", "MainWorldProxy", 25, 7, 8, 9, 10, 11)
+    assert r2["ok"]

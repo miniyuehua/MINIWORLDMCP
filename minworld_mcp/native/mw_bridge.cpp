@@ -148,7 +148,7 @@ static fn_lua_rawset p_lua_rawset = nullptr;
 static fn_lua_settable p_lua_settable = nullptr;
 static fn_lua_rawgeti p_lua_rawgeti = nullptr;
 
-static const char* BRIDGE_VERSION = "2.7.2";
+static const char* BRIDGE_VERSION = "2.7.3";
 
 static HMODULE g_self = nullptr;
 static std::atomic<lua_State*> g_L{nullptr};
@@ -2463,8 +2463,11 @@ static std::string probe_json(const std::string& addr_str, int read_bytes) {
 }
 
 // Shared tail for /callv: module guard, obj readability check, MS x64 call, JSON.
+// v2.7.3: x4/x5 are passed as STACK args (5th/6th params) — needed by engine
+// write entries like 0x1bf5560(world, blockid, x, y, z, face).
 static std::string callv_exec_json(unsigned long long obj, unsigned long long func,
-                                   unsigned long long x1, unsigned long long x2, unsigned long long x3) {
+                                   unsigned long long x1, unsigned long long x2, unsigned long long x3,
+                                   unsigned long long x4, unsigned long long x5) {
     HMODULE hm = obj_find_sandbox_module();
     if (!hm)
         return std::string("{\"ok\":false,\"error\":\"module_not_loaded\",\"version\":\"") + BRIDGE_VERSION + "\"}";
@@ -2485,11 +2488,12 @@ static std::string callv_exec_json(unsigned long long obj, unsigned long long fu
         return std::string("{\"ok\":false,\"error\":\"obj_not_readable\",\"obj\":\"0x") +
                [](unsigned long long v){ char b[32]; snprintf(b, sizeof(b), "%llx", v); return std::string(b); }(obj) +
                "\",\"version\":\"" + BRIDGE_VERSION + "\"}";
-    using fn3 = unsigned long long (*)(void*, unsigned long long, unsigned long long, unsigned long long);
+    using fn5 = unsigned long long (*)(void*, unsigned long long, unsigned long long,
+                                       unsigned long long, unsigned long long, unsigned long long);
     LARGE_INTEGER c0, c1;
     QueryPerformanceCounter(&c0);
     unsigned long long ret;
-    ret = ((fn3)(uintptr_t)func)((void*)(uintptr_t)obj, x1, x2, x3);
+    ret = ((fn5)(uintptr_t)func)((void*)(uintptr_t)obj, x1, x2, x3, x4, x5);
     QueryPerformanceCounter(&c1);
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
@@ -2503,16 +2507,31 @@ static std::string callv_exec_json(unsigned long long obj, unsigned long long fu
     s += "\",\"ret\":\"0x";
     snprintf(buf, sizeof(buf), "%llx", ret);
     s += buf;
-    s += "\",\"elapsed_us\":" + std::to_string(us).substr(0, 8) + "}";
+    s += "\",\"elapsed_us\":" + std::to_string(us).substr(0, 8);
+    if (x4 || x5) {
+        s += ",\"args\":[\"0x";
+        snprintf(buf, sizeof(buf), "%llx", x1); s += buf;
+        s += "\",\"0x";
+        snprintf(buf, sizeof(buf), "%llx", x2); s += buf;
+        s += "\",\"0x";
+        snprintf(buf, sizeof(buf), "%llx", x3); s += buf;
+        s += "\",\"0x";
+        snprintf(buf, sizeof(buf), "%llx", x4); s += buf;
+        s += "\",\"0x";
+        snprintf(buf, sizeof(buf), "%llx", x5); s += buf;
+        s += "\"]";
+    }
+    s += "}";
     return s;
 }
 
 // Builds JSON for GET /callv (v2.7.1): direct native method call — the L1 payoff
-// endpoint. Calls func(obj, arg1, arg2, arg3) with the MS x64 convention (rcx=obj)
-// on the calling (HTTP) thread and returns rax. Safety rails:
+// endpoint. Calls func(obj, arg1..arg5) with the MS x64 convention (rcx=obj,
+// arg4/arg5 passed on the stack, v2.7.3) on the calling (HTTP) thread and
+// returns rax. Safety rails:
 //   - func must lie inside the sandbox module image (prevents calling wild pointers);
 //   - obj is RPM-validated readable (8 bytes) before the call;
-//   - no floating-point/stack args: only up to 3 integer registers (rdx/r8/r9);
+//   - no floating-point args: up to 5 integer params (rdx/r8/r9 + 2 stack);
 //   - feature group "callv" toggleable via /config; slot semantics must be vetted
 //     offline (vtable_disasm) before use — start with proven pure getters.
 //
@@ -2522,13 +2541,16 @@ static std::string callv_exec_json(unsigned long long obj, unsigned long long fu
 // addresses — a mid-instruction address crashed the game once (2027-01-01).
 static std::string callv_json(const std::string& obj_str, const std::string& func_str,
                               const std::string& name, int slot,
-                              const std::string& a1, const std::string& a2, const std::string& a3) {
+                              const std::string& a1, const std::string& a2, const std::string& a3,
+                              const std::string& a4, const std::string& a5) {
     if (obj_str.empty())
-        return std::string("{\"ok\":false,\"error\":\"missing_args\",\"hint\":\"GET /callv?obj=0x..&name=Class&slot=N (preferred) or &func=0x.., [&arg1=&arg2=&arg3=] (hex)\",\"version\":\"") +
+        return std::string("{\"ok\":false,\"error\":\"missing_args\",\"hint\":\"GET /callv?obj=0x..&name=Class&slot=N (preferred) or &func=0x.., [&arg1=&arg2=&arg3=&arg4=&arg5=] (hex, arg4/arg5 passed on stack)\",\"version\":\"") +
                BRIDGE_VERSION + "\"}";
     const unsigned long long x1 = strtoull(a1.c_str(), nullptr, 16);
     const unsigned long long x2 = strtoull(a2.c_str(), nullptr, 16);
     const unsigned long long x3 = strtoull(a3.c_str(), nullptr, 16);
+    const unsigned long long x4 = strtoull(a4.c_str(), nullptr, 16);
+    const unsigned long long x5 = strtoull(a5.c_str(), nullptr, 16);
     // Slot mode: resolve func from live vtable memory; guard obj's identity.
     if (!name.empty()) {
         std::vector<unsigned long long> vt_rvas;
@@ -2579,7 +2601,7 @@ static std::string callv_json(const std::string& obj_str, const std::string& fun
             unsigned long long fva = 0;
             if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)(obj_vt + (unsigned long long)slot * 8),
                                   &fva, 8, &hg) && fva >= base && fva < limit)
-                return callv_exec_json(obj, fva, x1, x2, x3);
+                return callv_exec_json(obj, fva, x1, x2, x3, x4, x5);
             return std::string("{\"ok\":false,\"error\":\"slot_out_of_range\",\"name\":\"") +
                    json_escape(cname) + "\",\"slot\":" + std::to_string(slot) +
                    ",\"version\":\"" + BRIDGE_VERSION + "\"}";
@@ -2592,7 +2614,7 @@ static std::string callv_json(const std::string& obj_str, const std::string& fun
                BRIDGE_VERSION + "\"}";
     const unsigned long long obj = strtoull(obj_str.c_str(), nullptr, 16);
     const unsigned long long func = strtoull(func_str.c_str(), nullptr, 16);
-    return callv_exec_json(obj, func, x1, x2, x3);
+    return callv_exec_json(obj, func, x1, x2, x3, x4, x5);
 }
 
 #ifdef MW_STANDALONE_CLI
@@ -2687,7 +2709,7 @@ static std::string capabilities_json() {
     s += "{\"method\":\"GET\",\"path\":\"/rtti\",\"desc\":\"RTTI class index: GET summary; ?name=X -> vtable RVAs+func slots (L1 foundation, version-independent)\"},";
     s += "{\"method\":\"GET\",\"path\":\"/objects\",\"desc\":\"heap scan for live instances: ?name=Class&read=64&max=20&scan_mb=4096 -> instance addresses (+hex preview); read-only, SEH-guarded\"},";
     s += "{\"method\":\"GET\",\"path\":\"/probe\",\"desc\":\"arbitrary read-only memory read: ?addr=0x1A2B3C&read=64 -> hex + first qwords + module_rva (crash-safe via ReadProcessMemory)\"},";
-    s += "{\"method\":\"GET\",\"path\":\"/callv\",\"desc\":\"L1 direct native call: ?obj=0x..&func=0x..[&arg1=&arg2=&arg3=] -> rax; func must be inside module image; vet slots offline first\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/callv\",\"desc\":\"L1 direct native call: ?obj=0x..&func=0x..[&arg1=&arg2=&arg3=&arg4=&arg5=] -> rax (arg4/arg5 on stack); func must be inside module image; vet slots offline first\"},";
     s += "{\"method\":\"GET\",\"path\":\"/capabilities\",\"desc\":\"this self-description\"},";
     s += "{\"method\":\"GET\",\"path\":\"/config\",\"desc\":\"runtime feature switches (read live map)\"},";
     s += "{\"method\":\"POST\",\"path\":\"/config\",\"desc\":\"toggle endpoint groups: {features:{lua:false,...}, persist?}\"},";
@@ -3229,7 +3251,8 @@ static void handle_client(SOCKET s) {
         int slotn = atoi(query_str(query, "slot").c_str());
         out = callv_json(query_str(query, "obj"), query_str(query, "func"),
                          query_str(query, "name"), slotn,
-                         query_str(query, "arg1"), query_str(query, "arg2"), query_str(query, "arg3"));
+                         query_str(query, "arg1"), query_str(query, "arg2"), query_str(query, "arg3"),
+                         query_str(query, "arg4"), query_str(query, "arg5"));
     } else if (method == "GET" && path == "/capabilities") {
         out = capabilities_json();
     } else if (method == "GET" && path == "/logs") {

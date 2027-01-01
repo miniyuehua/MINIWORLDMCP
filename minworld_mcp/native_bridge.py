@@ -326,15 +326,17 @@ def probe(addr: str, read: int = 64, timeout: float = 10.0) -> dict[str, Any]:
 
 
 def callv_slot(obj: str, name: str, slot: int, arg1: int = 0, arg2: int = 0, arg3: int = 0,
-               timeout: float = 10.0) -> dict[str, Any]:
+               arg4: int = 0, arg5: int = 0, timeout: float = 10.0) -> dict[str, Any]:
     """Slot-based direct call (bridge v2.7.2+, preferred form of callv).
 
     Resolves the function address from the live vtable memory of the RTTI-validated
     class ``name`` (slot N) and verifies obj->vtable belongs to that class before
     calling — no hand-derived function addresses (a wrong one crashed the game).
+    arg4/arg5 are passed as stack params (bridge v2.7.3+).
     """
     params: dict[str, Any] = {"obj": obj, "name": name, "slot": int(slot),
-                              "arg1": int(arg1), "arg2": int(arg2), "arg3": int(arg3)}
+                              "arg1": int(arg1), "arg2": int(arg2), "arg3": int(arg3),
+                              "arg4": int(arg4), "arg5": int(arg5)}
     try:
         res = _http("GET", "/callv", timeout=timeout, params=params)
     except NativeBridgeError as e:
@@ -344,17 +346,19 @@ def callv_slot(obj: str, name: str, slot: int, arg1: int = 0, arg2: int = 0, arg
 
 
 def callv(obj: str, func: str, arg1: int = 0, arg2: int = 0, arg3: int = 0,
-          timeout: float = 10.0) -> dict[str, Any]:
+          arg4: int = 0, arg5: int = 0, timeout: float = 10.0) -> dict[str, Any]:
     """Direct native method call (bridge v2.7.1+, the L1 payoff endpoint).
 
-    Calls func(obj, arg1, arg2, arg3) with the MS x64 convention (rcx=obj) and
-    returns rax plus elapsed_us. Guards: func must be inside the game module
-    image; obj is RPM-validated readable. Slot semantics must be vetted offline
-    (tools/vtable_disasm.py) before calling — start with proven pure getters,
-    e.g. MainWorldProxy slot 25 (``mov rax,[rcx+8]; ret``, returns inner object).
+    Calls func(obj, arg1..arg5) with the MS x64 convention (rcx=obj; arg4/arg5
+    passed on the stack, bridge v2.7.3+) and returns rax plus elapsed_us.
+    Guards: func must be inside the game module image; obj is RPM-validated
+    readable. Slot semantics must be vetted offline (tools/vtable_disasm.py)
+    before calling — start with proven pure getters, e.g. MainWorldProxy slot 25
+    (``mov rax,[rcx+8]; ret``, returns inner object).
     """
     params: dict[str, Any] = {"obj": obj, "func": func, "arg1": int(arg1),
-                              "arg2": int(arg2), "arg3": int(arg3)}
+                              "arg2": int(arg2), "arg3": int(arg3),
+                              "arg4": int(arg4), "arg5": int(arg5)}
     try:
         res = _http("GET", "/callv", timeout=timeout, params=params)
     except NativeBridgeError as e:
