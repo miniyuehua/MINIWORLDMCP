@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-01 23:31:02 — b 路线落地：mw_toolset 运行时工具面管理（compact/build/debug/full）
+
+按任务强度动态增删暴露的 MCP 工具：首调快照全部 Tool 对象，apply 幂等全量赋值目标档；compact 档 18 工具+描述压缩，实测 full 7936→1419 描述字符（省 83%），切回 full 逐字还原。mw_toolset/mw_brief 任何档位常驻；未知档位零变更拒绝。已知边界：SDK 不发 list_changed 通知，客户端下次 tools/list 可见。MCP 工具 42→43。
+- 新增/更新证据 ID：`EV-TOOLSET-ROUTE-B`
+
+
 ### 2027-01-01 23:23:34 — 类 Skill 分层架构落地（T0 证据包 + T3 深层门控 + 技能库）
 
 T0 决策证据包 mw_brief（聚合桥/游戏/台账/资产/审计/技能七节）；T3 深层原生逃生舱 mw_native_callv（slot 形式优先，RTTI 校验）与 mw_native_probe（probe/objects/logs）强制 confirm+reason 门控（MW_DEEP_NATIVE=0 停用）；技能配方库 docs/skills/（README 分层模型+证据先行纪律 + index.json + 6 配方）；MCP 工具 39→42。证据先行纪律：决策/升级前必调 mw_brief，升级 reason 必须引用证据字段。附带修复 launcher.game_status 重构遗留 _gc NameError（mw_game_status 此前静默失败）。

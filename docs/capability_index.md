@@ -12,7 +12,7 @@
 - **已关闭义务**：`RC-O1`、`RC-O2`、`RC-O3`、`RC-O4`、`RC-O5`、`RC-O6`、`BOOT-O1`（全部 `closed`）。
 - **路线 C 阶段**：Stage 1–5 全部 verified（OBJ 通道纯 API 本地导入→加密→零上传注册→真实几何挂载→安全清理全闭环）。
 - **登录引导**：桥 v2.7.7 + session_bootstrap.py 冷启动到地图编辑态实测 45.5s，ui_timeouts=0。
-- **MCP 工具面**：88 -> 42 个工具（37 纯 API + 2 门控应急 UI 备选 + mw_brief 决策证据包 + 2 个 T3 门控深层原生逃生舱），分层模型 docs/skills/README.md；pytest 全绿（含 wheel 隔离与 stdio 工具契约测试）。
+- **MCP 工具面**：88 -> 43 个工具（37 纯 API + 2 门控应急 UI 备选 + mw_brief 决策证据包 + 2 个 T3 门控深层原生逃生舱 + mw_toolset 运行时工具面管理），分层模型 docs/skills/README.md；轻任务 compact 档实测省 83% 描述 token；pytest 全绿。
 - **当前未决项（全部非阻塞主链）**：
   - OMOD 通道（assetType=1，根目录 body.omod，ModelImportExe .mesh 产物可能归属此通道）尚未打通 —— 可选扩展
   - .fbx 直接路线 C 未封装（当前先离线转 .obj 或 .glb，.glb 已内置支持） —— 可选扩展
@@ -22,7 +22,7 @@
 
 ---
 
-## 1. MCP 工具索引（共 42 个，全部走纯 API / 原生桥）
+## 1. MCP 工具索引（共 43 个，全部走纯 API / 原生桥）
 
 ### Lua 与原生桥核心
 
@@ -111,6 +111,12 @@
 | `mw_native_callv` | T3 | `mw_native_callv(obj, name='', func='', slot=None, arg1=0, arg2=0, arg3=0, arg4=0, arg5=0, coord='', timeout=10.0, reason='', confirm=False)` | 【终极逃生舱】直调虚表槽(slot 形式优先，活虚表+RTTI 校验)或原生函数(func 须在游戏模块镜像内)；强制 confirm=True + 非空 reason 引用证据；严禁盲调未审定槽位；MW_DEEP_NATIVE=0 可停用 | 是 | `mw_native_callv(obj="0x...", name="World", slot=25, reason="T1/T2 失败证据...", confirm=True)` |
 | `mw_native_probe` | T3 | `mw_native_probe(kind='probe', addr='', read=64, rtti_name='', read_bytes=64, max_results=20, since=0, limit=100, level='', event='', reason='', confirm=False)` | 【深层只读诊断】kind=probe 任意内存读取(hex/qwords/module_rva)；kind=objects RTTI 堆扫存活实例；kind=logs 桥操作日志环；强制 confirm=True + 非空 reason | 是 | `mw_native_probe(kind="probe", addr="0x...", reason="验证 vtable 与离线推断一致", confirm=True)` |
 
+### 运行时工具面管理
+
+| 工具 | 层级 | 精确签名 | 用途与说明 | 需 confirm | 调用示例 |
+|---|---|---|---|---|---|
+| `mw_toolset` | T0 | `mw_toolset(action='current', profile='')` | 【b 路线】按任务强度动态增删暴露的 MCP 工具：action=current/profiles/apply，profile=full/compact/build/debug；compact 档描述压缩省 token；mw_toolset 与 mw_brief 任何档位常驻；客户端下次 tools/list 可见变更 | 否 | `mw_toolset(action="apply", profile="compact")` |
+
 ---
 
 ## 1.5 技能配方索引（类 Skill 架构；证据先行纪律见 docs/skills/README.md）
@@ -173,7 +179,7 @@
 | `docs/high_value_knowledge.md` | 是 | 高价值未公开资产册 | ZipCrypto 密码与格式、Lua↔C 关联、槽 85、未公开 API、FR2 编码、桥重编命令的置顶权威索引 |
 | `docs/function_links_registry.md` | 是 | 函数联系总表（强制登记） | 所有已逆向/实测函数联系的参数、栈位、RVA/行号与证据路径（先查表再逆向，禁止重复反汇编） |
 | `docs/capability_index.md` | 是 | 任务进度与工具索引（人读） | 本文件：由 tools/build_capability_index.py 生成，勿手改工具表 |
-| `runtime/capability_index.json` | 是 | 工具与资产索引（机器读） | 42 个工具精确签名与元数据（含层级标签）+ 技能索引 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取 |
+| `runtime/capability_index.json` | 是 | 工具与资产索引（机器读） | 43 个工具精确签名与元数据（含层级标签）+ 技能索引 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取 |
 | `docs/route_c_progress.md` | 是 | 任务进度主档 | 当前阶段状态、纯 API 标准序列、方法论与近期进展流水 |
 | `runtime/route_c_progress.json` | 是 | REA 机器进度台账 | Evidence（区分 static_disasm / runtime_observed）/ Obligations（RC-O1~O6 全 closed）/ Residual unknowns / key_mappings |
 | `docs/version_rebase_playbook.md` | 是 | 版本重算手册 | 版本更新后什么变什么不变、重算路线、手工字符串锚点法、槽/桥/opcode 重算与冒烟清单 |
@@ -189,7 +195,7 @@
 
 ## 5. 已删除的低能 / 重复 / 不抗版本更新能力（防复活备忘）
 
-> 2027-01-01 架构收敛：删除低能、不抗版本更新（像素/UI/硬编码地址盲调）与重复的通道能力；MCP 工具由 88 精简至 37，随后按用户指令把 FGUI 适应性保留为门控应急备选（T2：mw_ui_tree_probe / mw_ui_fallback），再建类 Skill 分层架构（mw_brief 证据包 + T3 深层门控 mw_native_callv/mw_native_probe），现行共 42。全部保留在 git 历史（提交前版本）可追溯，但禁止把旧通道当主链恢复。
+> 2027-01-01 架构收敛：删除低能、不抗版本更新（像素/UI/硬编码地址盲调）与重复的通道能力；MCP 工具由 88 精简至 37，随后按用户指令把 FGUI 适应性保留为门控应急备选（T2：mw_ui_tree_probe / mw_ui_fallback），再建类 Skill 分层架构（mw_brief 证据包 + T3 深层门控 mw_native_callv/mw_native_probe），最后落 b 路线运行时工具面管理 mw_toolset（compact/build/debug/full 四档），现行共 43。全部保留在 git 历史（提交前版本）可追溯，但禁止把旧通道当主链恢复。
 
 - **替代去向**：方块批量写保留带护栏的 mw_native_block_write（槽 85）；官方编辑器能力保留 7801 直调官方 Lua 模块的 mw_official_tool；截图保留被动 mw_ui_screenshot；一切底层诊断可临时走 mw_lua_exec 或本地脚本。
 

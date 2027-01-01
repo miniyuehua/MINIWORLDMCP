@@ -99,6 +99,9 @@ TOOL_META = {
                         'mw_native_callv(obj="0x...", name="World", slot=25, reason="T1/T2 失败证据...", confirm=True)'),
     "mw_native_probe": ("T3 深层原生逃生舱", "【深层只读诊断】kind=probe 任意内存读取(hex/qwords/module_rva)；kind=objects RTTI 堆扫存活实例；kind=logs 桥操作日志环；强制 confirm=True + 非空 reason", True,
                         'mw_native_probe(kind="probe", addr="0x...", reason="验证 vtable 与离线推断一致", confirm=True)'),
+    # 9. b 路线：运行时工具面管理
+    "mw_toolset": ("运行时工具面管理", "【b 路线】按任务强度动态增删暴露的 MCP 工具：action=current/profiles/apply，profile=full/compact/build/debug；compact 档描述压缩省 token；mw_toolset 与 mw_brief 任何档位常驻；客户端下次 tools/list 可见变更", False,
+                   'mw_toolset(action="apply", profile="compact")'),
 }
 
 # 分层标签：T0 观测 / T1 主链 / T2 应急 UI / T3 深层原生 / T3-offline 离线重算
@@ -110,6 +113,7 @@ TOOL_TIERS = {
     "mw_ui_tree_probe": "T0",
     "mw_ui_fallback": "T2",
     "mw_native_callv": "T3", "mw_native_probe": "T3",
+    "mw_toolset": "T0",
 }
 
 PYTHON_APIS = [
@@ -208,7 +212,7 @@ KEY_FILES = [
     {"path": "docs/capability_index.md", "git": True, "kind": "任务进度与工具索引（人读）",
      "purpose": "本文件：由 tools/build_capability_index.py 生成，勿手改工具表"},
     {"path": "runtime/capability_index.json", "git": True, "kind": "工具与资产索引（机器读）",
-     "purpose": "42 个工具精确签名与元数据（含层级标签）+ 技能索引 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取"},
+     "purpose": "43 个工具精确签名与元数据（含层级标签）+ 技能索引 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取"},
     {"path": "docs/route_c_progress.md", "git": True, "kind": "任务进度主档",
      "purpose": "当前阶段状态、纯 API 标准序列、方法论与近期进展流水"},
     {"path": "runtime/route_c_progress.json", "git": True, "kind": "REA 机器进度台账",
@@ -232,7 +236,7 @@ KEY_FILES = [
 ]
 
 REMOVED_CAPABILITIES = {
-    "reason": "2027-01-01 架构收敛：删除低能、不抗版本更新（像素/UI/硬编码地址盲调）与重复的通道能力；MCP 工具由 88 精简至 37，随后按用户指令把 FGUI 适应性保留为门控应急备选（T2：mw_ui_tree_probe / mw_ui_fallback），再建类 Skill 分层架构（mw_brief 证据包 + T3 深层门控 mw_native_callv/mw_native_probe），现行共 42。全部保留在 git 历史（提交前版本）可追溯，但禁止把旧通道当主链恢复。",
+    "reason": "2027-01-01 架构收敛：删除低能、不抗版本更新（像素/UI/硬编码地址盲调）与重复的通道能力；MCP 工具由 88 精简至 37，随后按用户指令把 FGUI 适应性保留为门控应急备选（T2：mw_ui_tree_probe / mw_ui_fallback），再建类 Skill 分层架构（mw_brief 证据包 + T3 深层门控 mw_native_callv/mw_native_probe），最后落 b 路线运行时工具面管理 mw_toolset（compact/build/debug/full 四档），现行共 43。全部保留在 git 历史（提交前版本）可追溯，但禁止把旧通道当主链恢复。",
     "removed_mcp_tools_groups": {
         "Lua 重复入口与 7800 盲发回退": ["mw_lua_run", "mw_native_lua（功能并入 mw_lua_exec 的 session 参数）", "MW_7800_FALLBACK 环境变量默认回退逻辑", "native_bridge.try_lua", "ensure_injected 里的 official_bridge.lua_run 探活兜底"],
         "7800 HTTP 三套重复客户端": ["mw_7800_status/resources/prefabs/node/component/property_set/ui/blueprints/script_set", "mw_official_mcp_status", "mw_official_mcp_call", "对应模块 minworld_mcp/official_bridge.py 与 official_mcp.py（已 git rm）"],
@@ -249,7 +253,7 @@ PROGRESS_SNAPSHOT = {
     "closed_obligations": ["RC-O1", "RC-O2", "RC-O3", "RC-O4", "RC-O5", "RC-O6", "BOOT-O1"],
     "route_c_stages": "Stage 1–5 全部 verified（OBJ 通道纯 API 本地导入→加密→零上传注册→真实几何挂载→安全清理全闭环）",
     "login_bootstrap": "桥 v2.7.7 + session_bootstrap.py 冷启动到地图编辑态实测 45.5s，ui_timeouts=0",
-    "mcp_surface": "88 -> 42 个工具（37 纯 API + 2 门控应急 UI 备选 + mw_brief 决策证据包 + 2 个 T3 门控深层原生逃生舱），分层模型 docs/skills/README.md；pytest 全绿（含 wheel 隔离与 stdio 工具契约测试）",
+    "mcp_surface": "88 -> 43 个工具（37 纯 API + 2 门控应急 UI 备选 + mw_brief 决策证据包 + 2 个 T3 门控深层原生逃生舱 + mw_toolset 运行时工具面管理），分层模型 docs/skills/README.md；轻任务 compact 档实测省 83% 描述 token；pytest 全绿",
     "open_items_non_blocking": [
         "OMOD 通道（assetType=1，根目录 body.omod，ModelImportExe .mesh 产物可能归属此通道）尚未打通 —— 可选扩展",
         ".fbx 直接路线 C 未封装（当前先离线转 .obj 或 .glb，.glb 已内置支持） —— 可选扩展",

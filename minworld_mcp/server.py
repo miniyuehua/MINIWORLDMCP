@@ -19,7 +19,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from . import asset_registry, brief, deep_ops, input_helper, launcher, native_bridge, native_ops, quick_ops, route_c_local, session_cache, ui_fallback, winops
+from . import asset_registry, brief, deep_ops, input_helper, launcher, native_bridge, native_ops, quick_ops, route_c_local, session_cache, toolsets, ui_fallback, winops
 from .config import RUNTIME_DIR, get_config, update_config
 from .model_tools import candidate_model_strings
 
@@ -38,8 +38,9 @@ LUA_EXEC = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentH
 mcp = FastMCP(
     "MiniWorld MCP",
     instructions=(
-        "迷你世界 UGC 纯 API 自动化 MCP（UGC3.0，42 个工具，分层暴露：T0 观测 / T1 主链 API / T2 应急 UI / T3 深层原生）。"
+        "迷你世界 UGC 纯 API 自动化 MCP（UGC3.0，43 个工具，分层暴露：T0 观测 / T1 主链 API / T2 应急 UI / T3 深层原生）。"
         "【证据先行】任何决策（尤其层级升级）前先调 mw_brief 取实际证据快照，禁止凭推测跳层；升级必须逐级 T0→T1→T2→T3 并在 reason 中引用证据。技能配方见 docs/skills/（索引 docs/skills/index.json）。"
+        "【工具面】轻任务用 mw_toolset(action=apply, profile=compact) 裁剪暴露省 token（compact/build/debug/full 四档，描述同步压缩），完成后切回 full；mw_toolset 与 mw_brief 任何档位常驻。"
         "【唯一主通道】注入式原生桥 127.0.0.1:7801（mw_bridge.dll v2.7.7），由提权助手常驻自动注入与重注入；"
         "Lua 同步执行唯一入口 mw_lua_exec(confirm=true，支持 session 持久会话)，批量用 mw_native_batch、持久 REPL 用 mw_native_session。"
         "【模型导入】只用 mw_model_import（路线 C 纯 API：.obj/.glb → body.obj+body.png 加密包 → 本地零上传注册 → 真实几何验证挂载，"
@@ -111,6 +112,9 @@ _NEXT_HINTS: dict[str, list[str]] = {
     ],
     "mw_native_probe": [
         "probe 返回的 module_rva 可喂给离线 tools/vtable_disasm.py 交叉验证后再决定是否 callv",
+    ],
+    "mw_toolset": [
+        "轻任务切 compact 档省 token，完成后切回 full；切换在下次 tools/list 对客户端可见",
     ],
     "mw_model_import": [
         "同一源文件再次导入会自动命中资产登记表并做几何验证挂载",
@@ -576,6 +580,29 @@ def mw_native_probe(kind: str = "probe", addr: str = "", read: int = 64, rtti_na
                               since=since, limit=limit, level=level, event=event)
     res.update({"via": "deep_native", "reason": reason})
     return _respond("mw_native_probe", res, started=started)
+
+
+@mcp.tool(annotations=IDEM)
+def mw_toolset(action: str = "current", profile: str = "") -> Any:
+    """【b 路线·运行时工具面管理】按任务强度动态增删暴露的 MCP 工具。action=current 查看当前档位；action=profiles 列出全部档位；action=apply + profile=full/compact/build/debug 切换档位。
+
+    compact=轻任务最小面（描述压缩省 token）；build=建图全集；debug=排错全集（含 T2/T3）；full=全部恢复完整描述。
+    mw_toolset 与 mw_brief 在任何档位都保留。注意：客户端在下次 tools/list 才看到新暴露面。"""
+    started = time.monotonic()
+    act = (action or "current").strip().lower()
+    if act == "current":
+        data = toolsets.current(mcp)
+    elif act == "profiles":
+        data = {"ok": True, "profiles": toolsets.profiles(), "current": toolsets.current(mcp)["profile"]}
+    elif act == "apply":
+        data = toolsets.apply(mcp, profile.strip() or "compact")
+        if not data.get("ok"):
+            return _respond("mw_toolset", data, is_error=True, started=started)
+    else:
+        data = {"ok": False, "error_code": "ACTION_UNSUPPORTED",
+                "error": "action 仅支持 current / profiles / apply"}
+        return _respond("mw_toolset", data, is_error=True, started=started)
+    return _respond("mw_toolset", data, started=started)
 
 
 # ============================================================================

@@ -258,3 +258,11 @@
 | `launcher.game_status` 内 `_gc()` → `_game_cfg()`（config.get_config 懒导入） | 修复重构遗留 NameError：mw_game_status 此前一直静默 EXEC_FAILED | ✅ verified | 真机 mw_brief.game 返回 pid=25952/hwnd=6490884/lua_bridge_online=true |
 
 门控纪律：T2/T3 统一 confirm+reason 拒绝码族（UI_FALLBACK_* / DEEP_NATIVE_DISABLED / DEEP_NATIVE_NOT_CONFIRMED / REASON_REQUIRED），拒绝发生在任何桥流量之前；杀开关 MW_UI_FALLBACK / MW_DEEP_NATIVE。
+
+### 6.8 2027-01-01 b 路线：运行时工具面管理（EV-TOOLSET-ROUTE-B）
+
+| 调用方→被调方 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| `server.mw_toolset` → `toolsets.apply/current` → `FastMCP._tool_manager._tools` 直接增删 | 首调快照全部 Tool 对象（还原基准）；apply(profile) 幂等全量赋值目标档（compact 额外 `Tool.model_copy` 换压缩描述）；`mw_toolset`/`mw_brief` 永久保留；未知档位结构化拒绝且零变更 | ✅ verified | tests/test_toolsets.py 7 用例（含还原逐字一致） |
+| 档位语义 | full=43 全量；compact=18 轻任务（描述压缩）；build=compact∪16 建图扩展；debug=22 排错（T2/T3 保留，业务模型让位） | ✅ verified | 真机实测 full 7936 字符描述 → compact 1419 字符（省 83%），切回 full 还原一致 |
+| 已知边界 | 本 SDK 版本不发 notifications/tools/list_changed；客户端下次 tools/list 可见新暴露面 | 🔍 documented | toolsets.py 模块 docstring |

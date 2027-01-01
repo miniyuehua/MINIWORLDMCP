@@ -24,6 +24,8 @@
 | **T3 深层原生** | 仅 T1+T2 均无法达成 | `mw_native_callv`、`mw_native_probe` | `confirm=True` + 非空 `reason`（必须引用证据）；`MW_DEEP_NATIVE=0` 可停用 |
 | **T3-offline 离线重算** | 版本更新后 | `python tools/version_rebase.py`、`tools/vtable_disasm.py`、`tools/extract_lua_bindings.py` | 不碰游戏进程，无需门控 |
 
+**b 路线（运行时工具面管理）**：轻任务用 `mw_toolset(action="apply", profile="compact")` 把暴露面裁到 18 个工具并压缩描述（实测省 83% 描述 token），完成大任务后切回 `full`；`build`（建图全集）/`debug`（排错全集，含 T2/T3）两档按需。`mw_toolset` 与 `mw_brief` 任何档位常驻。
+
 **T3 存在的意义**：让 AI 知道深层能力存在（调试、逆向验证、未封装能力的临时通道），但绝不轻易使用——
 它不是 T1 的替代品。每次 T3 调用都带 `via="deep_native"` 标签与 `reason` 留痕，事后可审计。
 

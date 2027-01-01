@@ -3,7 +3,7 @@
   "project": "MINIWORLDMCP Route C (offline model import -> local .uasset -> local registration -> local mesh load, zero UI / zero cloud upload)",
   "rea_reference": "https://github.com/morluto/rea (evidence_format:2 concepts, residual unknowns, reconstruction obligation ledgers, guided workflow check-first)",
   "created_at": "2027-01-01 19:16:06",
-  "updated_at": "2027-01-01 23:23:34",
+  "updated_at": "2027-01-01 23:31:02",
   "current_focus": "Architecture converged to 37 pure-API MCP tools + 2 gated emergency FGUI fallback tools (39 total) (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
   "subject_identities": {
     "libSandboxGame.dll": {
@@ -232,6 +232,19 @@
       ],
       "status": "pass",
       "recorded_at": "2027-01-01 23:23:34"
+    },
+    {
+      "evidence_id": "EV-TOOLSET-ROUTE-B",
+      "kind": "runtime_observed",
+      "claim": "compact 档 43→18 工具、描述 token 省 83%，full 还原逐字一致；未知档位拒绝且零变更；debug 档保留 T2/T3 门控层",
+      "verifier": "pytest 119 passed, 1 skipped; tests/test_toolsets.py 7 用例; 真机字符计量",
+      "paths": [
+        "minworld_mcp/toolsets.py",
+        "tests/test_toolsets.py",
+        "docs/function_links_registry.md#6.8"
+      ],
+      "status": "pass",
+      "recorded_at": "2027-01-01 23:31:02"
     }
   ],
   "obligations": [
@@ -410,7 +423,7 @@
     ],
     "host_model_restore_reverse_order": "cmp:SetCustomModel(true); cmp:SetModel(origModel); sleep(1.2); cmp:SetCustomModel(origCustom)",
     "methodology_and_compaction_recovery_protocol": "docs/route_c_progress.md 末尾「方法论与上下文压缩恢复/定期回看协议」（含 A 突破/工具落盘规则、B 定期回看节奏、C 路线 C 方法论速查、D 压缩恢复步骤）",
-    "mcp_tool_count": "42（37 纯 API + 2 应急 UI + mw_brief + 2 T3 门控）",
+    "mcp_tool_count": "43（37 纯 API + 2 应急 UI + mw_brief + 2 T3 门控 + mw_toolset）",
     "mcp_tool_surface_policy": "pure_api_only_37_tools_no_7800_no_fgui_no_unverified_slot",
     "mcp_tool_renames_current": {
       "mw_model_import_local_api": "mw_model_import",
@@ -447,7 +460,8 @@
     "tier_model": "T0 观测 / T1 主链 API / T2 应急 UI(MW_UI_FALLBACK) / T3 深层原生(MW_DEEP_NATIVE) / T3-offline 离线重算",
     "evidence_first_rule": "决策/升级前必调 mw_brief；升级 reason 必须引用证据字段；逐级 T0→T1→T2→T3 禁止跨层盲调",
     "skills_index": "docs/skills/index.json（mw_brief.skills 节直接读取）",
-    "deep_gate_codes": "DEEP_NATIVE_DISABLED / DEEP_NATIVE_NOT_CONFIRMED / REASON_REQUIRED；slot 形式优先于 func 形式"
+    "deep_gate_codes": "DEEP_NATIVE_DISABLED / DEEP_NATIVE_NOT_CONFIRMED / REASON_REQUIRED；slot 形式优先于 func 形式",
+    "route_b_toolset": "mw_toolset(action=current|profiles|apply, profile=full|compact|build|debug)；compact=18 轻任务省 83% token；mw_toolset/mw_brief 常驻"
   },
   "reusable_assets_and_mappings_index": [
     {
@@ -621,6 +635,11 @@
       "time": "2027-01-01 23:23:34",
       "title": "类 Skill 分层架构落地（T0 证据包 + T3 深层门控 + 技能库）",
       "summary": "T0 决策证据包 mw_brief（聚合桥/游戏/台账/资产/审计/技能七节）；T3 深层原生逃生舱 mw_native_callv（slot 形式优先，RTTI 校验）与 mw_native_probe（probe/objects/logs）强制 confirm+reason 门控（MW_DEEP_NATIVE=0 停用）；技能配方库 docs/skills/（README 分层模型+证据先行纪律 + index.json + 6 配方）；MCP 工具 39→42。证据先行纪律：决策/升级前必调 mw_brief，升级 reason 必须引用证据字段。附带修复 launcher.game_status 重构遗留 _gc NameError（mw_game_status 此前静默失败）。"
+    },
+    {
+      "time": "2027-01-01 23:31:02",
+      "title": "b 路线落地：mw_toolset 运行时工具面管理（compact/build/debug/full）",
+      "summary": "按任务强度动态增删暴露的 MCP 工具：首调快照全部 Tool 对象，apply 幂等全量赋值目标档；compact 档 18 工具+描述压缩，实测 full 7936→1419 描述字符（省 83%），切回 full 逐字还原。mw_toolset/mw_brief 任何档位常驻；未知档位零变更拒绝。已知边界：SDK 不发 list_changed 通知，客户端下次 tools/list 可见。MCP 工具 42→43。"
     }
   ],
   "safety_red_lines": [
