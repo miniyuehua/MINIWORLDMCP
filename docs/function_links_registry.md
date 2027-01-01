@@ -330,3 +330,14 @@
 | 评测关键发现 | ①S2 漂移流 α=0.3/τ=0.25：41% 教师调用率把 agreement 0.75→0.95；②小 α（0.05/0.1）塌缩回纯学生（agreement 停在 0.75）——漂移期需要足够探索预算，**version_rebase 事件应触发 α 提升/状态衰减**（留待接入）；③τ 只缩放奖励不影响探索红利（路由影响是间接的，select 不消费 τ），与论文 τ 直控路由的差异已记录 | ✅ observed | cascade_pareto.json |
 | 修复 | `_remember_feedback_state` 追加记录不含 plan 字段，`_load_proposal` 取最后一条时把提案 plan 冲掉 → replay 钩子拿到 None；修复为合并保留既有字段 | ✅ 修复 | test_record_feedback_verified_student_flows_to_replay |
 | 真机 v2 闭环 | propose → platform 3×3 execute → verify 0 失配 → 两阶段反馈 0→+1.0 → student_verified 入 buffer → 清理 0 失配 → 演示 buffer 清空（真实回流只来自日常云端确认） | ✅ verified | bridge 2.7.7 |
+
+### 6.15 2027-01-02 S2 联动落地：version_rebase × 级联路由（α 提升 + 状态衰减）（EV-S2-DECAY）
+
+| 联系 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| `route_learner.cascade_decay(factor=0.3, alpha_boost=2.0, reason)` | 漂移期路由衰减：A/b 按 factor 缩放（正定性保持 → A⁻¹ 变大 → 教师臂红利 sqrt(xᵀA⁻¹x) 自动回升，不硬重置不丢形状）；n 同步衰减；alpha=min(α×boost, 0.6 封顶)；样本 <10（本在探索期）只提 α；事件写入状态 `last_rebase` 并持久化 | ✅ verified | tests/test_route_learner.py decay 5 用例（A/b 缩放+红利回升/少量样本只提 α/封顶/重启持久化/坏状态存活） |
+| `tools/version_rebase.py` 钩子 | run_rebase 内 verdict != "no_module_change" 时自动调 cascade_decay（route_learner 纯 stdlib，system python 可执行）；decay 结果进报告 `cascade_router_decay` 字段 + stdout；路由联动失败 try/except 只记录，绝不阻塞重算主链 | ✅ verified | py_compile + system python 导入冒烟 |
+| `cascade_stats.last_rebase` | brief.routing.cascade 透传最近漂移事件（ts/reason/factor/decayed_arms/alpha 前后值） | ✅ verified | brief.py 自动透传 |
+| `eval_cascade_stream.py --decay-at-swap` | S2 流中点调用真实 cascade_decay；**生产语义修正**：decay 模式下 α 写入路由器持久状态、select 不再覆盖（否则 sweep 的 alpha override 会屏蔽 decay 的 α 提升——生产路径 propose 不传 override 故不受影响） | ✅ verified | S2 n=200 实测 |
+| 实证数字 | α=0.05+decay@swap：教师调用率 0.005→0.175（35×），agreement 0.795→0.845——衰减拯救小 α 塌缩；α=0.3+decay：agreement 0.96→0.97、mean_reward 0.69→0.75——好配置同样受益 | ✅ observed | runtime/eval/cascade_pareto.json |
+| 语义约定 | 「重算」不等于「漂移」：verdict=no_module_change（同版本例行重算）不触发衰减；只有模块哈希真正变化（版本更新）才衰减。future：若 verdict=manual_attention_required（绑定名消失等重漂移），可加大 factor 衰减力度 | ✅ 设计 | 本节 |

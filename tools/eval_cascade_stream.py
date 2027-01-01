@@ -99,18 +99,30 @@ def p_student(task: dict, stream: str, i: int, n: int) -> float:
 
 
 def run_stream(tasks: list[dict], stream: str, alpha: float, tau: float,
-               seed: int = 20270104) -> dict:
-    """驱动真实 cascade LinUCB + 真实奖励表跑一遍流。"""
+               seed: int = 20270104, decay_at_swap: bool = False) -> dict:
+    """驱动真实 cascade LinUCB + 真实奖励表跑一遍流。
+
+    decay_at_swap=True 时在流中点调用真实 cascade_decay（模拟 version_rebase
+    事件钩子）——量化「漂移期衰减」对塌缩的拯救效果。此模式把 α 写入路由器
+    持久状态、select 不再覆盖（对齐生产路径：decay 的 α 提升必须能生效）。
+    """
     import random
     rng = random.Random(seed)
     with tempfile.TemporaryDirectory() as td:
         rl.CASCADE_STATE_PATH = Path(td) / "cascade_router.json"
         rl._CASCADE = None
+        if decay_at_swap:
+            rl._cascade().alpha = alpha  # 生产语义：α 是状态，decay 事件提升它
         n = len(tasks)
         t_calls = t_correct = 0
         rewards: list[float] = []
+        decayed = False
         for i, task in enumerate(tasks):
-            sel = rl.cascade_select(task, alpha=alpha)
+            if decay_at_swap and stream == "S2" and not decayed and i >= n // 2:
+                rl.cascade_decay(reason="S2 swap (eval, version_rebase analog)")
+                decayed = True
+            sel = (rl.cascade_select(task) if decay_at_swap
+                   else rl.cascade_select(task, alpha=alpha))
             arm = sel.get("arm", "student_first")
             p_ok = p_student(task, stream, i, n)
             if arm == "student_first":
@@ -141,6 +153,8 @@ def main() -> None:
     ap.add_argument("--n", type=int, default=400, help="每流长度")
     ap.add_argument("--alphas", type=float, nargs="+", default=[0.05, 0.1, 0.3, 0.6])
     ap.add_argument("--taus", type=float, nargs="+", default=[0.25, 0.5, 0.75])
+    ap.add_argument("--decay-at-swap", action="store_true",
+                    help="S2 流中点调用真实 cascade_decay（version_rebase 钩子模拟）")
     args = ap.parse_args()
 
     names = list(STREAMS) if args.stream == "ALL" else [args.stream]
@@ -160,6 +174,10 @@ def main() -> None:
                 r = run_stream(tasks, name, alpha, tau)
                 r["config"] = f"linucb a={alpha} tau={tau}"
                 rows.append(r)
+                if name == "S2" and args.decay_at_swap:
+                    rd = run_stream(tasks, name, alpha, tau, decay_at_swap=True)
+                    rd["config"] = f"linucb a={alpha} tau={tau} +decay@swap"
+                    rows.append(rd)
         results[name] = rows
         print(f"\n== {name} (n={args.n}) ==")
         print(f"{'config':<24}{'call_rate':>10}{'agreement':>11}{'mean_rew':>10}")

@@ -195,3 +195,54 @@ def test_cascade_update_rejects_unknown_arm(cascade):
     r = rl.cascade_update("bogus_arm", 1.0, _WALL)
     assert r["ok"] is True and r["samples"]["student_first"] == 0
     assert "bogus_arm" not in r["samples"]
+
+
+# ------------------------------------- S2 联动：cascade_decay（version_rebase 钩子）
+
+def test_decay_scales_ab_and_boosts_teacher_bonus(cascade):
+    for _ in range(12):
+        rl.cascade_update("teacher_direct", 1.0, _WALL)
+    before = rl.cascade_select(_WALL)
+    r = rl.cascade_decay(reason="test drift")
+    after = rl.cascade_select(_WALL)
+    assert r["ok"] and r["decayed_arms"] == ["teacher_direct"]
+    assert r["alpha"] == [round(before["alpha"], 4), 0.2]  # 0.1 * 2.0
+    # A/b 缩放 → 教师臂不确定性红利自动回升
+    assert after["bonus"]["teacher_direct"] > before["bonus"]["teacher_direct"]
+    # n 同步衰减降低稳态自信
+    st = rl.cascade_stats()
+    assert st["arms"]["teacher_direct"] == int(12 * 0.3)
+    assert st["last_rebase"]["reason"] == "test drift"
+
+
+def test_decay_few_samples_only_boosts_alpha(cascade):
+    rl.cascade_update("teacher_direct", 1.0, _WALL)  # 1 条 < MIN_SAMPLES=10
+    sel_before = rl.cascade_select(_WALL)
+    r = rl.cascade_decay()
+    sel_after = rl.cascade_select(_WALL)
+    assert r["decayed_arms"] == [] and r["samples_before"] == 1
+    assert r["alpha"] == [0.1, 0.2]
+    # A/b 未缩放 → 红利只随 α 线性增长（×2）
+    assert sel_after["bonus"]["teacher_direct"] == pytest.approx(
+        sel_before["bonus"]["teacher_direct"] * 2)
+
+
+def test_decay_alpha_capped(cascade):
+    for _ in range(3):
+        rl.cascade_decay()
+    assert rl.cascade_stats()["alpha"] == rl.CASCADE_ALPHA_MAX
+
+
+def test_decay_persists_last_rebase_across_restart(cascade):
+    rl.cascade_decay(reason="version_rebase verdict=auto_rebase_ready")
+    rl._CASCADE = None  # 模拟进程重启
+    lr = rl.cascade_stats()["last_rebase"]
+    assert lr["reason"] == "version_rebase verdict=auto_rebase_ready"
+    assert lr["alpha"] == [0.1, 0.2]
+
+
+def test_decay_on_corrupt_state_still_succeeds(cascade):
+    rl.CASCADE_STATE_PATH.write_text("{broken", encoding="utf-8")
+    rl._CASCADE = None
+    r = rl.cascade_decay()
+    assert r["ok"] is True and r["decayed_arms"] == []  # 冷启动：只提 α

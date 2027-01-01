@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 02:00:40 — S2 联动落地：version_rebase x 级联路由（cascade_decay: alpha 提升 + A/b 状态衰减）
+
+评测 S2 观测落地为自动钩子：tools/version_rebase.py 在 verdict != no_module_change 时自动调 route_learner.cascade_decay(factor=0.3, alpha_boost=2.0)：A/b 按 factor 缩放（正定性保持，A^-1 变大 -> 教师臂探索红利 sqrt(x^T A^-1 x) 自动回升，不硬重置不丢形状），n 同步衰减，alpha=min(alpha*2, 0.6)；样本 <10 只提 alpha；last_rebase 事件持久化并经 brief.routing.cascade 透传。route_learner 纯 stdlib，system python 可安全执行；联动失败 try/except 只记录绝不阻塞重算。语义约定：例行同版本重算（no_module_change）不触发衰减，只有模块哈希真变（版本更新）才衰减。eval_cascade_stream --decay-at-swap 生产语义修正（decay 模式 alpha 写入状态不被 override 屏蔽）；实测 S2 n=200：alpha=0.05+decay 教师调用率 0.005->0.175（35x）agreement +5pp；alpha=0.3+decay agreement 0.96->0.97 mean_reward 0.69->0.75。180 passed 1 skipped（+5 decay 用例）；capability_index --check True。
+- 新增/更新证据 ID：`EV-S2-DECAY`
+
+
 ### 2027-01-02 01:53:31 — D2 ③④落地：replay buffer 缓冲触发重训 + 流族评测 Pareto（EV-REPLAY-EVAL-D2）
 
 ③minworld_mcp/replay.py：教师修订/验证通过的学生提案回流训练金标（封闭词表 loudly 拒绝坏数据），RETRIGGER_N=20 缓冲触发 retrain_hint（离线重训，MCP 零 torch），train_plan_proposer --replay 按 replay:base<=0.5 混合回放防遗忘；verified=None 不经环境终审绝不入 buffer。④tools/eval_cascade_stream.py：S1/S2/S3 三流族驱动真实 cascade LinUCB+奖励表，扫 (alpha,tau) 输出 (teacher_call_rate, agreement) Pareto 到 runtime/eval/cascade_pareto.json。关键观测：S2 漂移流 alpha=0.3/tau=0.25 以 41% 教师调用率把 agreement 0.75->0.95；小 alpha 塌缩回纯学生——version_rebase 事件应触发 alpha 提升/路由状态衰减（留待接入）；tau 只缩放奖励不进 select 探索红利（与论文 tau 直控路由的差异已记录）。修复 _remember_feedback_state 覆盖丢失 plan 字段（replay 钩子拿 None）。真机闭环：propose->platform 3x3 execute->verify 0 失配->反馈 0->+1.0->student_verified 入 buffer。175 passed 1 skipped（+8 用例）；capability_index --check True。

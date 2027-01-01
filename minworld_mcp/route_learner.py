@@ -364,6 +364,7 @@ class _CascadeLinUCB:
         self.n: dict[str, int] = {a: 0 for a in CASCADE_ARMS}
         self.tau = CASCADE_TAU_DEFAULT
         self.alpha = CASCADE_ALPHA_DEFAULT
+        self.last_rebase: dict[str, Any] | None = None
         self._load()
 
     def _load(self) -> None:
@@ -375,6 +376,9 @@ class _CascadeLinUCB:
                 self.n = {a: int(d.get("n", {}).get(a, 0)) for a in CASCADE_ARMS}
                 self.tau = float(d.get("tau", CASCADE_TAU_DEFAULT))
                 self.alpha = float(d.get("alpha", CASCADE_ALPHA_DEFAULT))
+                lr = d.get("last_rebase")
+                if isinstance(lr, dict):
+                    self.last_rebase = lr
         except Exception:
             pass  # 状态损坏 → 冷启动重算，绝不阻塞
 
@@ -383,7 +387,8 @@ class _CascadeLinUCB:
             CASCADE_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
             tmp = CASCADE_STATE_PATH.with_suffix(".tmp")
             tmp.write_text(json.dumps({"A": self.A, "b": self.b, "n": self.n,
-                                       "tau": self.tau, "alpha": self.alpha},
+                                       "tau": self.tau, "alpha": self.alpha,
+                                       "last_rebase": self.last_rebase},
                                       ensure_ascii=False), encoding="utf-8")
             tmp.replace(CASCADE_STATE_PATH)
         except Exception:
@@ -477,11 +482,53 @@ def cascade_update(arm: str, reward: float, task: dict) -> dict[str, Any]:
         return {"ok": False, "error": str(e)}
 
 
+# --- S2 联动：version_rebase 漂移事件 → 路由状态衰减 + α 提升（评测 S2 实证驱动）---
+# 评测结论（tools/eval_cascade_stream.py）：小 α 在 abrupt swap 流塌缩回纯学生；
+# 衰减 A/b 后 A⁻¹ 变大 → 教师臂不确定性红利 sqrt(xᵀA⁻¹x) 自动回升，无需硬重置丢形状。
+CASCADE_DECAY_FACTOR = 0.3      # 漂移期保留 30% 历史信息
+CASCADE_ALPHA_BOOST = 2.0       # α 提升倍数
+CASCADE_ALPHA_MAX = 0.6         # α 封顶
+CASCADE_DECAY_MIN_SAMPLES = 10  # 样本不足（本就在探索期）只提 α，不缩 A/b
+
+
+def cascade_decay(factor: float = CASCADE_DECAY_FACTOR,
+                  alpha_boost: float = CASCADE_ALPHA_BOOST,
+                  reason: str = "version_rebase") -> dict[str, Any]:
+    """版本漂移后的路由状态衰减（S2 观测落地，绝不阻塞、绝不硬重置）。
+
+    A/b 按 factor 缩放（正定性保持）：探索红利自动回升；n 同步衰减降低稳态自信；
+    alpha = min(alpha * boost, MAX)；样本 < MIN 时只提 α。事件写入状态供 brief 报告。
+    """
+    c = _cascade()
+    total = sum(c.n.values())
+    decayed: list[str] = []
+    if total >= CASCADE_DECAY_MIN_SAMPLES:
+        for arm in CASCADE_ARMS:
+            m = c.A.get(arm)
+            if isinstance(m, list) and m and all(isinstance(r, list) for r in m):
+                c.A[arm] = [[v * factor for v in row] for row in m]
+                if arm in c.b:
+                    c.b[arm] = [v * factor for v in c.b[arm]]
+                c.n[arm] = int(c.n.get(arm, 0) * factor)
+                decayed.append(arm)
+    old_alpha = c.alpha
+    c.alpha = min(c.alpha * alpha_boost, CASCADE_ALPHA_MAX)
+    c.last_rebase = {"ts": round(time.time(), 3), "reason": reason,
+                     "factor": factor, "decayed_arms": decayed,
+                     "samples_before": total,
+                     "alpha": [round(old_alpha, 4), round(c.alpha, 4)]}
+    c._save()
+    return {"ok": True, "decayed_arms": decayed, "samples_before": total,
+            "alpha": c.last_rebase["alpha"], "tau": c.tau,
+            "note": "路由已进入漂移期：教师臂探索红利回升，稳态自信衰减"}
+
+
 def cascade_stats() -> dict[str, Any]:
     """brief.routing 的 cascade 节：臂计数、τ、最近决策状态摘要。"""
     try:
         c = _cascade()
         return {"arms": dict(c.n), "tau": c.tau, "alpha": c.alpha,
+                "last_rebase": c.last_rebase,
                 "state": str(CASCADE_STATE_PATH),
                 "method": "linucb_cascade（探索红利仅 teacher_direct，论文 arXiv:2612.45373 消融）"}
     except Exception as e:
