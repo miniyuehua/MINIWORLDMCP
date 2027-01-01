@@ -81,7 +81,21 @@ def tag_for(name: str) -> list[str]:
     return tags or ["other"]
 
 
-def extract(game_dir: Path):
+def locate_registration_range(game_dir: Path) -> tuple[int, int, str]:
+    """版本抗漂移定位：不依赖写死 RVA，用锚点字符串（setBlockEx / setBlockAll）的 LEA 交叉引用反查 .pdata 函数边界。"""
+    from pe_xref import PE
+    pe = PE(str(game_dir / "libSandboxGame.dll"))
+    for anchor in (b"setBlockEx", b"setBlockAll"):
+        ss = [(r, s) for r, s in pe.find_strings(anchor) if s.encode() == anchor]
+        refs = pe.lea_refs_to([r for r, _ in ss])
+        fns = sorted({(fn[0], fn[1]) for _, _, fn in refs}, key=lambda x: x[1] - x[0], reverse=True)
+        big = [f for f in fns if 0 < f[1] - f[0] and f[1] - f[0] >= 20000]
+        if big:
+            return big[0][0], big[0][1], anchor.decode()
+    raise SystemExit("未能通过锚点字符串定位巨型 Lua 注册函数（锚点字符串可能被改名或保护壳加密）")
+
+
+def extract(game_dir: Path, reg_start: int | None = None, reg_end: int | None = None):
     main = PeRaw(game_dir / "libSandboxGame.dll")
 
     # IAT 槽 → 导入名（call [rip+X] 落点解析）
@@ -90,7 +104,10 @@ def extract(game_dir: Path):
         for slot, fname in funcs:
             iat[slot] = (dll, fname)
 
-    lo, hi = REG_FUNC_START, REG_FUNC_END
+    if reg_start is None or reg_end is None:
+        lo, hi, _ = locate_registration_range(game_dir)
+    else:
+        lo, hi = reg_start, reg_end
     blob = main.read(lo, hi - lo)
     if not blob:
         raise SystemExit(f"注册函数区间读不到: {lo:#x}-{hi:#x}")
@@ -134,10 +151,18 @@ def extract(game_dir: Path):
 
 
 def annotate(main: PeRaw, pairs: list[dict]):
+    exec_ranges = [(s[1], s[1] + s[2]) for s in main.sections if len(s) >= 3 and (s[0] == ".text" or s[0].startswith(".text"))]
     for p in pairs:
         name = p["lua_name"]
         imp = p["call_import"].split("!", 1)[1] if "!" in p["call_import"] else ""
-        p["kind"] = KIND_BY_IMPORT.get(imp, "unknown")
+        kind = KIND_BY_IMPORT.get(imp)
+        if kind is None:
+            # 版本更新若导致 libtolua 混淆导入名重排，按目标地址是否落在可执行节推断 func/const（var 标记 inferred_var）
+            rva = int(p["c_func_rva"], 16)
+            in_exec = any(a <= rva < b for a, b in exec_ranges)
+            kind = "func" if in_exec else "const"
+            p["kind_inferred"] = True
+        p["kind"] = kind
         p["tags"] = tag_for(name)
         p["note"] = NOTE_OVERRIDES.get(name, "")
     return pairs
@@ -188,8 +213,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("game_dir")
     ap.add_argument("--out", default="runtime/lua_bindings")
+    ap.add_argument("--auto-range", action="store_true",
+                    help="忽略写死的 REG_FUNC_START/END，用锚点字符串自动定位注册函数区间（版本更新后推荐）")
     args = ap.parse_args()
-    main_pe, pairs = extract(Path(args.game_dir))
+    if args.auto_range:
+        lo, hi, anchor = locate_registration_range(Path(args.game_dir))
+        print(f"自动定位注册函数: {hex(lo)}-{hex(hi)}（锚点 {anchor}）")
+        main_pe, pairs = extract(Path(args.game_dir), lo, hi)
+    else:
+        main_pe, pairs = extract(Path(args.game_dir))
     annotate(main_pe, pairs)
     jp, cp, mp = write_outputs(Path(args.out), pairs)
     names = sorted({p["lua_name"] for p in pairs})

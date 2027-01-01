@@ -1,19 +1,17 @@
-"""Agent quick-call operations: one tool round trip per build task.
+"""Agent quick-call operations: one tool round trip per build task (pure API only).
 
-- ``model_quick``: hash-registry lookup -> direct set_model (no UI import when cached),
-  falling back to the full import pipeline on a miss or stale cached ID.
+- ``model_quick``: Route C pure-API import/mount with content-hash registry fast path.
+  Never invokes FGUI clicks, file dialogs, or cloud upload (UI pipeline removed).
 - ``scene_commit``: declarative transaction combining native C++ block batch write,
-  model mounts and optional player teleport in a single MCP call.
+  model mounts and optional player teleport in a single call.
 """
 from __future__ import annotations
 
 import itertools
 import time
-from pathlib import Path
 from typing import Any
 
 from . import asset_registry, native_bridge, native_ops, route_c_local, session_cache
-from .importer import run_full_import
 
 MAX_BLOCKS_PER_REQUEST = 20000
 
@@ -21,13 +19,11 @@ MAX_BLOCKS_PER_REQUEST = 20000
 def _next_hints(res: dict[str, Any]) -> list[str]:
     hints: list[str] = []
     if res.get("model_str_used"):
-        hints.append("mw_model_set(target='host_player', model_str='" + str(res["model_str_used"]) + "') 可复核当前挂载")
-    elif res.get("model_str_candidates"):
-        hints.append("mw_model_set 用 model_str_candidates 逐个验证挂载")
+        hints.append("mw_model_set(target='host_player', model='" + str(res["model_str_used"]) + "') 可复核当前挂载")
     if res.get("ok") and not res.get("registry_hit") and res.get("registry_key"):
-        hints.append("已登记内容哈希，下次同文件调用 mw_model_quick 将直接命中快路径")
+        hints.append("已登记内容哈希，下次同一文件调用 mw_model_import 命中登记表将直接验证挂载")
     if res.get("blocks_done"):
-        hints.append("mw_native_block_write 或 mw_block_get 可回读验证方块")
+        hints.append("用 mw_block_get 回读验证方块")
     return hints
 
 
@@ -40,106 +36,91 @@ def model_quick(
     package_format: str = "auto",
     target_height: float | None = 2.0,
     flip_z: bool = False,
-    prefer_local_api: bool = False,
+    name: str = "",
+    desc: str = "",
+    file_type: int = 0,
+    texture_path: str = "",
+    restore_after: bool = False,
+    verify_timeout: float = 8.0,
+    expected_submesh: int = 0,
 ) -> dict[str, Any]:
-    """One-call model mount with content-hash registry fast path.
+    """Route C pure-API model import & geometry-verified mount with content-hash cache.
 
-    prefer_local_api=True (Route C pure API): new imports use offline body.obj packaging +
-    EncryptFile + AddNewResource(needUpload=false) with zero UI/cloud; cached hits mount via
-    Model cmp geometry verification (never falls back to FGUI silently).
+    - ``input_path``: ``.obj`` / ``.glb`` local source. Cache hit (verified_geometry,
+      ``channel == route_c_local_api``) skips packaging and mounts via geometry check.
+    - ``model_str`` / ``asset_id`` without ``input_path``: mount/verify an already-registered id.
+    Always zero UI, zero cloud upload; never falls back to FGUI.
     """
     started = time.monotonic()
+    via = "mw_model_import"
     if not (input_path or model_str or asset_id):
         return {"ok": False, "success": False, "error": {"code": "INVALID_PARAMS",
-                "message": "需提供 input_path / model_str / asset_id 之一"}, "via": "mw_model_quick"}
+                "message": "需提供 input_path / model_str / asset_id 之一"}, "via": via}
 
-    if prefer_local_api:
-        if not input_path:
-            if model_str or asset_id:
-                mnt = route_c_local.mount_and_verify(
-                    model_str=model_str or f"UGCObj_{asset_id}", target=target, restore_after=not apply,
-                ) if apply else {"verified": False}
-                ok = bool(mnt.get("verified")) if apply else True
-                return {
-                    "ok": ok, "model_str_used": model_str or f"UGCObj_{asset_id}", "model_str": model_str or f"UGCObj_{asset_id}",
-                    "mount": mnt, "channel": "route_c_local_api",
-                    "elapsed_ms": round((time.monotonic() - started) * 1000, 1), "via": "mw_model_quick",
-                }
-            return {"ok": False, "success": False, "via": "mw_model_quick"}
-        ext = Path(input_path).suffix.lower()
-        if ext in (".obj", ".glb"):
-            hit_rc = asset_registry.lookup(input_path, package_format, target_height, flip_z)
-            if hit_rc and hit_rc.get("model_str") and hit_rc.get("channel") == "route_c_local_api":
-                if apply:
-                    mnt = route_c_local.mount_and_verify(
-                        model_str=hit_rc["model_str"], target=target, restore_after=False,
-                    )
-                    if mnt.get("verified"):
-                        out = {
-                            "ok": True, "model_str_used": hit_rc["model_str"], "model_str": hit_rc["model_str"],
-                            "model_str_candidates": [hit_rc["model_str"]], "mount": mnt,
-                            "registry_hit": True, "registry_key": hit_rc["key"],
-                            "channel": "route_c_local_api", "cloud_upload_called": False,
-                            "elapsed_ms": round((time.monotonic() - started) * 1000, 1), "via": "mw_model_quick",
-                        }
-                        out["next"] = _next_hints(out)
-                        return out
-                else:
-                    return {
-                        "ok": True, "model_str_used": hit_rc["model_str"], "model_str": hit_rc["model_str"],
-                        "registry_hit": True, "registry_key": hit_rc["key"],
-                        "channel": "route_c_local_api", "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
-                        "via": "mw_model_quick",
-                    }
-            # Fresh Route C import (or stale cache refresh through pure API)
-            res = route_c_local.import_obj_local(
-                input_path, apply=apply, target=target, flip_z=flip_z, target_height=target_height,
-            )
-            out = dict(res)
-            out["model_str_used"] = res.get("model_str", "")
-            out["model_str"] = res.get("model_str", "")
-            out["model_str_candidates"] = [res["model_str"]] if res.get("model_str") else []
-            out["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
-            out["via"] = "mw_model_quick"
+    if not input_path:
+        ms = model_str or f"UGCObj_{asset_id}"
+        if not apply:
+            return {"ok": True, "success": True, "model_str_used": ms, "model_str": ms,
+                    "channel": "route_c_local_api", "via": via,
+                    "elapsed_ms": round((time.monotonic() - started) * 1000, 1)}
+        mnt = route_c_local.mount_and_verify(
+            model_str=ms, target=target, restore_after=restore_after,
+            expected_submesh=expected_submesh, verify_timeout=verify_timeout,
+        )
+        ok = bool(mnt.get("verified"))
+        return {"ok": ok, "success": ok, "model_str_used": ms, "model_str": ms,
+                "model_str_candidates": [ms], "mount": mnt,
+                "channel": "route_c_local_api", "cloud_upload_called": False,
+                "elapsed_ms": round((time.monotonic() - started) * 1000, 1), "via": via}
+
+    try:
+        hit = asset_registry.lookup(input_path, package_format, target_height, flip_z)
+    except Exception:
+        hit = None
+
+    if hit and hit.get("model_str") and hit.get("channel") == "route_c_local_api":
+        if not apply:
+            return {
+                "ok": True, "success": True, "model_str_used": hit["model_str"], "model_str": hit["model_str"],
+                "registry_hit": True, "registry_key": hit["key"], "channel": "route_c_local_api",
+                "cloud_upload_called": False,
+                "elapsed_ms": round((time.monotonic() - started) * 1000, 1), "via": via,
+            }
+        mnt = route_c_local.mount_and_verify(
+            model_str=hit["model_str"], target=target, restore_after=False,
+            verify_timeout=verify_timeout,
+        )
+        if mnt.get("verified"):
+            out = {
+                "ok": True, "success": True, "model_str_used": hit["model_str"], "model_str": hit["model_str"],
+                "model_str_candidates": [hit["model_str"]], "mount": mnt,
+                "registry_hit": True, "registry_key": hit["key"],
+                "channel": "route_c_local_api", "cloud_upload_called": False,
+                "elapsed_ms": round((time.monotonic() - started) * 1000, 1), "via": via,
+            }
             out["next"] = _next_hints(out)
             return out
-
-    hit = None
-    if input_path and not (model_str or asset_id):
         try:
-            hit = asset_registry.lookup(input_path, package_format, target_height, flip_z)
+            asset_registry.forget(key=hit["key"])
         except Exception:
-            hit = None
+            pass
 
-    if hit and (hit.get("model_str") or hit.get("asset_id")):
-        res = run_full_import(
-            input_path="", model_str=hit.get("model_str", ""), asset_id=hit.get("asset_id", ""),
-            apply_after=apply, target=target,
-        )
-        # 缓存 ID 失效时自动清除坏记录并降级完整导入，避免反复命中坏 ID
-        if apply and not res.get("ok"):
-            try:
-                asset_registry.forget(key=hit["key"])
-            except Exception:
-                pass
-            res = run_full_import(
-                input_path=input_path, package_format=package_format, target_height=target_height,
-                flip_z=flip_z, apply_after=apply, target=target,
-            )
-        else:
-            res["registry_hit"] = True
-            res["registry_key"] = hit["key"]
-            res["registry_confidence"] = hit.get("confidence")
-    else:
-        res = run_full_import(
-            input_path=input_path, model_str=model_str, asset_id=asset_id,
-            package_format=package_format, target_height=target_height, flip_z=flip_z,
-            apply_after=apply, target=target,
-        )
-
+    res = route_c_local.import_obj_local(
+        input_path, name=name, desc=desc, file_type=file_type, apply=apply, target=target,
+        restore_after=restore_after, texture_path=texture_path, expected_submesh=expected_submesh,
+        verify_timeout=verify_timeout, flip_z=flip_z, target_height=target_height,
+    )
     out = dict(res)
+    ms = res.get("model_str") or ""
+    ok = bool(res.get("ok"))
+    out["success"] = ok
+    out["model_str_used"] = ms
+    out["model_str"] = ms
+    out["model_str_candidates"] = [ms] if ms else []
+    out["channel"] = res.get("channel") or "route_c_local_api"
+    out["cloud_upload_called"] = False
     out["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
-    out["via"] = "mw_model_quick"
+    out["via"] = via
     out["next"] = _next_hints(out)
     return out
 
@@ -199,7 +180,6 @@ def scene_commit(
             chunk = items[chunk_start:chunk_start + MAX_BLOCKS_PER_REQUEST]
             r = native_bridge.block_write(obj_addr, items=chunk, name=name, slot=slot, src=src)
             if not r.get("ok"):
-                # 地图切换后实例可能变化：刷新一次句柄后重试当前分片
                 if r.get("error") in ("not_instance", "slot_out_of_range"):
                     w2 = session_cache.world_instance(refresh=True)
                     if w2.get("ok"):
@@ -228,6 +208,7 @@ def scene_commit(
                 model_str=str(spec.get("model_str") or ""),
                 asset_id=str(spec.get("asset_id") or ""),
                 target=str(spec.get("target") or "host_player"),
+                target_height=spec.get("target_height", 2.0),
             )
             mres.append({"ok": bool(m.get("ok")), "model_str_used": m.get("model_str_used"),
                          "registry_hit": m.get("registry_hit", False), "elapsed_ms": m.get("elapsed_ms")})

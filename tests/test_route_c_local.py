@@ -88,12 +88,9 @@ def test_model_quick_prefer_local_api_miss_then_cache_hit(tmp_path, monkeypatch)
 
     monkeypatch.setattr(quick_ops.route_c_local, "import_obj_local", fake_import)
     monkeypatch.setattr(quick_ops.route_c_local, "mount_and_verify", fake_mount)
-    # Ensure run_full_import (UI path) is never touched
-    monkeypatch.setattr(quick_ops, "run_full_import", lambda *a, **k: (_ for _ in ()).throw(AssertionError("UI path used!")))
-
-    r1 = quick_ops.model_quick(input_path=str(src), prefer_local_api=True)
+    r1 = quick_ops.model_quick(input_path=str(src))
     assert r1["ok"] is True and r1["model_str_used"] == "UGCObj_s_test_rc1" and calls["import"] == 1
 
-    r2 = quick_ops.model_quick(input_path=str(src), prefer_local_api=True)
+    r2 = quick_ops.model_quick(input_path=str(src))
     assert r2["ok"] is True and r2.get("registry_hit") is True and r2.get("channel") == "route_c_local_api"
     assert calls["import"] == 1 and calls["mount"] == 1

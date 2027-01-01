@@ -712,7 +712,7 @@ def status() -> dict[str, Any]:
     return out
 
 
-def ensure_injected(pid: int | None = None, trigger_state: bool = True, wait_s: float = 8.0) -> dict[str, Any]:
+def ensure_injected(pid: int | None = None, trigger_state: bool = False, wait_s: float = 8.0) -> dict[str, Any]:
     """Make sure the native bridge DLL is injected and the Lua state is captured.
 
     The bridge captures lua_State* itself through IAT hooks (and retries in the background while
@@ -756,19 +756,6 @@ def ensure_injected(pid: int | None = None, trigger_state: bool = True, wait_s: 
             time.sleep(0.3)
             cur = health(timeout=1.5)
             state_captured = bool(cur.get("lua_state"))
-    if not state_captured and trigger_state:
-        # Optional last resort: poke the game's script runner via 7800 (private port, may be absent).
-        try:
-            from . import official_bridge
-            official_bridge.lua_run("local _mw_state_probe = 1", validate=False)
-            triggered = True
-        except Exception:
-            triggered = False
-        deadline = time.time() + wait_s
-        while time.time() < deadline and not state_captured:
-            time.sleep(0.3)
-            cur = health(timeout=1.5)
-            state_captured = bool(cur.get("lua_state"))
     return {
         "ok": True,
         "injected_now": injected_now,
@@ -778,22 +765,6 @@ def ensure_injected(pid: int | None = None, trigger_state: bool = True, wait_s: 
         "port": cur.get("port"),
         "health": cur,
     }
-
-
-def try_lua(code: str, timeout_ms: int = 5000, detail: str | None = None) -> dict[str, Any] | None:
-    """For mw_lua_run: use the native bridge when it is up (auto-injecting if the helper is alive),
-    else return None so the caller falls back to the 7800 submit path."""
-    h = health(timeout=1.0)
-    if not h.get("reachable"):
-        auto = auto_inject(reason="mw_lua_run")
-        if not auto.get("ok"):
-            return None
-    res = lua(code, timeout_ms=timeout_ms, detail=detail)
-    if res.get("stage") in ("transport", "state"):
-        # Lost the bridge or the Lua state between the probe and the call -> caller falls back.
-        return None
-    res["via"] = "native_bridge"
-    return res
 
 
 def reset_auto_state() -> None:

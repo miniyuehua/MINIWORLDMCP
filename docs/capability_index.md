@@ -1,0 +1,165 @@
+# 任务进度与工具索引表（易调用 · 抗过期）
+
+> **本文件由 `python tools/build_capability_index.py` 自动生成，请勿手改工具表。**
+> 改工具签名后运行该生成器即可同步刷新 `docs/capability_index.md` 与机器可读 `runtime/capability_index.json`（单测强制一致）。
+> 给下一个 agent 的读序：① 本表（找工具与进度）→ ② `docs/high_value_knowledge.md`（未公开高价值资产）→ ③ `docs/function_links_registry.md`（精确参数与 RVA）→ ④ 版本更新先读 `docs/version_rebase_playbook.md`。
+
+---
+
+## 0. 当前任务进度快照（权威进度以路线 C 两份固定文件为准）
+
+- **权威进度文件**：`docs/route_c_progress.md` 与机器台账 `runtime/route_c_progress.json`（REA Evidence/Obligation/Residual-unknown）。
+- **已关闭义务**：`RC-O1`、`RC-O2`、`RC-O3`、`RC-O4`、`RC-O5`、`RC-O6`、`BOOT-O1`（全部 `closed`）。
+- **路线 C 阶段**：Stage 1–5 全部 verified（OBJ 通道纯 API 本地导入→加密→零上传注册→真实几何挂载→安全清理全闭环）。
+- **登录引导**：桥 v2.7.7 + session_bootstrap.py 冷启动到地图编辑态实测 45.5s，ui_timeouts=0。
+- **MCP 工具面**：88 -> 37 个纯 API 高价值工具，pytest 全绿（含 wheel 隔离与 stdio 37 工具契约测试）。
+- **当前未决项（全部非阻塞主链）**：
+  - OMOD 通道（assetType=1，根目录 body.omod，ModelImportExe .mesh 产物可能归属此通道）尚未打通 —— 可选扩展
+  - .fbx 直接路线 C 未封装（当前先离线转 .obj 或 .glb，.glb 已内置支持） —— 可选扩展
+  - 第三人称无遮挡实物渲染截图补拍（几何证据已充分，纯视觉展示） —— 可选
+  - U-RC-03（ReadDesc 通用分支参数语义，OBJ 链不依赖）与 U-LOGIN-01（登录重试网络边界） —— 开放参考项
+  - 任务 #43（云端上传审核模型复测）保留 pending 作历史对照（本地路线 C 已替代其业务用途）
+
+---
+
+## 1. MCP 工具索引（共 37 个，全部走纯 API / 原生桥）
+
+### Lua 与原生桥核心
+
+| 工具 | 精确签名 | 用途与说明 | 需 confirm | 调用示例 |
+|---|---|---|---|---|
+| `mw_ping` | `mw_ping()` | 测原生桥 Lua 连通性；离线返回结构化 offline + NATIVE_BRIDGE_UNAVAILABLE 指引 | 否 | `{"action": "ping"}` |
+| `mw_lua_exec` | `mw_lua_exec(code, timeout=15.0, session='', confirm=False, detail='compact')` | 【唯一通用 Lua 入口】7801 原生桥同步执行 Lua 并回读结构化 results；支持 session 持久会话；绝不回退 7800 盲发 | 是 | `mw_lua_exec(code="return 1+1", confirm=True)` |
+| `mw_native_session` | `mw_native_session(code, session='repl', reset=False, timeout_ms=5000, confirm=False)` | 持久命名会话 REPL（默认 session='repl'，变量跨调用保留且不污染 _G） | 是 | `mw_native_session(code="x = 42; return x", session="myjob", confirm=True)` |
+| `mw_native_batch` | `mw_native_batch(codes=None, session='', timeout_ms=5000, confirm=False)` | 一次 HTTP 往返批量执行多段 Lua（codes 数组），减少 IPC 开销 | 是 | `mw_native_batch(codes=["return 1", "return 2"], confirm=True)` |
+| `mw_native_wait` | `mw_native_wait(code, timeout_ms=8000, interval_ms=150, session='', confirm=False)` | 在桥内按 interval_ms 轮询一段 Lua 条件直到为真或超时（替代 Python sleep 轮询） | 是 | `mw_native_wait(code="return isInMap and true or false", timeout_ms=8000, confirm=True)` |
+| `mw_native_status` | `mw_native_status()` | 桥完整状态：助手 running、端口可达、lua_state、version、lua_tid/hwnd_tid、ui_timeouts、能力位 | 否 | `{}` |
+| `mw_native_inject` | `mw_native_inject(pid=None)` | 强制注入随包 mw_bridge.dll 并等端口与 lua_State 就绪（通常自动注入即可） | 否 | `mw_native_inject()` |
+| `mw_native_config` | `mw_native_config(action='get', features=None, persist=True)` | 查看/修改桥运行时功能开关（lua/callv/block_write 等白名单 feature） | 否 | `mw_native_config(action="get")` |
+| `mw_native_rtti` | `mw_native_rtti(name='', module='')` | 按类名查 MSVC RTTI 与虚表地址/槽数（槽位版本自检用，如 name='World'） | 否 | `mw_native_rtti(name="World")` |
+
+### 槽位护栏与方块建造
+
+| 工具 | 精确签名 | 用途与说明 | 需 confirm | 调用示例 |
+|---|---|---|---|---|
+| `mw_block_place_blocks` | `mw_block_place_blocks(blocks=None, box=None, blockid=605, color=None, face=0, batch_per_tick=150, mode='place', verify=True)` | 纯 API 放置/替换方块（支持逐格或 box 范围；verify=True 默认读回验证） | 否 | `mw_block_place_blocks(box={"x0":10,"x1":12,"y0":60,"y1":60,"z0":10,"z1":12}, blockid=605, mode="place")` |
+| `mw_block_get` | `mw_block_get(x, y, z)` | 读取指定坐标方块 blockid/dir/data（纯 API 回读） | 否 | `mw_block_get(x=10, y=60, z=10)` |
+| `mw_block_remove_blocks` | `mw_block_remove_blocks(blocks=None, box=None, drop=False, verify=True, confirm=False)` | 移除方块并默认回读验证为空气 | 是 | `mw_block_remove_blocks(blocks=[[10,60,10]], confirm=True)` |
+| `mw_native_block_write` | `mw_native_block_write(obj, items, name='World', slot=85, src=3, confirm=False)` | 【C++ 批量写块】World 槽 85 高速写入（约 3.9us/格，受 slot_policy 白名单护栏保护；items 支持 [x,y,z,bid,state]） | 是 | `mw_native_block_write(obj="<World对象地址，可由mw_scene_commit自动解析>", items=[[10,60,10,605,0]], confirm=True)` |
+| `mw_native_slot_policy` | `mw_native_slot_policy()` | 查询槽位准入白名单/黑名单与 slot_semantics.json 一致性体检 | 否 | `mw_native_slot_policy()` |
+| `mw_job_status` | `mw_job_status(job_id)` | 查询异步批量方块任务进度（大批量 place_blocks 返回 job_id 时用） | 否 | `mw_job_status(job_id="<job_id>")` |
+| `mw_scene_commit` | `mw_scene_commit(blocks=None, box=None, blockid=605, models=None, teleport=None, obj='', name='World', slot=85, src=3, confirm=False)` | 声明式一次提交：批量写块（自动解析并缓存 World 句柄）+ 多个路线 C 模型挂载 + 可选传送 | 是 | `mw_scene_commit(box={"x0":1,"x1":3,"y0":60,"y1":60,"z0":1,"z1":3}, models=[{"input_path":"D:/assets/crate.obj"}], confirm=True)` |
+
+### 模型（路线 C 纯 API）
+
+| 工具 | 精确签名 | 用途与说明 | 需 confirm | 调用示例 |
+|---|---|---|---|---|
+| `mw_model_import` | `mw_model_import(input_path='', model_str='', asset_id='', name='', desc='', file_type=0, apply=True, target='host_player', restore_after=False, texture_path='', expected_submesh=0, verify_timeout=8.0, flip_z=False, target_height=2.0)` | 【唯一默认模型导入入口】.obj/.glb → body.obj+body.png 加密包 → 本地零上传注册 → 几何验证挂载（防默认兜底误判）；带内容哈希缓存快路径，零 UI 零云 | 否 | `mw_model_import(input_path="D:/assets/crate.obj", name="木箱")` |
+| `mw_model_set` | `mw_model_set(model='', candidates=None, asset_id='', target='host_player', method='auto', enable_custom=True)` | 把已知 model_str / asset_id 直接挂载到目标（不改地图资源表） | 否 | `mw_model_set(model="skin_259", target="host_player")` |
+| `mw_model_recover` | `mw_model_recover(target='host_player', confirm=False)` | 恢复目标默认/原皮肤模型（宿主异常兜底恢复） | 否 | `mw_model_recover(target="host_player", confirm=True)` |
+| `mw_model_local_remove` | `mw_model_local_remove(logic_id, confirm=False, delete_file=True)` | 安全移除本地模型资源（RemoveResourceInfo+Save；拒绝删 serverId 非空的云端资源；残留文件移隔离区） | 是 | `mw_model_local_remove(logic_id="s_123456_1", confirm=True)` |
+| `mw_asset_registry` | `mw_asset_registry(input_path='', key='', package_format='auto', target_height=2.0, flip_z=False)` | 查询内容哈希资产登记表（源文件 sha256 → 已验证 model_str / asset_id） | 否 | `mw_asset_registry()` |
+
+### 会话·地图·生物
+
+| 工具 | 精确签名 | 用途与说明 | 需 confirm | 调用示例 |
+|---|---|---|---|---|
+| `mw_game_status` | `mw_game_status()` | 游戏窗口/进程与原生桥就绪综合状态 | 否 | `mw_game_status()` |
+| `mw_game_launch` | `mw_game_launch(launch_if_missing=True, restore_window=True, allow_uac=False, timeout=120.0)` | 拉起游戏进程并等待窗口/桥就绪（登录进图推荐直接用 session_bootstrap.py，见下） | 否 | `mw_game_launch(timeout=120)` |
+| `mw_local_maps` | `mw_local_maps(name_contains='')` | 列出本地存档地图（支持 name_contains 过滤，拿 worldid） | 否 | `mw_local_maps(name_contains="测试")` |
+| `mw_open_map` | `mw_open_map(worldid=None, index=None, name_contains='', confirm=False, wait_enter=True, timeout_ms=10000)` | 按 worldid / index / 名称打开地图进入 UGC 编辑态（纯 API 请求进图） | 是 | `mw_open_map(worldid=31024076992189, confirm=True)` |
+| `mw_game_state` | `mw_game_state()` | 当前游戏状态快照（界面/地图/玩家摘要） | 否 | `mw_game_state()` |
+| `mw_player_get_pos` | `mw_player_get_pos(target='host_player')` | 获取玩家坐标（默认 host_player 宿主） | 否 | `mw_player_get_pos()` |
+| `mw_player_teleport` | `mw_player_teleport(x, y, z, target='host_player')` | 传送玩家到 (x,y,z)（纯 API Actor/Player 调用） | 否 | `mw_player_teleport(x=100, y=70, z=100)` |
+| `mw_spawn_prefab` | `mw_spawn_prefab(prefab_id=None, object_type='Mob', x=0, y=0, z=0, num=1, asset_id=None, world_id=None, trigger=False)` | 在指定世界坐标生成生物/预制体（支持 prefab_id 或 asset_id） | 否 | `mw_spawn_prefab(prefab_id="<prefab_id>", x=100, y=65, z=100)` |
+
+### 官方能力与探查
+
+| 工具 | 精确签名 | 用途与说明 | 需 confirm | 调用示例 |
+|---|---|---|---|---|
+| `mw_official_tool` | `mw_official_tool(module, tool_name='', args=None)` | 【官方能力统一入口】7801 原生桥直调游戏内官方 Lua 工具模块 luascript.ugc.mcp.tools.*（替代已删的 7800 HTTP 三套客户端） | 否 | `mw_official_tool(module="luascript.ugc.mcp.tools.ResourceAssetTools", tool_name="...", args={})` |
+| `mw_probe_environment` | `mw_probe_environment()` | 探测当前 Lua 沙盒环境与服务可用性（纯原生桥只读） | 否 | `mw_probe_environment()` |
+| `mw_probe_lua_import_bindings` | `mw_probe_lua_import_bindings()` | 探测 Lua 导入绑定可用性（辅助版本升级后核对模块路径） | 否 | `mw_probe_lua_import_bindings()` |
+| `mw_notify` | `mw_notify(msg)` | 向游戏发送通知/提示消息（纯 API） | 否 | `mw_notify(msg="建造完成")` |
+
+### 观察与配置审计
+
+| 工具 | 精确签名 | 用途与说明 | 需 confirm | 调用示例 |
+|---|---|---|---|---|
+| `mw_ui_screenshot` | `mw_ui_screenshot(hwnd=0, scope='client')` | 被动截取游戏客户区 PNG（只读观察，不含点击驱动） | 否 | `mw_ui_screenshot(scope="client")` |
+| `mw_mcp_audit_log` | `mw_mcp_audit_log(limit=50, tool='', only_failed=False)` | 查询 MCP 工具调用审计日志（最近 N 条、可按 tool 过滤失败项） | 否 | `mw_mcp_audit_log(limit=20, only_failed=True)` |
+| `mw_get_config` | `mw_get_config()` | 读取当前 MCP 配置（路径、超时、护栏等） | 否 | `mw_get_config()` |
+| `mw_update_config` | `mw_update_config(updates)` | 更新白名单内的配置项（非法键会被拒绝） | 否 | `mw_update_config(updates={"poll_interval": 0.3})` |
+
+---
+
+## 2. Python 模块直接调用接口（写脚本或内部封装时，优先直接 import，比包一层 MCP 更快）
+
+> 解释器标注 `.venv` 的用仓库 `./.venv/Scripts/python.exe`（含 pywin32）；若从 `runtime/` 目录下脚本运行，加 `PYTHONPATH=.` 把仓库根加入 `sys.path`。
+
+| 模块.入口 | 精确签名 | 解释器 | 源码路径 | 用途 |
+|---|---|---|---|---|
+| `minworld_mcp.native_bridge.lua` | `lua(code, timeout_ms=5000, session=None, detail=None, http_timeout=None)` | .venv | `minworld_mcp/native_bridge.py` | Python 侧直接调 7801 桥执行 Lua（内部模块间调用无需 confirm；返回 {ok, results, ...}） |
+| `minworld_mcp.native_bridge.block_write` | `block_write(obj, items=None, name="World", slot=85, src=3, ...)` | .venv | `minworld_mcp/native_bridge.py` | Python 侧直接调 C++ /block_write 槽 85 批量写块 |
+| `minworld_mcp.native_bridge.status / ensure_injected / auto_inject` | `status() / ensure_injected(pid=None, trigger_state=False, wait_s=8.0) / auto_inject(...)` | .venv | `minworld_mcp/native_bridge.py` | 桥健康查询与自动注入（已移除 official_bridge 7800 探活兜底） |
+| `minworld_mcp.route_c_local.import_obj_local` | `import_obj_local(input_path, name="", desc="", file_type=0, apply=True, target="host_player", restore_after=False, texture_path="", expected_submesh=0, verify_timeout=8.0, flip_z=False, target_height=2.0)` | .venv | `minworld_mcp/route_c_local.py` | 路线 C 纯 API 导入核心：规范化 body.obj/body.png → EncryptFile → 离线解密+完整路径 GetModelZipFileResType 校验 → AddNewResource(needUpload=false) → 几何验证挂载 |
+| `minworld_mcp.route_c_local.mount_and_verify` | `mount_and_verify(model_str, target="host_player", restore_after=False, expected_submesh=0, verify_timeout=8.0)` | .venv | `minworld_mcp/route_c_local.py` | 挂载 UGCObj_<lid> 并用 cmp 几何指标验证（含默认兜底护栏；失败或 restore_after 自动逆序恢复宿主） |
+| `minworld_mcp.route_c_local.remove_local_resource / inspect_encrypted_uasset` | `remove_local_resource(logic_id, confirm=False, delete_file=True) / inspect_encrypted_uasset(uasset_path, password=ZIPCRYPTO_PASSWORD)` | .venv（后者纯离线，.venv/系统均可） | `minworld_mcp/route_c_local.py` | 本地资源安全删除（拒删 serverId 非空）/ Python 离线解密校验官方加密包内容 |
+| `minworld_mcp.quick_ops.model_quick / scene_commit` | `model_quick(input_path="", model_str="", asset_id="", ...) / scene_commit(blocks=None, box=None, models=None, teleport=None, confirm=False, ...)` | .venv | `minworld_mcp/quick_ops.py` | 纯路线 C 带缓存快路径 / 声明式方块+模型+传送事务（已移除 run_full_import UI 回退） |
+| `minworld_mcp.session_bootstrap.ensure_logged_in_map（可直接 CLI）` | `ensure_logged_in_map(world_id=31024076992189, *, launch_if_missing=True, overall_timeout_s=240.0, ...)` | .venv | `minworld_mcp/session_bootstrap.py` | 一键游戏拉起 → 桥注入 → API 登录 → API 进图编辑态（实测冷启动 ~45.5s）。CLI：./.venv/Scripts/python.exe -m minworld_mcp.session_bootstrap <worldid> |
+| `minworld_mcp.slot_policy.check / load_kb` | `check(bridge_policy=None, rtti=None) / load_kb()` | .venv | `minworld_mcp/slot_policy.py` | 核对在线桥槽位白名单与 slot_semantics.json 知识库一致性，返回自愈建议 |
+
+---
+
+## 3. 离线逆向与重算工具索引（`tools/` 目录）
+
+| 工具脚本 | 解释器要求 | 调用命令 / 库入口 | 用途 |
+|---|---|---|---|
+| `tools/version_rebase.py` | 系统 python（需 capstone） | `python tools/version_rebase.py rebase [--apply] [--update-manifest] / init-baseline` | 【版本重算主工具】模块 SHA256 漂移、11 个掩码签名函数锚点重定位、ZipCrypto 密码重提取+官方包真解密验证、Lua↔C 绑定自动重提 diff、lua51 导出重列 |
+| `tools/build_capability_index.py` | 任意 Python（纯 stdlib） | `python tools/build_capability_index.py [--check]` | 重新生成 docs/capability_index.md 与 runtime/capability_index.json（与 server.py 工具集强一致） |
+| `tools/extract_lua_bindings.py` | 系统 python（需 capstone） | `python tools/extract_lua_bindings.py <game_dir> --auto-range [--out runtime/lua_bindings]` | Lua↔C 2007 对绑定提取器；--auto-range 用 setBlockEx 字符串 xref 自动定位巨型注册函数（版本抗漂移） |
+| `tools/lj_dis_clean.py` | 系统 python（或任意装有依赖的 Python） | `python tools/lj_dis_clean.py <file.luac> [--filter 函数名]（或 import disasm_file(path) 返回文本）` | 带校准 lua_opmap_full.json 与 FR2 双槽 CALL 实参窗口语义的干净 LuaJIT 反汇编器（替代旧 lj_dis.py） |
+| `tools/lj_dis.py` | 系统 python | `python tools/lj_dis.py ...` | 早期反汇编器（opcode 标注有旧误标，新工作优先用 lj_dis_clean.py） |
+| `tools/pe_xref.py` | 任意 Python（纯 stdlib） | `python tools/pe_xref.py <dll路径>（库用法：PE(path).find_strings / lea_refs_to / call_refs_to / find_fn / r2o）` | 最小纯 Python PE32+ 解析器（节表、.pdata 精确函数边界、字符串搜索与 RIP 相对 LEA/E8 call 交叉引用）；手工重定位函数锚点的核心库 |
+| `tools/thunk_map.py` | 任意 Python（纯 stdlib） | `python tools/thunk_map.py <game_dir> <vtable_rva_hex> [--maxfuncs 80] [--resolve]（库用法：PeRaw(dll_path)）` | PeRaw 解析节表/导入表 IAT/导出表/cstr/虚表槽；map_vtable 展开 thunk 跳转目标 |
+| `tools/vtable_disasm.py` | 系统 python（需 capstone） | `python tools/vtable_disasm.py "<game_dir>/libSandboxGame.dll" World --slots 80-132 --json` | 按类名或虚表 RVA 展开虚表槽并反汇编指定槽号函数（槽 85 等重核用） |
+| `tools/sdk_verify.py` | 系统 python（纯 stdlib） | `python tools/sdk_verify.py --dll "<game_dir>/libSandboxGame.dll" --sdk-dir "<DumpSDK目录>" --json runtime/sdk_verify_report.json` | MSVC x64 RTTI（COL/TypeDescriptor/vtable）布局无关版本漂移比对（不信旧 SDK 绝对 RVA） |
+| `tools/blockop_disasm.py` | 系统 python（需 capstone） | `python tools/blockop_disasm.py "<dll路径>" <目标> [--slots ...] [--json]` | BlockOperation 写链反汇编辅助（早期方块写路径分析工具） |
+| `tools/exports_map.py` | 任意 Python（纯 stdlib） | `python tools/exports_map.py <game_dir> [--out runtime/exports_map.json]` | 导出符号映射表生成（runtime/exports_map.json，约 8.5MB，本地用不入库） |
+
+---
+
+## 4. 核心数据资产与映射文件位置表
+
+| 路径 | git 追踪 | 类别 | 内容与更新方式 |
+|---|---|---|---|
+| `docs/high_value_knowledge.md` | 是 | 高价值未公开资产册 | ZipCrypto 密码与格式、Lua↔C 关联、槽 85、未公开 API、FR2 编码、桥重编命令的置顶权威索引 |
+| `docs/function_links_registry.md` | 是 | 函数联系总表（强制登记） | 所有已逆向/实测函数联系的参数、栈位、RVA/行号与证据路径（先查表再逆向，禁止重复反汇编） |
+| `docs/capability_index.md` | 是 | 任务进度与工具索引（人读） | 本文件：由 tools/build_capability_index.py 生成，勿手改工具表 |
+| `runtime/capability_index.json` | 是 | 工具与资产索引（机器读） | 37 个工具精确签名与元数据 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取 |
+| `docs/route_c_progress.md` | 是 | 任务进度主档 | 当前阶段状态、纯 API 标准序列、方法论与近期进展流水 |
+| `runtime/route_c_progress.json` | 是 | REA 机器进度台账 | Evidence（区分 static_disasm / runtime_observed）/ Obligations（RC-O1~O6 全 closed）/ Residual unknowns / key_mappings |
+| `docs/version_rebase_playbook.md` | 是 | 版本重算手册 | 版本更新后什么变什么不变、重算路线、手工字符串锚点法、槽/桥/opcode 重算与冒烟清单 |
+| `runtime/version_manifest.json` | 是 | 版本锚点基线 | 7 个模块 SHA256、11 个函数掩码签名与基线 RVA、lua51 导出基线、1732 个 Lua 绑定基线名 |
+| `runtime/lua_bindings.csv` | 是 | Lua↔C 绑定全表（表格） | 2007 对注册对平面表，支持 diff 查版本变更；同目录 .json/.md 一并 git 追踪 |
+| `runtime/exact_bindings.json` | 是 | 运行时精确绑定映射 | 运行时观测校准的 Lua 名 → C 绑定精确表（runtime_observed 权威，版本大改后需重导） |
+| `runtime/lua_opmap_full.json` | 是 | 自定义 LuaJIT opcode 映射 | 游戏 FR2 双槽帧自定义 opcode 号 → 指令名（CALL=66 等校准成果） |
+| `minworld_mcp/resources/slot_semantics.json` | 是 | 虚表槽位知识库 | 已验证槽签名/参数编码/实测记录/黑名单（World:85 等）；镜像桥内 kVettedSlots |
+| `runtime/asset_registry.json` | 否（本地状态） | 内容哈希模型登记表 | 源模型文件 sha256+打包变体 → 已验证 model_str/asset_id（本机运行状态，可用 MW_ASSET_REGISTRY 覆盖路径） |
+| `minworld_mcp/native/mw_bridge.dll` | 是 | 原生桥二进制（v2.7.7） | 源码同目录 mw_bridge.cpp，clang++ 重编命令见 high_value_knowledge.md §5 |
+
+---
+
+## 5. 已删除的低能 / 重复 / 不抗版本更新能力（防复活备忘）
+
+> 2027-01-01 架构收敛：删除低能、不抗版本更新（像素/UI/硬编码地址盲调）与重复的通道能力；MCP 工具由 88 精简至 37，全部保留在 git 历史（提交前版本）可追溯，但禁止把旧通道当主链恢复。
+
+- **替代去向**：方块批量写保留带护栏的 mw_native_block_write（槽 85）；官方编辑器能力保留 7801 直调官方 Lua 模块的 mw_official_tool；截图保留被动 mw_ui_screenshot；一切底层诊断可临时走 mw_lua_exec 或本地脚本。
+
+| 已删除类别 | 被删内容（禁止作为主链路重新引入） |
+|---|---|
+| Lua 重复入口与 7800 盲发回退 | mw_lua_run；mw_native_lua（功能并入 mw_lua_exec 的 session 参数）；MW_7800_FALLBACK 环境变量默认回退逻辑；native_bridge.try_lua；ensure_injected 里的 official_bridge.lua_run 探活兜底 |
+| 7800 HTTP 三套重复客户端 | mw_7800_status/resources/prefabs/node/component/property_set/ui/blueprints/script_set；mw_official_mcp_status；mw_official_mcp_call；对应模块 minworld_mcp/official_bridge.py 与 official_mcp.py（已 git rm） |
+| FGUI 与 Win32 UI 点击驱动 | mw_fgui_probe/snapshot/find/hit/act；mw_ui_click/hotkey/type_text/fill_file_dialog/coord_convert/list_windows/ui_shot；mw_world_to_screen/world_coords/axis_marker；mw_input_helper 工具包装；模块 fgui_client.py 已 git rm |
+| FGUI 模型导入与碎零件包装 | mw_model_prepare_package；mw_model_import_auto；mw_model_quick（MCP 包装删除，纯路线 C 逻辑保留在 quick_ops.model_quick）；mw_model_import_local_api（更名 mw_model_import）；mw_model_discover_candidates；mw_save_import_profile；mw_model_attach/remove_part/play_anim；mw_item_add_part/del_part；模块 importer.py 与 import_events.py（已 git rm） |
+| 裸内存/盲虚表探针与日志噪音 | mw_native_callv；mw_native_callv_slot；mw_native_probe；mw_native_objects（工具包装删；session_cache 内部 Python 调用保留以解析 World 句柄）；mw_native_api（深扫 _G 触发 __index 风险）；mw_native_modules/capabilities/logs/clear_logs/log_event/stream/watch |

@@ -399,14 +399,9 @@ def test_health_and_lua(fake_bridge):
     assert empty["ok"] is False
 
 
-def test_status_and_try_lua(fake_bridge, monkeypatch):
+def test_status_only(fake_bridge):
     st = nb.status()
     assert st["ready"] is True and st["bridge"]["lua_state"] is True
-    assert nb.try_lua("return 1")["ok"] is True
-    # bridge down -> try_lua returns None (mw_lua_run falls back to 7800 submit)
-    fake_bridge.shutdown()
-    monkeypatch.setattr(nb, "_http", lambda *a, **k: (_ for _ in ()).throw(nb.NativeBridgeError("X", "down")))
-    assert nb.try_lua("return 1") is None
 
 
 def test_ensure_injected_helper_missing(tmp_path, monkeypatch):
@@ -699,14 +694,6 @@ def test_auto_inject_failure_cooldown(monkeypatch, tmp_path):
     nb.reset_auto_state()
 
 
-def test_try_lua_auto_injects_before_fallback(monkeypatch):
-    monkeypatch.setattr(nb, "_http", _http_down)
-    seen = []
-    monkeypatch.setattr(nb, "auto_inject", lambda **kw: (seen.append(kw), {"ok": False, "skipped": "x"})[1])
-    assert nb.try_lua("return 1") is None
-    assert seen and seen[0]["reason"] == "mw_lua_run"
-
-
 def test_native_ops_dispatch_auto_injects(monkeypatch):
     states = [{"reachable": False, "error": "down"}, {"reachable": True, "lua_state": True}]
     calls = []
@@ -739,24 +726,6 @@ def test_native_op_has_no_dead_file_bridge_fallback(monkeypatch):
         assert d.get("offline") is True
         assert d.get("error", {}).get("code") == "NATIVE_BRIDGE_UNAVAILABLE"
         assert "mw_bridge_get_script" not in str(d)
-
-
-def test_server_mw_ping_and_lua_run_timeout_wiring(monkeypatch):
-    from minworld_mcp import server
-    seen = []
-    monkeypatch.setattr(server, "_native_op", lambda name, action, params=None, timeout_ms=5000: (
-        seen.append((name, action, timeout_ms)), "ok")[1])
-    assert server.mw_ping() == "ok"
-    assert seen == [("mw_ping", "ping", 10000)]
-
-    lua_calls = []
-    monkeypatch.setattr(nb, "try_lua", lambda code, timeout_ms=5000, detail=None: (
-        lua_calls.append((code, timeout_ms, detail)), {"ok": True, "results": [1], "via": "native_bridge"})[1])
-    r = server.mw_lua_run("return 1", confirm=True, timeout_ms=4321)
-    assert lua_calls == [("return 1", 4321, None)]
-    assert r.structuredContent["via"] == "native_bridge"
-    r2 = server.mw_lua_run("return 2", confirm=True, detail="full")
-    assert lua_calls[-1] == ("return 2", 5000, "full")
 
 
 def test_portable_mirror_isolation_and_pid_access_denied(tmp_path, monkeypatch):
@@ -833,21 +802,6 @@ def test_lua_detail_param_passthrough(fake_bridge):
     assert "detail" not in _FakeBridge.seen[-1]
 
 
-def test_mw_lua_run_fallback_disabled_env(fake_bridge, monkeypatch):
-    import os
-    from minworld_mcp import server
-    monkeypatch.setenv("MW_7800_FALLBACK", "0")
-    assert server._allow_7800_fallback() is False
-    # bridge rejects /lua (feature off) -> no 7800 fallback, structured native-unavailable error
-    nb.bridge_config_set({"lua": False})
-    r = server.mw_lua_run("return 1", confirm=True)
-    data = r.structuredContent
-    assert data["ok"] is False and data["error"]["code"] == "NATIVE_BRIDGE_UNAVAILABLE"
-    assert data["error"]["retryable"] is True
-    monkeypatch.setenv("MW_7800_FALLBACK", "1")
-    assert server._allow_7800_fallback() is True
-
-
 def test_mw_native_config_tool_offline(tmp_path, monkeypatch):
     from minworld_mcp import server
     monkeypatch.setenv("MW_RUNTIME_DIR", str(tmp_path / "cfg_iso"))
@@ -889,21 +843,6 @@ def test_lua_detail_param_passthrough(fake_bridge):
     assert _FakeBridge.seen[-1].get("detail") == "full"
     nb.lua("return 1")
     assert "detail" not in _FakeBridge.seen[-1]
-
-
-def test_mw_lua_run_fallback_disabled_env(fake_bridge, monkeypatch):
-    import os
-    from minworld_mcp import server
-    monkeypatch.setenv("MW_7800_FALLBACK", "0")
-    assert server._allow_7800_fallback() is False
-    # bridge rejects /lua (feature off) -> no 7800 fallback, structured native-unavailable error
-    nb.bridge_config_set({"lua": False})
-    r = server.mw_lua_run("return 1", confirm=True)
-    data = r.structuredContent
-    assert data["ok"] is False and data["error"]["code"] == "NATIVE_BRIDGE_UNAVAILABLE"
-    assert data["error"]["retryable"] is True
-    monkeypatch.setenv("MW_7800_FALLBACK", "1")
-    assert server._allow_7800_fallback() is True
 
 
 def test_mw_native_config_tool_offline(tmp_path, monkeypatch):
@@ -974,19 +913,6 @@ def test_objects_query_and_guards(fake_bridge):
     nb.bridge_config_set({"objects": True})
 
 
-def test_mw_native_objects_tool_offline(tmp_path, monkeypatch):
-    from minworld_mcp import server
-    monkeypatch.setenv("MW_RUNTIME_DIR", str(tmp_path / "obj_iso"))
-    monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", tmp_path / "missing.json")
-    monkeypatch.setattr(nb, "_portable_bridge_config_path", lambda: tmp_path / "no_mirror.json")
-    nb._STATE_OK_CACHE["cfg"] = None
-    r = server.mw_native_objects(name="ScriptBridge")
-    data = r.structuredContent
-    assert data["ok"] is False and data["code"] == "NO_BRIDGE_CONFIG"
-    assert "native_bridge.json" in data["error"]
-    nb._STATE_OK_CACHE["cfg"] = None
-
-
 def test_probe_query_and_guards(fake_bridge):
     # normal read: hex + qwords + module_rva
     r = nb.probe("0x1f2a3b40", read=16)
@@ -1005,18 +931,6 @@ def test_probe_query_and_guards(fake_bridge):
     g = nb.probe("0x1f2a3b40")
     assert g["ok"] is False and g["stage"] == "transport" and "feature_disabled" in str(g["error"])
     nb.bridge_config_set({"probe": True})
-
-
-def test_mw_native_probe_tool_offline(tmp_path, monkeypatch):
-    from minworld_mcp import server
-    monkeypatch.setenv("MW_RUNTIME_DIR", str(tmp_path / "probe_iso"))
-    monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", tmp_path / "missing.json")
-    monkeypatch.setattr(nb, "_portable_bridge_config_path", lambda: tmp_path / "no_mirror.json")
-    nb._STATE_OK_CACHE["cfg"] = None
-    r = server.mw_native_probe(addr="0x1234")
-    data = r.structuredContent
-    assert data["ok"] is False and data["code"] == "NO_BRIDGE_CONFIG"
-    nb._STATE_OK_CACHE["cfg"] = None
 
 
 def test_callv_query_and_guards(fake_bridge):
@@ -1038,18 +952,6 @@ def test_callv_query_and_guards(fake_bridge):
     g = nb.callv("0x1f2a3b40", "0x1801b06dd0")
     assert g["ok"] is False and g["stage"] == "transport" and "feature_disabled" in str(g["error"])
     nb.bridge_config_set({"callv": True})
-
-
-def test_mw_native_callv_tool_offline(tmp_path, monkeypatch):
-    from minworld_mcp import server
-    monkeypatch.setenv("MW_RUNTIME_DIR", str(tmp_path / "callv_iso"))
-    monkeypatch.setattr(nb, "BRIDGE_CONFIG_PATH", tmp_path / "missing.json")
-    monkeypatch.setattr(nb, "_portable_bridge_config_path", lambda: tmp_path / "no_mirror.json")
-    nb._STATE_OK_CACHE["cfg"] = None
-    r = server.mw_native_callv(obj="0x1", func="0x2")
-    data = r.structuredContent
-    assert data["ok"] is False and data["code"] == "NO_BRIDGE_CONFIG"
-    nb._STATE_OK_CACHE["cfg"] = None
 
 
 def test_callv_slot_mode(fake_bridge):
@@ -1083,11 +985,7 @@ def test_callv_coord_forwarded(fake_bridge):
     assert r2["ok"] and r2["coord"] == "10,60,8"
     # Python ints are serialized as hex because the bridge parses arg* base-16
     assert "arg2=0x25d" in r2["query"]
-    # MCP tool exposes arg4/arg5/coord too
-    from minworld_mcp import server
-    res = server.mw_native_callv_slot(obj="0x1f2a3b40", name="MainWorldProxy",
-                                      slot=85, arg2=605, arg4=3, coord="8,60,8")
-    assert res.structuredContent["ok"] is True and res.structuredContent["coord"] == "8,60,8"
+
 
 
 def test_block_write_batch_forwarded(fake_bridge):
@@ -1123,3 +1021,16 @@ def test_slot_policy_healthcheck(fake_bridge):
     assert "callv_unvetted" in nb.KNOWN_FEATURES
     tool = server.mw_native_slot_policy()
     assert "kb_vetted" in tool.structuredContent
+
+
+def test_mw_lua_exec_confirm_and_no_7800_fallback(fake_bridge, monkeypatch):
+    from minworld_mcp import server
+    r0 = server.mw_lua_exec("return 1")
+    assert r0.structuredContent["error"]["code"] == "CONFIRM_REQUIRED"
+    ok = server.mw_lua_exec("return 1", confirm=True)
+    assert ok.structuredContent["ok"] is True and ok.structuredContent["via"] == "native_bridge"
+    nb.bridge_config_set({"lua": False})
+    r = server.mw_lua_exec("return 1", confirm=True)
+    data = r.structuredContent
+    assert data["ok"] is False and data["error"]["code"] == "NATIVE_BRIDGE_UNAVAILABLE"
+    assert data["error"]["retryable"] is True

@@ -17,9 +17,18 @@
 
 ## 0. 一句话现状（Where we are）
 
+> **【2027-01-01 22:00 架构收敛与资产保护更新（覆盖下文历史工具名与工具数）】**
+> - MCP 工具面已由 88 收敛为 **37 个纯 API 高价值工具**。下文历史流水中的 `mw_model_import_local_api` 与 `mw_model_quick(prefer_local_api=True)` 现已统一为 **`mw_model_import`**（内部调 `quick_ops.model_quick` → `route_c_local.import_obj_local` / `mount_and_verify`）；`mw_model_local_remove` 保留原名；`mw_model_import_auto` / `mw_model_prepare_package` / `mw_model_quick` 不再作为 MCP 工具暴露（Python 函数 `quick_ops.model_quick` 保留内部复用）。
+> - 已彻底删除 `official_bridge.py` / `official_mcp.py` / `importer.py` / `import_events.py` / `fgui_client.py` 模块与 `mw_lua_run` 的 7800 盲发回退，**所有 Lua 只走 7801 原生桥**（不可用时返回结构化 `NATIVE_BRIDGE_UNAVAILABLE`，绝不静默回退）。
+> - **下一个 agent 优先读的四份入口**：
+>   1. `docs/capability_index.md`（37 工具精确签名 / Python API / 离线工具 / 核心文件路径索引，由 `tools/build_capability_index.py` 自动生成，机器版 `runtime/capability_index.json`）；
+>   2. `docs/high_value_knowledge.md`（官方未公开高价值资产总册：ZipCrypto 密码 `M1N1w;,UGC_aSS5t`、官方 OBJ 包格式、Lua↔C 2007 绑定、FR2 自定义 opcode、虚表槽位与内部 API 精确参数）；
+>   3. `docs/version_rebase_playbook.md` + `tools/version_rebase.py`（版本更新一键重算：系统 `python tools/version_rebase.py rebase`，基线 `runtime/version_manifest.json`）；
+>   4. `docs/function_links_registry.md`（§6.5 起为最新函数与锚点联系）。
+
 - **登录「出现可登录按钮后还要等 5 分钟」已根治**：原生桥升 **v2.7.7**（自动跟踪 Lua 线程 tid、优先绑响应正常的窗口、超时/投递失败自动解绑重选）+ 新建 `minworld_mcp/session_bootstrap.py`，冷启动到地图编辑态实测 **45.5 秒**（其中登录按钮就绪后约 0.2s 完成点击，点击到进图约 23s）。
 - **路线 C（OBJ 场景模型通道）已全链路打通并封装进 MCP，全程零 UI、零云上传、零审核**：`.obj`（或 `.glb` 离线转 OBJ）按官方实物格式打包为根目录 **`body.obj` + `body.png`**（外加 `EncryptFile` 注入的 `desc.json`）→ `mrm:EncryptFile` 产出官方 ZipCrypto `.uasset` → `curMap:AddNewResource(needUpload=false, fileType=0或50)` 本地注册并 `Save()` → 模型串 **`UGCObj_<logicId>`** 挂载到真实 `Model` 组件后实测 **`submesh=1, matcount=1, IsLoadModelFinished=true`**（8 次连续轮询稳定，区别于负对照兜底 `submesh=3` 与坏 `.mesh` 包 `submesh=0`），测试后宿主 100% 恢复 `skin_259`（`submesh=3, matcount=3, custom=false`），所有测试资源/文件已清理隔离。
-- **已上线 MCP 工具与模块**：`minworld_mcp/route_c_local.py`（纯 Python + 原生桥 Lua API）；MCP 新工具 **`mw_model_import_local_api`** 与 **`mw_model_local_remove`**，并在 `mw_model_quick` 新增 **`prefer_local_api=True`** 纯 API 模式（缓存命中也走纯 API 几何验证挂载，不回退 FGUI）。全量测试 **129 passed**。
+- **已上线 MCP 工具与模块（2027-01-01 收敛后现行口径）**：`minworld_mcp/route_c_local.py`（纯 Python + 原生桥 Lua API）；MCP 唯一默认导入工具 **`mw_model_import`**（合并原 `mw_model_import_local_api` 与 `mw_model_quick(prefer_local_api=True)`，缓存命中走纯 API 几何验证挂载）与 **`mw_model_local_remove`**。当前全工程 MCP 工具共 **37** 个，全量测试 **89 passed, 1 skipped**（skip 为 `.venv` 无 capstone）+ 系统 Python capstone 断言通过。
 - **关键认知修正（避免重复踩坑）**：`assetType=2`（OBJ）运行时包官方实物（本机 22 个官方 Mod `.uasset` 解密实证）内部就是**原始 `.obj` 文件 + `body*.png` 贴图**，**不需要** `ModelImportExe modelType=0` 产出的 `.mesh`/`.importer`（那是模型库/方块中间格式，塞入 OBJ 包会导致 `submesh=0`）。`UgcAssetMgr:GetModelZipFileResType` 必须传**完整 OS 路径**（传 `data/w...` 相对路径恒返回 `-1`，不是包不合格！）。
 
 ---
@@ -47,7 +56,7 @@
 | Stage 2 | 本地加密 `.uasset` 打包（官方 ZipCrypto + 根目录 `desc.json`） | ✅ verified | `mrm:EncryptFile` → `ZipAssets` 产出 flags=`0x0003` ZipCrypto 加密包，内置密码 `M1N1w;,UGC_aSS5t`（`EV-ZIPCRYPTO-PWD`）；Python `zipfile` `pwd=` 可离线直接解密回读校验（`inspect_encrypted_uasset`） |
 | Stage 3 | 地图本地资源注册（零上传） | ✅ verified | `AddNewResource(needUpload=false, fileType=0/50)` → `serverId=""`、`uploadVersion=0`、`Status=91`、`isLocal=true`，出现在 `GetInfosByAssetType(2)`，`Save()` 持久化（`EV-ADDNEW-LOCAL`） |
 | Stage 4 | 场景 `UGCObj_<id>` 真实网格加载验证 + 测试残留清理 | ✅ **verified（已完成）** | `runtime/route_c_stage4_obj_zip_test.json`：`body.obj`+`body.png` 包在 `fileType=0` 与 `fileType=50` 下均稳定 `submesh=1, matcount=1, finished=true`（`EV-STAGE4-OBJZIP-MOUNT`）。宿主已复原；测试 lid 经 `RemoveResourceInfo({lid}, false)`+`Save()` 全部清除，`resourceList.data` 已验证无测试残留（`EV-RC05-CLEANUP`） |
-| Stage 5 | 封装纯 API Python/Lua 模块接入 MCP，替代 `importer.py` UI/云流程 | ✅ **verified（已完成）** | `minworld_mcp/route_c_local.py` + MCP 工具 `mw_model_import_local_api`、`mw_model_local_remove`、`mw_model_quick(prefer_local_api=True)`。活体端到端 `runtime/route_c_module_live_e2e.json` 一次通过（首次轮询 `submesh=1`、恢复宿主 `restored=true`、删除成功），全量测试 **129 passed**（`EV-ROUTE-C-MODULE-E2E`） |
+| Stage 5 | 封装纯 API Python/Lua 模块接入 MCP（原 UI `importer.py` 已物理删除） | ✅ **verified（已完成）** | `minworld_mcp/route_c_local.py` + 现行 MCP 工具 `mw_model_import`（原 `mw_model_import_local_api` 与 `mw_model_quick(prefer_local_api=True)` 合并更名）、`mw_model_local_remove`。活体端到端 `runtime/route_c_module_live_e2e.json` 一次通过（`submesh=1`、`restored=true`），2027-01-01 收敛后 pytest **89 passed, 1 skipped**（`EV-ROUTE-C-MODULE-E2E`, `EV-MCP-PRUNE-37`） |
 
 ### 已验证的完整纯 API 打包 + 注册 + 挂载序列（可直接复用，模块已封装为 `route_c_local.import_obj_local`）
 
@@ -186,7 +195,7 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 ## 5. 路线 C 收尾状态与后续可选方向
 
-1. **OBJ 场景模型主链已闭环（Stage 1–5 中 OBJ 链全部 verified）**：纯 API 导入、挂载验证、逆序恢复、本地资源清理均已通过活体端到端验证，并接入 MCP（工具总数 86 → 88，测试同步更新，全套 129 passed）。
+1. **OBJ 场景模型主链已闭环（Stage 1–5 中 OBJ 链全部 verified）**：纯 API 导入、挂载验证、逆序恢复、本地资源清理均已通过活体端到端验证，并接入 MCP（历史曾 86 → 88；2027-01-01 架构收敛后为 **37** 个纯 API 工具，入口 `mw_model_import` / `mw_model_local_remove`）。
 2. **测试残留已全部清理**：
    - 地图 OBJ 资源表 `GetInfosByAssetType(2)` 已为空（测试前基线也是 0 个 OBJ），`curMap:Save()` 已持久化，离线解密 `resourceList.data` 确认不含任何测试 lid。
    - `obj/` 下测试 `.uasset` 全部清除（含孤儿 `9320`），`_rc_scratch/`、`obj/temp`、`omod/temp` 及历史测试 `.icm`（`rc_p1.icm`、`rc_p2.icm`、`strD_val.icm`、空 key `.icm`）均已**移入隔离目录** `route_c_test/quarantine_route_c_<ts>/`（可追溯恢复，未硬删）。
@@ -212,6 +221,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 ## 进展流水（追加式）
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
+
+### 2027-01-01 22:06:27 — 架构收敛：MCP 88→37 纯 API 工具、删除 5 个 UI/云/7800 模块、建成高价值资产册/索引/版本重算工具链
+
+按用户 2027-01-01 指令完成四项交付：① 高价值未公开资产独立成册 docs/high_value_knowledge.md（ZipCrypto 密码 M1N1w;,UGC_aSS5t 及 15 字符 mov dl + lea 't' 构造、官方 OBJ body.obj+body.png 格式、Lua↔C 2007 绑定与自动注册区间定位、FR2 opcode、World:85 等槽位、mrm:EncryptFile/AddNewResource 精确参数）；② 易调用索引 docs/capability_index.md + runtime/capability_index.json，由 tools/build_capability_index.py 从 server.py AST 生成并单测防漂移；③ 物理删除 official_bridge.py / official_mcp.py / importer.py / import_events.py / fgui_client.py 及 4 个专属测试、mw_lua_exec（原 mw_lua_run）默认 MW_7800_FALLBACK 盲发回退、51 个低能/重复/UI/未确认槽位 MCP 工具；模型导入统一为 mw_model_import；④ 版本重算工具 tools/version_rebase.py + 基线 runtime/version_manifest.json + 手册 docs/version_rebase_playbook.md，实测 11 锚点全部 unchanged_at_rva、密码真解密 verified=True、绑定 2007 对 0 增减。验证：pytest 89 passed, 1 skipped；系统 Python capstone 模式测试通过；build_capability_index --check=True；原生桥只读状态 v2.7.7 / lua_state=true / lua_tid==hwnd_tid=28548 / ui_timeouts=0。
+- 新增/更新证据 ID：`EV-MCP-PRUNE-37`, `EV-VERSION-REBASE-TOOL`
+
 
 ### 2027-01-01 19:52:05 — 路线 C OBJ 通道全链路打通：原始 body.obj 包真实挂载 submesh=1，纯 API 模块与 MCP 工具上线，测试残留清零
 
@@ -283,7 +298,15 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 5. **临时摆拍 vs 几何判据**：`GO:CreateEditEmptyActor()` 创建的空壳对象（`ObjType.Empty`）即使挂载成功也不在画面渲染，但其 `smc:GetSubmeshNum()` 指标可靠；需要视觉截图时应走真实角色第三人称视角并先关闭遮挡菜单面板。用完的测试对象必须 `go:Destroy()` 销毁。
 
 ### D. 上下文压缩后的标准恢复步骤（给未来的自己）
-1. 读本文件（§0–§2 状态表 + §C 方法论 + 最后 3 条进展流水）与 `runtime/route_c_progress.json`（`current_focus`、`obligations`、`key_mappings`）。
-2. 查 `docs/function_links_registry.md` 最近新增的节（当前最新到 §6.4）获取函数签名与参数约定。
+1. 读 `docs/capability_index.md`（工具与路径索引）、本文件（§0–§2 状态表 + §C/§E 方法论 + 最后 3 条进展流水）与 `runtime/route_c_progress.json`（`current_focus`、`obligations`、`key_mappings`）。未公开资产细节查 `docs/high_value_knowledge.md`。
+2. 查 `docs/function_links_registry.md` 最近新增的节（当前最新到 §6.5）获取函数签名与参数约定。
 3. 跑一次只读健康检查（用 `native_bridge.status()` 看 `lua_tid==hwnd_tid`、`ui_timeouts`，用 `route_c_local` 的 `cmp` 读取法确认宿主模型当前是什么，别假设还是 `skin_259`）。
 4. 只从未 `closed` 的 obligation / open 的 `residual_unknowns` 继续，**绝不重做已 `verified` 的阶段**。
+
+### E. 架构收敛与抗版本更新速查（2027-01-01 追加）
+1. **MCP 只保留 37 个纯 API 工具**：索引表 `docs/capability_index.md`（生成器 `python tools/build_capability_index.py`，`--check` 校验防过期，单测 `tests/test_capability_index.py` 强制磁盘文件、`server.py` AST 签名与运行时 `_tool_manager` 三者一致）。**切勿复活** `mw_model_import_local_api`（现名 `mw_model_import`）、`mw_lua_run`（现唯一通用入口 `mw_lua_exec(..., confirm=True)`）、FGUI 导入或 7800 回退。
+2. **版本更新一键重算**：用**系统 Python**（有 capstone）跑 `python tools/version_rebase.py rebase`（约 5–7 秒），读 `runtime/version_rebase_report.json` 的 `verdict`：
+   - `no_module_change`：直接用，无需改代码；
+   - `auto_rebase_ready_review_and_smoke_test`：核对重提的绑定/密码/锚点后 `--apply` / `--update-manifest`，再做只读冒烟；
+   - `manual_attention_required`（`signature_drifted` 或多候选）：按 `docs/version_rebase_playbook.md` §4 用字符串 xref（如 `"body.omod"`、`"setBlockEx"`）手工重锚，**绝不盲猜多候选 RVA**。
+3. **解释器分工勿混**：系统 `python` 有 capstone（跑 `tools/extract_lua_bindings.py`、`tools/version_rebase.py`、`tools/vtable_disasm.py`），但**无 pytest 无 pywin32**；仓库 `.venv/Scripts/python.exe` 有 pywin32 无 capstone（跑 pytest 与桥调用，pytest 命令前缀 `PYTHONPATH=.`）。

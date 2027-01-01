@@ -99,20 +99,6 @@ def test_native_helper_threaded_server_ping_not_blocked_by_inject_lock(monkeypat
         t.join(timeout=3.0)
 
 
-def test_official_mcp_client_proxy_confirm_guard(monkeypatch):
-    from minworld_mcp import official_mcp
-    om = official_mcp.OfficialMCPClient(url="http://127.0.0.1:1/mcp")
-
-    def fake_rpc(method, params=None, timeout=None):
-        return {"content": [{"type": "text", "text": '{"deleted": true}'}], "isError": False}
-
-    monkeypatch.setattr(om, "rpc", fake_rpc)
-    r3 = om.proxy_call("delete_resource_asset", {"uuid": "abc"})
-    assert r3["ok"] is False and r3["error"]["code"] == "CONFIRM_REQUIRED"
-    r4 = om.proxy_call("delete_resource_asset", {"uuid": "abc"}, confirm=True)
-    assert r4["ok"] is True and r4["result"].get("deleted") is True
-
-
 def test_integrity_level_and_executables(tmp_path: Path):
     # self process integrity readable via pywin32
     import os

@@ -40,8 +40,8 @@ class NativeBridgeUnavailable(RuntimeError):
 class NativeBridgeAdapter:
     """Adapter exposing the legacy ``bridge.call(action, params, timeout)`` / ``bridge.status()`` shape.
 
-    Lets ``fgui_client`` and ``importer`` run on the injected native bridge without caring
-    about transport details (all ops execute via ``native_stdlib`` in the game process).
+    Retained for internal callers that expect ``bridge.call(action, params, timeout)`` semantics;
+    ops execute via ``native_stdlib`` in the game process (legacy ``fgui_client``/``importer`` were removed).
     """
 
     def status(self) -> dict[str, Any]:

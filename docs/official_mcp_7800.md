@@ -1,3 +1,5 @@
+> **【历史归档 · 7800 官方 MCP 调研记录】** 7800 HTTP 包装客户端（`official_mcp.py`、`mw_official_mcp_call`、`mw_7800_*`）已于 2027-01-01 删除；如需官方能力，用 `mw_official_tool` 经 7801 原生桥调用游戏内 `luascript.ugc.mcp.tools.*` 模块。本文保留对官方工具参数形态的参考资料价值，但不再描述本项目的主调用链。
+
 # 游戏内置官方 MCP（7800 端口）工具清单
 
 > 来源：对 `http://127.0.0.1:7800/mcp` 发起 MCP `initialize` + `tools/list` 实测抓取（uprefab-mcp，协议版本 2024-11-05）；原始 2.8MB JSON 为本地抓取，留在 `runtime/official_tools.json`（`runtime/` 已被 `.gitignore` 忽略，可随时对 7800 重新抓取生成）。

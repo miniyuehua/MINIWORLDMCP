@@ -12,6 +12,8 @@ runtime/*
 !runtime/exact_bindings.json
 !runtime/lua_opmap_full.json
 !runtime/route_c_progress.json
+!runtime/capability_index.json
+!runtime/version_manifest.json
 dist/
 build/
 *.egg-info/

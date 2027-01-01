@@ -1,3 +1,5 @@
+> **维护说明（2027-01-01）**：本文的桥协议、端点、注入机制与 clang++ 构建命令持续有效；但文内 §1 的 MCP 工具列表是早期版本快照。当前默认 MCP 工具集为 **37 个纯 API 高价值工具**，准确清单以自动生成的 `docs/capability_index.md` 为准；旧 `mw_native_lua`/`mw_7800_*` 等工具包装已删，通用 Lua 统一走 `mw_lua_exec`。
+
 # 原生桥（native bridge）：进程内 DLL + 结构化端口
 
 > 目的：7800 官方 MCP 只暴露编辑器数据模型，读不到 Lua 运行时状态。原生桥把一个小型 x64 DLL 映射进 `MiniGameApp.exe`，

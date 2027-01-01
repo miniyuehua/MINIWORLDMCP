@@ -1,3 +1,5 @@
+> **【历史归档 · 已不再是主链路】** 7800 HTTP 客户端方案（`official_bridge.py` / `official_mcp.py` / `mw_7800_*`）已于 2027-01-01 从代码与 MCP 工具中删除；官方编辑器能力统一改由 **7801 原生桥直调 `luascript.ugc.mcp.tools.*`**（MCP `mw_official_tool`）承接。本文仅作早期调研证据保留。现役索引见 `docs/capability_index.md` 与 `docs/high_value_knowledge.md`。
+
 # 7800 作为 IO：高层编排层设计与边界
 
 > **定位更新（协议 v2）**：7800 是游戏内置的**非官方公开端口**，可能随版本更新不可用。现在**主 IO 通道是原生注入桥**（`127.0.0.1:7801`，`mw_bridge.dll`，协议 v2：同步 Lua、日志环、会话、批处理、API 反射、超时保护），

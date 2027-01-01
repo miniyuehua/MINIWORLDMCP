@@ -3,8 +3,8 @@
   "project": "MINIWORLDMCP Route C (offline model import -> local .uasset -> local registration -> local mesh load, zero UI / zero cloud upload)",
   "rea_reference": "https://github.com/morluto/rea (evidence_format:2 concepts, residual unknowns, reconstruction obligation ledgers, guided workflow check-first)",
   "created_at": "2027-01-01 19:16:06",
-  "updated_at": "2027-01-01 19:52:05",
-  "current_focus": "Route C OBJ channel COMPLETE and live-verified end-to-end via pure APIs and MCP (mw_model_import_local_api). Optional follow-ups: OMOD/body.omod channel for ModelImportExe .mesh products or FBX; third-person visual screenshot.",
+  "updated_at": "2027-01-01 22:06:27",
+  "current_focus": "Architecture converged to 37 pure-API MCP tools (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
   "subject_identities": {
     "libSandboxGame.dll": {
       "path": "D:/花生搬家/miniworldLauncher/libSandboxGame.dll",
@@ -41,7 +41,7 @@
     },
     {
       "stage": 5,
-      "name": "纯 API 模块 route_c_local.py 接入 MCP（mw_model_import_local_api / mw_model_local_remove / mw_model_quick(prefer_local_api=True)），零 FGUI/对话框/云上传/审核",
+      "name": "纯 API 模块 route_c_local.py 接入 MCP（现行工具 mw_model_import / mw_model_local_remove，零 FGUI/对话框/云上传/审核；2027-01-01 收敛后 MCP 共 37 个纯 API 工具）",
       "status": "verified"
     }
   ],
@@ -179,6 +179,31 @@
       "verifier": "pass",
       "artifact": "runtime/route_c_module_live_e2e.json",
       "recorded_at": "2027-01-01 19:52:05"
+    },
+    {
+      "evidence_id": "EV-MCP-PRUNE-37",
+      "kind": "code_and_test_contract",
+      "status": "verified",
+      "summary": "server.py MCP 工具 88->37；删除 5 个模块与 7800 回退；pytest 89 passed, 1 skipped；stdio 契约测试通过",
+      "paths": [
+        "D:/Project/MIINIWORLD/MINIWORLDMCP/minworld_mcp/server.py",
+        "D:/Project/MIINIWORLD/MINIWORLDMCP/minworld_mcp/quick_ops.py",
+        "D:/Project/MIINIWORLD/MINIWORLDMCP/tests/test_mcp_stdio.py",
+        "D:/Project/MIINIWORLD/MINIWORLDMCP/tests/test_capability_index.py"
+      ],
+      "recorded_at": "2027-01-01 22:06:27"
+    },
+    {
+      "evidence_id": "EV-VERSION-REBASE-TOOL",
+      "kind": "offline_tool_and_live_binary_verification",
+      "status": "pass",
+      "summary": "version_rebase.py 在 libSandboxGame.dll 上自动定位注册区间、11 锚点原 RVA 命中、ZipCrypto 密码用官方 .uasset 真解密验证通过",
+      "paths": [
+        "D:/Project/MIINIWORLD/MINIWORLDMCP/tools/version_rebase.py",
+        "D:/Project/MIINIWORLD/MINIWORLDMCP/runtime/version_manifest.json",
+        "D:/Project/MIINIWORLD/MINIWORLDMCP/runtime/version_rebase_report.json"
+      ],
+      "recorded_at": "2027-01-01 22:06:27"
     }
   ],
   "obligations": [
@@ -356,7 +381,31 @@
       "mw_model_local_remove"
     ],
     "host_model_restore_reverse_order": "cmp:SetCustomModel(true); cmp:SetModel(origModel); sleep(1.2); cmp:SetCustomModel(origCustom)",
-    "methodology_and_compaction_recovery_protocol": "docs/route_c_progress.md 末尾「方法论与上下文压缩恢复/定期回看协议」（含 A 突破/工具落盘规则、B 定期回看节奏、C 路线 C 方法论速查、D 压缩恢复步骤）"
+    "methodology_and_compaction_recovery_protocol": "docs/route_c_progress.md 末尾「方法论与上下文压缩恢复/定期回看协议」（含 A 突破/工具落盘规则、B 定期回看节奏、C 路线 C 方法论速查、D 压缩恢复步骤）",
+    "mcp_tool_count": 37,
+    "mcp_tool_surface_policy": "pure_api_only_37_tools_no_7800_no_fgui_no_unverified_slot",
+    "mcp_tool_renames_current": {
+      "mw_model_import_local_api": "mw_model_import",
+      "mw_model_quick(prefer_local_api=True) MCP 入口": "mw_model_import（Python quick_ops.model_quick 保留）",
+      "mw_lua_run": "mw_lua_exec(code, timeout=15.0, session='', confirm=True, detail='compact')",
+      "已删除不再可用": [
+        "mw_model_import_auto",
+        "mw_model_prepare_package",
+        "mw_fgui_*",
+        "mw_official_* 内部包装（保留 mw_official_tool 直调）"
+      ]
+    },
+    "canonical_docs_for_next_agent": {
+      "tool_and_path_index": "D:/Project/MIINIWORLD/MINIWORLDMCP/docs/capability_index.md (+ runtime/capability_index.json, generator tools/build_capability_index.py)",
+      "undocumented_high_value_assets": "D:/Project/MIINIWORLD/MINIWORLDMCP/docs/high_value_knowledge.md",
+      "version_rebase_playbook": "D:/Project/MIINIWORLD/MINIWORLDMCP/docs/version_rebase_playbook.md (+ tools/version_rebase.py, runtime/version_manifest.json)",
+      "function_links_latest_section": "docs/function_links_registry.md §6.5"
+    },
+    "version_rebase_interpreter_split": {
+      "system_python": "有 capstone，无 pytest/pywin32：跑 tools/version_rebase.py、extract_lua_bindings.py（--auto-range）、vtable_disasm.py",
+      "repo_venv_python": ".venv/Scripts/python.exe 有 pywin32，无 capstone：跑 pytest（PYTHONPATH=.）与桥调用",
+      "git_push_via_sandbox_proxy": "git -c http.sslBackend=openssl -c http.sslCAInfo=\"C:/Users/www/.workbuddy/system-ca-bundle.pem\" push origin main"
+    }
   },
   "reusable_assets_and_mappings_index": [
     {
@@ -473,6 +522,31 @@
       "path": "C:/Users/www/AppData/Roaming/miniworddata112/route_c_test/mt0_obj/out/ (Model/crate_default.mesh, crate.importer, crate_diffuse.png) 与 mt0_obj/ini_obj_fwd.json",
       "kind": "offline_sample",
       "desc": "ModelImportExe modelType=0 离线转换产物与参数样例（crate.obj 为 0.8s 实测转换源）"
+    },
+    {
+      "path": "D:/Project/MIINIWORLD/MINIWORLDMCP/docs/capability_index.md (+ runtime/capability_index.json)",
+      "kind": "capability_index",
+      "desc": "37 个纯 API MCP 工具精确签名/示例、Python API、离线 tools 脚本、关键文件路径索引；生成器 tools/build_capability_index.py，单测防过期"
+    },
+    {
+      "path": "D:/Project/MIINIWORLD/MINIWORLDMCP/docs/high_value_knowledge.md",
+      "kind": "undocumented_assets_master",
+      "desc": "官方未公开高价值资产总册：ZipCrypto 密码与包格式、Lua↔C 绑定提取与混淆导入名、FR2 opcode、槽位语义、内部 Lua API 精确参数、桥重编命令"
+    },
+    {
+      "path": "D:/Project/MIINIWORLD/MINIWORLDMCP/tools/version_rebase.py (+ runtime/version_manifest.json)",
+      "kind": "version_rebase_tool",
+      "desc": "系统 Python 运行：自动注册表找游戏目录、定位巨型注册函数、掩码特征码重定位 11 锚点、字节流+后缀提取 ZipCrypto 密码并用官方 .uasset 真解密验证、重提绑定 diff"
+    },
+    {
+      "path": "D:/Project/MIINIWORLD/MINIWORLDMCP/docs/version_rebase_playbook.md",
+      "kind": "version_rebase_methodology",
+      "desc": "版本更新稳定性矩阵、一键 rebase verdict 处置、signature_drifted 字符串 xref 手工兜底（body.omod 实证）、槽位重核、桥重编、FR2 校准、只读冒烟清单"
+    },
+    {
+      "path": "D:/Project/MIINIWORLD/MINIWORLDMCP/tools/build_capability_index.py",
+      "kind": "index_generator",
+      "desc": "AST 提取 server.py 工具签名 + TOOL_META 集合断言生成 md/json；--check 供 CI/pytest 校验一致性"
     }
   ],
   "progress_log": [
@@ -490,6 +564,11 @@
       "time": "2027-01-01 19:52:05",
       "title": "路线 C OBJ 通道全链路打通：原始 body.obj 包真实挂载 submesh=1，纯 API 模块与 MCP 工具上线，测试残留清零",
       "summary": "1) 从 22 个官方 Mod OBJ `.uasset` 离线解密实证官方 OBJ 包布局（`body.obj`/`body0.obj` + `body.png`/`body0.png` + `desc.json`，无 `.mesh`/`.importer`），打包 `body.obj`（`o body`+`usemtl body`）+ `body.png` 暂存 zip 经 `PrepareImportTask(2)` → `mrm:EncryptFile` → `curMap:AddNewResource(needUpload=false)`（`fileType=0` 与 `fileType=50` 两组对照）→ `curMap:Save()`。\n2) 挂载验证（真实组件表 `cmp`）：`UGCObj_<新lid>` 在两组 `fileType` 下均 8 次连续轮询稳定 **`submesh=1, matcount=1, finished=true`**（crate 立方体正好 1 子网格 1 材质）；与负对照不存在 lid 兜底 `submesh=3`、旧 `.mesh` 包 `submesh=0` 明确区分（`EV-STAGE4-OBJZIP-MOUNT`）。独立空壳测试对象原生 `smc:GetSubmeshNum()` 也返回 1。\n3) 查明 `UgcAssetMgr:GetModelZipFileResType` 必须传**完整 OS 路径**（相对 `data/w...` 路径恒返回 `-1`；传完整路径实测我们加密 `.uasset`、官方 `.uasset`、普通 zip 均返回 `2`）。\n4) 宿主恢复：逆序法（先 `SetCustomModel(true)`+`SetModel(origModel)` → 等 1.2s → `SetCustomModel(origCustom)`）精确复原到 `skin_259, custom=false, submesh=3, matcount=3, finished=true`（反序会先置 `submesh=1` 卡住，已验证纠正）。\n5) `RC-O5` 清理：4 个测试 lid 经 `curMap:RemoveResourceInfo({lid}, false)` + `curMap:Save()` 全部从内存资源表移除且 `.uasset` 被自动删除，离线解密 `resourceList.data` 验证无测试 lid；`_rc_scratch`、临时 `temp` 目录、历史测试 `.icm` 与孤儿包共 11 项移入 `route_c_test/quarantine_route_c_1798803706/`（非硬删）。`data/sandbox/download` 为游戏自带哈希缓存未动。\n6) `RC-O6` 封装上线：新增 `minworld_mcp/route_c_local.py`，接入 MCP 工具 `mw_model_import_local_api`、`mw_model_local_remove`（带 `serverId` 非空拒删护栏）与 `mw_model_quick(prefer_local_api=True)`（缓存命中也纯 API 几何验证挂载，绝不静默回退 UI）。工具总数 86 → 88，顺手修正 4 个旧文件硬编码绝对路径使可移植性测试全绿，全量 pytest **129 passed**（含 wheel 隔离构建、stdio MCP 工具集测试），模块活体 E2E 一次通过。"
+    },
+    {
+      "time": "2027-01-01 22:06:27",
+      "title": "架构收敛：MCP 88→37 纯 API 工具、删除 5 个 UI/云/7800 模块、建成高价值资产册/索引/版本重算工具链",
+      "summary": "按用户 2027-01-01 指令完成四项交付：① 高价值未公开资产独立成册 docs/high_value_knowledge.md（ZipCrypto 密码 M1N1w;,UGC_aSS5t 及 15 字符 mov dl + lea 't' 构造、官方 OBJ body.obj+body.png 格式、Lua↔C 2007 绑定与自动注册区间定位、FR2 opcode、World:85 等槽位、mrm:EncryptFile/AddNewResource 精确参数）；② 易调用索引 docs/capability_index.md + runtime/capability_index.json，由 tools/build_capability_index.py 从 server.py AST 生成并单测防漂移；③ 物理删除 official_bridge.py / official_mcp.py / importer.py / import_events.py / fgui_client.py 及 4 个专属测试、mw_lua_exec（原 mw_lua_run）默认 MW_7800_FALLBACK 盲发回退、51 个低能/重复/UI/未确认槽位 MCP 工具；模型导入统一为 mw_model_import；④ 版本重算工具 tools/version_rebase.py + 基线 runtime/version_manifest.json + 手册 docs/version_rebase_playbook.md，实测 11 锚点全部 unchanged_at_rva、密码真解密 verified=True、绑定 2007 对 0 增减。验证：pytest 89 passed, 1 skipped；系统 Python capstone 模式测试通过；build_capability_index --check=True；原生桥只读状态 v2.7.7 / lua_state=true / lua_tid==hwnd_tid=28548 / ui_timeouts=0。"
     }
   ],
   "safety_red_lines": [
