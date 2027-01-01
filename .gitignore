@@ -3,7 +3,12 @@ venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
-runtime/
+# runtime 目录整体忽略，但用 /* 形式以便例外重包含
+runtime/*
+# 例外：Lua↔C 注册对全表入库（版本更新后 git diff 可直接看 API 变化）
+!runtime/lua_bindings.csv
+!runtime/lua_bindings.json
+!runtime/lua_bindings.md
 dist/
 build/
 *.egg-info/

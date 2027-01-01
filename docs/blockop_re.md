@@ -166,7 +166,11 @@ Block.lua PlaceBlock(svc, blockid, x, y, z, face, color, worldId, btrigger)   [L
       → OnCreate/Block.Add Lua 回调触发（字符串拼接 OnUse→_OnCreate）
 ```
 
-- 全部 2007 个 Lua↔C 注册对已从巨型注册函数 0x16c63a0-0x16d6e53 恢复（明文名→C函数）。
+- 全部 2007 个 Lua↔C 注册对已从巨型注册函数 0x16c63a0-0x16d6e53 恢复（明文名→C函数），
+  **并已固化为可复用全表**：`runtime/lua_bindings.csv` / `.json` / `.md`
+  （提取工具 `tools/extract_lua_bindings.py <game_dir>`，版本更新后可重跑；2027-01-01 落盘）。
+  列：lua_name / kind（func=1241, var=703, const=63，按 libtolua 混淆导入名区分）/
+  c_func_rva / call_import / tags / note。
   写入口候选：setBlockEx 0x16bede0 / setBlockAll A 0x16be4c0（内核=槽85）/
   setBlockAir / destroyBlock(Ex) / replaceBlock / setBlockData 等。
 - 实参验证（debug hook 捕获）：PlaceBlock 传给 setBlockEx 的就是
