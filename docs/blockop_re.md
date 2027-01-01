@@ -202,9 +202,17 @@ arg1 传坐标缓冲指针。所需 DLL 改动（v2.7.4 计划）：/callv 新�
 - userdata 地址不可作为 arg1 传给引擎函数：tolua userdata 首_qword 是
   World 指针（+0x00=0xe4458d50），引擎解包函数 0x2fa9e00 才做 unwrap。
 
-### 9.5 v2.7.3 已落地（commit b06c96b）
+### 9.5 v2.7.3 / v2.7.4 已落地（commit b06c96b / 待提交）
 
 - /callv 支持 arg4/arg5（MS x64 栈参数），5 参引擎函数可调。
 - 桥 DLL 重注入流程验证通过：launch_game(force=True) → helper 自动注入 →
   FGUI ui_act 点登录（simulateClick 绕 UIPI）→ mw_open_map 无 UI 开图 →
   方块读回 (8,60,8)=605 存档持久化成功。
+- **v2.7.4**：/callv 新增 `coord=X,Y,Z`（桥线程栈上构造 `MWCoord3{int32 x,y,z}`，
+  指针替代 arg1 传入，无任意内存写）；Python 层 callv/callv_slot 与 MCP 工具
+  `mw_native_callv(_slot)` 透传 arg4/arg5/coord；Python 整数参数统一序列化为
+  `0x..`（桥按 base-16 解析 arg*，十进制 605 曾被误读为 0x605=1541，已修正）。
+- **真机闭环已验证**（2027-01-01，v2.7.4 pid 2760，World 实例 0xe45d4870 主虚表 130 槽）：
+  `callv_slot(0xe45d4870, "World", 85, arg2=605, arg3=0, arg4=3, coord="10,60,8")`
+  → ret=0x2fea4d01、46.6us；GetBlockID 读回 (10,60,8)=605（原为 0），
+  幂等写 (8,60,8)=605 读回仍 605。slot128(world, blockid) 对 0/1/100/605/610/900 均返回 0。

@@ -182,9 +182,15 @@ class _FakeBridge(BaseHTTPRequestHandler):
                 elif int(obj, 16) != 0x1F2A3B40:
                     self._send(200, {"ok": False, "error": "not_instance", "name": name})
                 else:
-                    self._send(200, {"ok": True, "version": "2.7.2", "obj": obj, "name": name,
-                                     "slot": int(q.get("slot", ["0"])[0]),
-                                     "ret": hex(int(obj, 16) + 0x10), "elapsed_us": 0.38})
+                    c = q.get("coord", [""])[0]
+                    resp = {"ok": True, "version": "2.7.4", "obj": obj, "name": name,
+                            "slot": int(q.get("slot", ["0"])[0]),
+                            "ret": hex(int(obj, 16) + 0x10), "elapsed_us": 0.38,
+                                 "args": [str(int(q.get(f"arg{i}", ["0"])[0], 0)) for i in range(1, 6)]}
+                    if c:
+                        resp["coord"] = c
+                    resp["query"] = u.query
+                    self._send(200, resp)
             elif not obj or not func:
                 self._send(200, {"ok": False, "error": "missing_args",
                                  "hint": "GET /callv?obj=0x..&func=0x..[&arg1=&arg2=&arg3=]"})
@@ -193,11 +199,14 @@ class _FakeBridge(BaseHTTPRequestHandler):
             elif int(obj, 16) == 0xDEAD:
                 self._send(200, {"ok": False, "error": "obj_not_readable", "obj": obj})
             else:
-                self._send(200, {"ok": True, "version": "2.7.3", "obj": obj, "func": func,
-                                 "ret": hex(int(obj, 16) + 0x10), "elapsed_us": 0.42,
-                                 "args": [q.get("arg1", ["0"])[0], q.get("arg2", ["0"])[0],
-                                          q.get("arg3", ["0"])[0], q.get("arg4", ["0"])[0],
-                                          q.get("arg5", ["0"])[0]]})
+                resp = {"ok": True, "version": "2.7.4", "obj": obj, "func": func,
+                        "ret": hex(int(obj, 16) + 0x10), "elapsed_us": 0.42,
+                            "args": [str(int(q.get(f"arg{i}", ["0"])[0], 0)) for i in range(1, 6)]}
+                c = q.get("coord", [""])[0]
+                if c:
+                    resp["coord"] = c
+                resp["query"] = u.query
+                self._send(200, resp)
         else:
             self._send(404, {"ok": False, "error": "not found"})
 
@@ -1040,19 +1049,25 @@ def test_callv_slot_mode(fake_bridge):
 
 def test_callv_stack_args_forwarded(fake_bridge):
     """v2.7.3: arg4/arg5 reach the bridge query (stack params for 5-arg engine fns)."""
-    import json as _json
     r = nb.callv("0x1f2a3b40", "0x1801b06dd0", 1, 2, 3, 4, 5)
-    assert r["ok"] and r["version"] == "2.7.3"
+    assert r["ok"] and r["version"] == "2.7.4"
     assert r["args"] == ["1", "2", "3", "4", "5"]
     r2 = nb.callv_slot("0x1f2a3b40", "MainWorldProxy", 25, 7, 8, 9, 10, 11)
     assert r2["ok"]
 
 
-def test_callv_stack_args_forwarded(fake_bridge):
-    """v2.7.3: arg4/arg5 reach the bridge query (stack params for 5-arg engine fns)."""
-    import json as _json
-    r = nb.callv("0x1f2a3b40", "0x1801b06dd0", 1, 2, 3, 4, 5)
-    assert r["ok"] and r["version"] == "2.7.3"
-    assert r["args"] == ["1", "2", "3", "4", "5"]
-    r2 = nb.callv_slot("0x1f2a3b40", "MainWorldProxy", 25, 7, 8, 9, 10, 11)
-    assert r2["ok"]
+def test_callv_coord_forwarded(fake_bridge):
+    """v2.7.4: coord=X,Y,Z (or 3-tuple) reaches /callv for World slot 85 stack WCoord."""
+    r = nb.callv_slot("0x1f2a3b40", "MainWorldProxy", 85, 0, 605, 0, 3, coord="8,60,8")
+    assert r["ok"] and r["coord"] == "8,60,8"
+    assert "coord=8%2C60%2C8" in r["query"]
+    assert "arg4=0x3" in r["query"]
+    r2 = nb.callv("0x1f2a3b40", "0x1801b06dd0", 0, 605, 0, 3, coord=(10, 60, 8))
+    assert r2["ok"] and r2["coord"] == "10,60,8"
+    # Python ints are serialized as hex because the bridge parses arg* base-16
+    assert "arg2=0x25d" in r2["query"]
+    # MCP tool exposes arg4/arg5/coord too
+    from minworld_mcp import server
+    res = server.mw_native_callv_slot(obj="0x1f2a3b40", name="MainWorldProxy",
+                                      slot=85, arg2=605, arg4=3, coord="8,60,8")
+    assert res.structuredContent["ok"] is True and res.structuredContent["coord"] == "8,60,8"

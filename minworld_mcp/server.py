@@ -936,28 +936,34 @@ def mw_native_probe(addr: str, read: int = 64) -> Any:
     return _safe_call("mw_native_probe", native_bridge.probe, addr, read)
 
 
-@mcp.tool(annotations=RO)
-def mw_native_callv_slot(obj: str, name: str, slot: int, arg1: int = 0, arg2: int = 0, arg3: int = 0) -> Any:
-    """按类名+槽号的直调（原生桥 v2.7.2+，callv 的推荐形式）。
+@mcp.tool(annotations=RW)
+def mw_native_callv_slot(obj: str, name: str, slot: int, arg1: int = 0, arg2: int = 0, arg3: int = 0,
+                         arg4: int = 0, arg5: int = 0, coord: str = "") -> Any:
+    """按类名+槽号的直调（原生桥 v2.7.2+，callv 的推荐形式；v2.7.4 支持 coord 与栈参数）。
 
     从 RTTI 验证过的类 name 的运行时虚表内存解析槽 slot 的函数地址，并先校验
-    obj->vtable 属于该类（实例归属护栏），再调用 func(obj, arg1..3) 返回 rax 与 elapsed_us。
-    不接受手工推导的函数地址（错误的指令中段地址曾崩过游戏）。槽语义必须先经
-    tools/vtable_disasm.py 离线反汇编验证，只调用已证实的纯 getter（如 MainWorldProxy 槽 25）。
-    obj 为十六进制字符串，slot 从 0 起，arg* 为非负整数。"""
-    return _safe_call("mw_native_callv_slot", native_bridge.callv_slot, obj, name, slot, arg1, arg2, arg3)
+    obj->vtable 属于该类（实例归属护栏），再调用 func(obj, arg1..5) 返回 rax 与 elapsed_us。
+    arg4/arg5 走 MS x64 栈参数；coord='X,Y,Z' 在桥线程栈上构造 WCoord 并替代 arg1 作为指针传入
+    （World 槽 85 写块原语需要）。不接受手工推导的函数地址（错误的指令中段地址曾崩过游戏）。
+    槽语义必须先离线验证（tools/vtable_disasm.py）并登记在 slot_semantics 白名单；
+    引用 lua51 导入或拼 Lua 回调名的复合函数禁止直调，必须降级到纯引擎槽。
+    obj 为十六进制字符串，slot 从 0 起，arg* 为整数。"""
+    return _safe_call("mw_native_callv_slot", native_bridge.callv_slot,
+                      obj, name, slot, arg1, arg2, arg3, arg4, arg5, coord)
 
 
-@mcp.tool(annotations=RO)
-def mw_native_callv(obj: str, func: str, arg1: int = 0, arg2: int = 0, arg3: int = 0) -> Any:
+@mcp.tool(annotations=RW)
+def mw_native_callv(obj: str, func: str, arg1: int = 0, arg2: int = 0, arg3: int = 0,
+                    arg4: int = 0, arg5: int = 0, coord: str = "") -> Any:
     """直接调用游戏原生方法（原生桥 v2.7.1+，L1 收益端点）。
 
-    以 MS x64 约定调用 func(obj, arg1, arg2, arg3)（rcx=obj），返回 rax 与 elapsed_us。
+    以 MS x64 约定调用 func(obj, arg1..arg5)（rcx=obj，arg4/arg5 走栈），返回 rax 与 elapsed_us。
+    coord='X,Y,Z' 可在桥线程栈构造 WCoord 作为 arg1 指针（v2.7.4+）。
     安全护栏：func 必须落在游戏模块映像内；obj 调用前经 RPM 校验可读；feature 组 callv 可经
-    mw_native_config 启停。槽语义必须先离线验证（tools/vtable_disasm.py 反汇编），只调用已证实的
-    纯 getter——例如 MainWorldProxy 槽 25（mov rax,[rcx+8]; ret，返回内层对象指针）。
-    obj/func 为十六进制字符串（可带 0x 前缀），arg* 为非负整数（rdx/r8/r9 寄存器）。"""
-    return _safe_call("mw_native_callv", native_bridge.callv, obj, func, arg1, arg2, arg3)
+    mw_native_config 启停。生产路径请使用 mw_native_callv_slot 的槽模式而非手工推导地址。
+    obj/func 为十六进制字符串（可带 0x 前缀），arg* 为整数。"""
+    return _safe_call("mw_native_callv", native_bridge.callv,
+                      obj, func, arg1, arg2, arg3, arg4, arg5, coord)
 
 
 @mcp.tool(annotations=RO)

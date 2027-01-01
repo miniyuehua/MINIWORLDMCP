@@ -12,7 +12,8 @@
 //   GET  /rtti[?name=X]      -> RTTI class index (vtable RVAs, version-independent; disk-only scan)
 //   GET  /objects?name=X     -> heap scan for live instances (vtable-pointer match, SEH-guarded, read-only)
 //   GET  /probe?addr=X&read=N -> arbitrary read-only memory read via RPM(self) (crash-safe)
-//   GET  /callv?obj=X&func=Y  -> direct native call func(obj,...) -> rax (L1 payoff, vetted slots only)
+//   GET  /callv?obj=X&name=Class&slot=N[&coord=X,Y,Z][&arg2=..&arg3=..&arg4=..&arg5=..]
+//                           -> direct native call func(obj,...) -> rax (L1 payoff, vetted slots only)
 //   POST /lua    {"code":"...","session":"repl","timeout_ms":5000}
 //   POST /batch  {"items":[{"code":"...","label":".."}],"session":"..","timeout_ms":..}
 //   POST /session/reset {"session":"name"} | {"all":true}
@@ -40,6 +41,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -148,7 +150,7 @@ static fn_lua_rawset p_lua_rawset = nullptr;
 static fn_lua_settable p_lua_settable = nullptr;
 static fn_lua_rawgeti p_lua_rawgeti = nullptr;
 
-static const char* BRIDGE_VERSION = "2.7.3";
+static const char* BRIDGE_VERSION = "2.7.4";
 
 static HMODULE g_self = nullptr;
 static std::atomic<lua_State*> g_L{nullptr};
@@ -2462,12 +2464,47 @@ static std::string probe_json(const std::string& addr_str, int read_bytes) {
     return s;
 }
 
+// WCoord: engine coordinate triple {int32 x, y, z} passed by pointer (rdx) to
+// World::slot85 / slot128-style native methods. Constructed on the calling thread
+// stack so no arbitrary memory write is ever needed.
+struct MWCoord3 { int32_t x, y, z; };
+
+// Parse "X,Y,Z" (decimal or 0x hex) into an int32 triple. Strict: exactly 3 fields.
+static bool parse_coord3(const std::string& s, MWCoord3& out) {
+    if (s.empty()) return false;
+    int32_t v[3];
+    size_t pos = 0;
+    for (int i = 0; i < 3; ++i) {
+        if (pos >= s.size()) return false;
+        size_t start = pos;
+        while (pos < s.size() && s[pos] != ',') ++pos;
+        if (i < 2) {
+            if (pos >= s.size() || s[pos] != ',') return false;
+        } else if (pos != s.size()) {
+            return false;
+        }
+        std::string tok = s.substr(start, pos - start);
+        if (tok.empty()) return false;
+        const bool hex = tok.size() > 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X');
+        errno = 0;
+        char* end = nullptr;
+        long long n = strtoll(tok.c_str(), &end, hex ? 16 : 10);
+        if (errno || !end || *end != '\0' || n < -2147483648LL || n > 2147483647LL)
+            return false;
+        v[i] = (int32_t)n;
+        if (i < 2) ++pos;
+    }
+    out = {v[0], v[1], v[2]};
+    return true;
+}
+
 // Shared tail for /callv: module guard, obj readability check, MS x64 call, JSON.
-// v2.7.3: x4/x5 are passed as STACK args (5th/6th params) — needed by engine
-// write entries like 0x1bf5560(world, blockid, x, y, z, face).
+// v2.7.3: x4/x5 are passed as STACK args (5th/6th params).
+// v2.7.4: optional coord replaces arg1 with a stack-allocated MWCoord3 pointer.
 static std::string callv_exec_json(unsigned long long obj, unsigned long long func,
                                    unsigned long long x1, unsigned long long x2, unsigned long long x3,
-                                   unsigned long long x4, unsigned long long x5) {
+                                   unsigned long long x4, unsigned long long x5,
+                                   const MWCoord3* coord = nullptr) {
     HMODULE hm = obj_find_sandbox_module();
     if (!hm)
         return std::string("{\"ok\":false,\"error\":\"module_not_loaded\",\"version\":\"") + BRIDGE_VERSION + "\"}";
@@ -2508,6 +2545,10 @@ static std::string callv_exec_json(unsigned long long obj, unsigned long long fu
     snprintf(buf, sizeof(buf), "%llx", ret);
     s += buf;
     s += "\",\"elapsed_us\":" + std::to_string(us).substr(0, 8);
+    if (coord) {
+        s += ",\"coord\":[" + std::to_string(coord->x) + "," + std::to_string(coord->y) +
+             "," + std::to_string(coord->z) + "]";
+    }
     if (x4 || x5) {
         s += ",\"args\":[\"0x";
         snprintf(buf, sizeof(buf), "%llx", x1); s += buf;
@@ -2535,6 +2576,10 @@ static std::string callv_exec_json(unsigned long long obj, unsigned long long fu
 //   - feature group "callv" toggleable via /config; slot semantics must be vetted
 //     offline (vtable_disasm) before use — start with proven pure getters.
 //
+// v2.7.4: coord=X,Y,Z constructs MWCoord3 on the calling thread stack and passes
+// its pointer as arg1 (rdx) — enables World slot 85 (pure block write) without
+// arbitrary memory writes.
+//
 // PREFERRED slot mode (v2.7.2): ?obj=..&name=Class&slot=N resolves the function
 // address from the live vtable memory (RTTI-validated) and additionally checks
 // that obj->vtable == class vtable (instance-of guard). Never hand-derive func
@@ -2542,11 +2587,18 @@ static std::string callv_exec_json(unsigned long long obj, unsigned long long fu
 static std::string callv_json(const std::string& obj_str, const std::string& func_str,
                               const std::string& name, int slot,
                               const std::string& a1, const std::string& a2, const std::string& a3,
-                              const std::string& a4, const std::string& a5) {
+                              const std::string& a4, const std::string& a5,
+                              const std::string& coord_str) {
     if (obj_str.empty())
-        return std::string("{\"ok\":false,\"error\":\"missing_args\",\"hint\":\"GET /callv?obj=0x..&name=Class&slot=N (preferred) or &func=0x.., [&arg1=&arg2=&arg3=&arg4=&arg5=] (hex, arg4/arg5 passed on stack)\",\"version\":\"") +
+        return std::string("{\"ok\":false,\"error\":\"missing_args\",\"hint\":\"GET /callv?obj=0x..&name=Class&slot=N (preferred) or &func=0x.., [&arg1=&arg2=&arg3=&arg4=&arg5=] (hex, arg4/arg5 passed on stack), [&coord=X,Y,Z] (replaces arg1 with stack WCoord*)\",\"version\":\"") +
                BRIDGE_VERSION + "\"}";
-    const unsigned long long x1 = strtoull(a1.c_str(), nullptr, 16);
+    MWCoord3 coord;
+    const bool has_coord = !coord_str.empty();
+    if (has_coord && !parse_coord3(coord_str, coord))
+        return std::string("{\"ok\":false,\"error\":\"bad_coord\",\"hint\":\"coord must be X,Y,Z (three int32, decimal or 0x hex)\",\"coord\":\"") +
+               json_escape(coord_str) + "\",\"version\":\"" + BRIDGE_VERSION + "\"}";
+    const unsigned long long x1 = has_coord ? (unsigned long long)(uintptr_t)&coord
+                                            : strtoull(a1.c_str(), nullptr, 16);
     const unsigned long long x2 = strtoull(a2.c_str(), nullptr, 16);
     const unsigned long long x3 = strtoull(a3.c_str(), nullptr, 16);
     const unsigned long long x4 = strtoull(a4.c_str(), nullptr, 16);
@@ -2601,7 +2653,7 @@ static std::string callv_json(const std::string& obj_str, const std::string& fun
             unsigned long long fva = 0;
             if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)(obj_vt + (unsigned long long)slot * 8),
                                   &fva, 8, &hg) && fva >= base && fva < limit)
-                return callv_exec_json(obj, fva, x1, x2, x3, x4, x5);
+                return callv_exec_json(obj, fva, x1, x2, x3, x4, x5, has_coord ? &coord : nullptr);
             return std::string("{\"ok\":false,\"error\":\"slot_out_of_range\",\"name\":\"") +
                    json_escape(cname) + "\",\"slot\":" + std::to_string(slot) +
                    ",\"version\":\"" + BRIDGE_VERSION + "\"}";
@@ -2614,7 +2666,7 @@ static std::string callv_json(const std::string& obj_str, const std::string& fun
                BRIDGE_VERSION + "\"}";
     const unsigned long long obj = strtoull(obj_str.c_str(), nullptr, 16);
     const unsigned long long func = strtoull(func_str.c_str(), nullptr, 16);
-    return callv_exec_json(obj, func, x1, x2, x3, x4, x5);
+    return callv_exec_json(obj, func, x1, x2, x3, x4, x5, has_coord ? &coord : nullptr);
 }
 
 #ifdef MW_STANDALONE_CLI
@@ -2709,7 +2761,7 @@ static std::string capabilities_json() {
     s += "{\"method\":\"GET\",\"path\":\"/rtti\",\"desc\":\"RTTI class index: GET summary; ?name=X -> vtable RVAs+func slots (L1 foundation, version-independent)\"},";
     s += "{\"method\":\"GET\",\"path\":\"/objects\",\"desc\":\"heap scan for live instances: ?name=Class&read=64&max=20&scan_mb=4096 -> instance addresses (+hex preview); read-only, SEH-guarded\"},";
     s += "{\"method\":\"GET\",\"path\":\"/probe\",\"desc\":\"arbitrary read-only memory read: ?addr=0x1A2B3C&read=64 -> hex + first qwords + module_rva (crash-safe via ReadProcessMemory)\"},";
-    s += "{\"method\":\"GET\",\"path\":\"/callv\",\"desc\":\"L1 direct native call: ?obj=0x..&func=0x..[&arg1=&arg2=&arg3=&arg4=&arg5=] -> rax (arg4/arg5 on stack); func must be inside module image; vet slots offline first\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/callv\",\"desc\":\"L1 direct native call: ?obj=0x..&name=Class&slot=N (preferred) or &func=0x.., [&arg1=&arg2=&arg3=&arg4=&arg5=] (hex, arg4/arg5 on stack), [&coord=X,Y,Z] (stack WCoord* as arg1) -> rax; func must be inside module image; vet slots offline first\"},";
     s += "{\"method\":\"GET\",\"path\":\"/capabilities\",\"desc\":\"this self-description\"},";
     s += "{\"method\":\"GET\",\"path\":\"/config\",\"desc\":\"runtime feature switches (read live map)\"},";
     s += "{\"method\":\"POST\",\"path\":\"/config\",\"desc\":\"toggle endpoint groups: {features:{lua:false,...}, persist?}\"},";
@@ -3252,7 +3304,8 @@ static void handle_client(SOCKET s) {
         out = callv_json(query_str(query, "obj"), query_str(query, "func"),
                          query_str(query, "name"), slotn,
                          query_str(query, "arg1"), query_str(query, "arg2"), query_str(query, "arg3"),
-                         query_str(query, "arg4"), query_str(query, "arg5"));
+                         query_str(query, "arg4"), query_str(query, "arg5"),
+                         query_str(query, "coord"));
     } else if (method == "GET" && path == "/capabilities") {
         out = capabilities_json();
     } else if (method == "GET" && path == "/logs") {
