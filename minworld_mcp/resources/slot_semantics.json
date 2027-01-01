@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "updated": "2027-01-01",
+  "module": "libSandboxGame.dll",
+  "source": "docs/blockop_re.md §9 + runtime/lua_bindings.json",
+  "description": "已验证的纯引擎虚表槽语义知识库；新版本游戏更新后按 probe_whitelist 自检，再经 tools/vtable_disasm.py 重核槽位",
+  "vetted_slots": [
+    {
+      "class": "MainWorldProxy",
+      "slot": 25,
+      "signature": "void* (MainWorldProxy*)",
+      "disasm": "mov rax, [rcx+8]; ret",
+      "safety": "read_only",
+      "status": "verified",
+      "source": "docs/longevity.md §3"
+    },
+    {
+      "class": "World",
+      "slot": 85,
+      "signature": "bool (World*, WCoord*{int32 x,y,z}, int blockid, int state, int src=3)",
+      "arg_encoding": "arg1=coord string X,Y,Z (stack WCoord* via /callv coord param); arg2=blockid; arg3=state (slot128 result, usually 0); arg4=src (3)",
+      "safety": "pure_engine_write",
+      "status": "verified_live",
+      "verified": "2027-01-01 v2.7.4: (10,60,8) 0 -> 605, GetBlockID readback 605; idempotent (8,60,8)=605",
+      "batch_endpoint": "POST /block_write"
+    },
+    {
+      "class": "World",
+      "slot": 128,
+      "signature": "int (World*, int blockid)",
+      "safety": "read_only",
+      "status": "verified_live",
+      "verified": "2027-01-01: returns 0 for blockid 0/1/100/605/610/900; state arg for slot85"
+    }
+  ],
+  "forbidden_rvas": [
+    {
+      "rva": "0x1bf5560",
+      "name": "setBlockEx composite",
+      "reason": "尾部触发 OnCreate/Block.Add Lua 回调链，需要 Lua VM 上下文；桥 HTTP 线程直调崩溃 (崩溃 #2)",
+      "downgrade_to": "World slot 85"
+    }
+  ],
+  "forbidden_patterns": [
+    "静态分析发现引用 lua51 导入的 C 函数",
+    "拼接 Lua 回调名（OnUse -> _OnCreate 等）的复合函数",
+    "tolua userdata 地址直接作为引擎函数 arg1（+0x00 才是 World 指针，须经 0x2fa9e00 unwrap）"
+  ],
+  "probe_whitelist": [
+    {
+      "name": "world_rtti",
+      "endpoint": "GET /rtti?name=World",
+      "expect": {"vtable_count_min": 1, "primary_slot_min": 130},
+      "on_fail": "版本重排，重跑 tools/vtable_disasm.py 确认 World 槽 85/128"
+    },
+    {
+      "name": "slot_policy",
+      "endpoint": "GET /slot_policy",
+      "expect": {"vetted_contains": ["MainWorldProxy:25", "World:85", "World:128"]},
+      "on_fail": "桥 DLL 版本落后，需重编译注入"
+    },
+    {
+      "name": "lua_bindings_diff",
+      "tool": "tools/extract_lua_bindings.py <game_dir>",
+      "expect": {"lua_name_set": "非空"},
+      "on_fail": "游戏更新后 git diff runtime/lua_bindings.csv 查看 API 增删并重核写入口地址"
+    }
+  ],
+  "dormant": [
+    {
+      "class": "BlockOperation",
+      "slots": "133-138 (Inner_PlaceBlock/DestroyBlock/MoveBlock + Vec)",
+      "status": "reference_only",
+      "reason": "运行时嗅探证明 L0 Lua 写入不经过 BlockOperation/StreamBuffer；保留作编辑器事件面参考"
+    },
+    {
+      "class": "MainWorldProxy",
+      "slots": "17-23",
+      "status": "deferred",
+      "reason": "重型 API，暂缓"
+    }
+  ]
+}

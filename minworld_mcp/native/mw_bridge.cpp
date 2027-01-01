@@ -16,6 +16,7 @@
 //                           -> direct native call func(obj,...) -> rax (L1 payoff, vetted slots only)
 //   POST /lua    {"code":"...","session":"repl","timeout_ms":5000}
 //   POST /batch  {"items":[{"code":"...","label":".."}],"session":"..","timeout_ms":..}
+//   POST /block_write {"obj":"0x..","name":"World","slot":85,"src":3,"items":[...]} -> batched native write
 //   POST /session/reset {"session":"name"} | {"all":true}
 //   POST /log    {"level":"info","event":"note","msg":"..","detail":".."}  -> append agent log entry
 //   GET  /watch  -> list state probes + current snapshots
@@ -150,7 +151,7 @@ static fn_lua_rawset p_lua_rawset = nullptr;
 static fn_lua_settable p_lua_settable = nullptr;
 static fn_lua_rawgeti p_lua_rawgeti = nullptr;
 
-static const char* BRIDGE_VERSION = "2.7.4";
+static const char* BRIDGE_VERSION = "2.7.6";
 
 static HMODULE g_self = nullptr;
 static std::atomic<lua_State*> g_L{nullptr};
@@ -722,7 +723,8 @@ static std::mutex g_feat_mu;
 static std::map<std::string, bool> g_features = {
     {"lua", true}, {"batch", true}, {"wait", true}, {"watch", true}, {"stream", true},
     {"logs", true}, {"api", true}, {"modules", true}, {"session", true}, {"config", true},
-    {"rtti", true}, {"objects", true}, {"probe", true}, {"callv", true},
+    {"rtti", true}, {"objects", true}, {"probe", true}, {"callv", true}, {"block_write", true},
+    {"callv_unvetted", false},  // v2.7.6: deny unvetted slots by default (crash-tested)
 };
 static char g_features_path[MAX_PATH] = {0};  // sidecar persist file (derived from config dir)
 
@@ -2498,6 +2500,32 @@ static bool parse_coord3(const std::string& s, MWCoord3& out) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// v2.7.6 function admission guard (crash #2 lesson encoded in C++, not just docs).
+// Only vetted pure-engine slots are callable by default; composite functions that
+// reference lua51 imports or concatenate Lua callback names are blacklisted.
+struct VettedSlot { const char* cls; int slot; const char* desc; };
+static const VettedSlot kVettedSlots[] = {
+    {"MainWorldProxy", 25, "pure getter: returns inner object (+0x08)"},
+    {"World", 85, "pure block write: bool(World*, WCoord*, blockid, state, src=3)"},
+    {"World", 128, "state conversion: int(World*, blockid), read-only"},
+};
+static const unsigned long long kForbiddenRvas[] = {
+    0x1bf5560ULL,  // setBlockEx composite: writes + OnCreate/Block.Add Lua callbacks (crash #2)
+};
+
+static bool slot_vetted(const std::string& name, int slot) {
+    for (const auto& v : kVettedSlots) {
+        if (slot == v.slot && _stricmp(name.c_str(), v.cls) == 0) return true;
+    }
+    return false;
+}
+
+static bool rva_forbidden(unsigned long long rva) {
+    for (unsigned long long f : kForbiddenRvas) if (rva == f) return true;
+    return false;
+}
+
 // Shared tail for /callv: module guard, obj readability check, MS x64 call, JSON.
 // v2.7.3: x4/x5 are passed as STACK args (5th/6th params).
 // v2.7.4: optional coord replaces arg1 with a stack-allocated MWCoord3 pointer.
@@ -2518,6 +2546,11 @@ static std::string callv_exec_json(unsigned long long obj, unsigned long long fu
         return std::string("{\"ok\":false,\"error\":\"func_outside_module\",\"func\":\"0x") +
                [](unsigned long long v){ char b[32]; snprintf(b, sizeof(b), "%llx", v); return std::string(b); }(func) +
                "\",\"hint\":\"func must be inside libSandboxGame.dll image\",\"version\":\"" +
+               BRIDGE_VERSION + "\"}";
+    if (rva_forbidden(func - base))
+        return std::string("{\"ok\":false,\"error\":\"func_blacklisted\",\"func_rva\":\"0x") +
+               [](unsigned long long v){ char b[32]; snprintf(b, sizeof(b), "%llx", v); return std::string(b); }(func - base) +
+               "\",\"hint\":\"composite function invokes Lua VM callbacks; use its pure-engine vtable slot instead\",\"version\":\"" +
                BRIDGE_VERSION + "\"}";
     unsigned char probe8[8];
     SIZE_T got8 = 0;
@@ -2566,6 +2599,72 @@ static std::string callv_exec_json(unsigned long long obj, unsigned long long fu
     return s;
 }
 
+// Resolve a vtable slot target with RTTI instance-of guard. Returns "" on success,
+// otherwise a complete JSON error response. Shared by /callv and /block_write.
+static std::string resolve_slot_target(const std::string& obj_str, const std::string& name,
+                                       int slot, unsigned long long& obj,
+                                       unsigned long long& fva, std::string& cname) {
+    if (slot < 0)
+        return std::string("{\"ok\":false,\"error\":\"bad_slot\",\"slot\":") + std::to_string(slot) +
+               ",\"version\":\"" + BRIDGE_VERSION + "\"}";
+    std::vector<unsigned long long> vt_rvas;
+    {
+        std::lock_guard<std::mutex> lk(g_rtti_mu);
+        if (!g_rtti_ready && !rtti_build_locked(nullptr) && !g_rtti_ready)
+            return std::string("{\"ok\":false,\"error\":\"rtti_scan_failed\",\"version\":\"") + BRIDGE_VERSION + "\"}";
+        std::string key = rtti_match_key(name);
+        auto it = g_rtti_index.find(key);
+        if (it == g_rtti_index.end()) it = g_rtti_index.find(name);
+        if (it == g_rtti_index.end())
+            return std::string("{\"ok\":false,\"error\":\"class_not_found\",\"name\":\"") +
+                   json_escape(name) + "\",\"version\":\"" + BRIDGE_VERSION + "\"}";
+        for (const auto& vt : g_rtti_classes[it->second].vts) vt_rvas.push_back(vt.rva);
+        cname = g_rtti_classes[it->second].name;
+    }
+    HMODULE hm = obj_find_sandbox_module();
+    if (!hm)
+        return std::string("{\"ok\":false,\"error\":\"module_not_loaded\",\"version\":\"") + BRIDGE_VERSION + "\"}";
+    const unsigned long long mbase = (unsigned long long)(uintptr_t)hm;
+    obj = strtoull(obj_str.c_str(), nullptr, 16);
+    unsigned long long obj_vt = 0;
+    unsigned char hdr[8];
+    SIZE_T hg = 0;
+    if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)obj, hdr, 8, &hg))
+        obj_vt = *(unsigned long long*)hdr;
+    bool owned = false;
+    for (unsigned long long rva : vt_rvas) {
+        if (obj_vt == mbase + rva) owned = true;
+    }
+    auto hexstr = [](unsigned long long v) { char b[32]; snprintf(b, sizeof(b), "%llx", v); return std::string(b); };
+    if (!owned)
+        return std::string("{\"ok\":false,\"error\":\"not_instance\",\"name\":\"") +
+               json_escape(cname) + "\",\"obj_vtable\":\"0x" + hexstr(obj_vt) +
+               "\",\"hint\":\"obj->vtable does not match any vtable of this class\",\"version\":\"" +
+               BRIDGE_VERSION + "\"}";
+    MODULEINFO mi;
+    if (!GetModuleInformation(GetCurrentProcess(), hm, &mi, sizeof(mi)))
+        return std::string("{\"ok\":false,\"error\":\"module_info_failed\",\"version\":\"") + BRIDGE_VERSION + "\"}";
+    const unsigned long long base = (unsigned long long)(uintptr_t)mi.lpBaseOfDll;
+    const unsigned long long limit = base + mi.SizeOfImage;
+    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)(obj_vt + (unsigned long long)slot * 8),
+                           &fva, 8, &hg) || fva < base || fva >= limit)
+        return std::string("{\"ok\":false,\"error\":\"slot_out_of_range\",\"name\":\"") +
+               json_escape(cname) + "\",\"slot\":" + std::to_string(slot) +
+               ",\"version\":\"" + BRIDGE_VERSION + "\"}";
+    if (rva_forbidden(fva - base))
+        return std::string("{\"ok\":false,\"error\":\"func_blacklisted\",\"name\":\"") +
+               json_escape(cname) + "\",\"slot\":" + std::to_string(slot) +
+               ",\"hint\":\"resolved slot hits a blacklisted Lua composite function\",\"version\":\"" +
+               BRIDGE_VERSION + "\"}";
+    // v2.7.6: default-deny unvetted slots; opt in via /config {features:{callv_unvetted:true}}
+    if (!slot_vetted(cname, slot) && !slot_vetted(name, slot) && !feat_enabled("callv_unvetted"))
+        return std::string("{\"ok\":false,\"error\":\"slot_not_vetted\",\"name\":\"") +
+               json_escape(cname) + "\",\"slot\":" + std::to_string(slot) +
+               ",\"hint\":\"slot is not in the vetted pure-engine whitelist; verify offline with tools/vtable_disasm.py, then enable callv_unvetted via /config\",\"version\":\"" +
+               BRIDGE_VERSION + "\"}";
+    return "";
+}
+
 // Builds JSON for GET /callv (v2.7.1): direct native method call — the L1 payoff
 // endpoint. Calls func(obj, arg1..arg5) with the MS x64 convention (rcx=obj,
 // arg4/arg5 passed on the stack, v2.7.3) on the calling (HTTP) thread and
@@ -2605,60 +2704,11 @@ static std::string callv_json(const std::string& obj_str, const std::string& fun
     const unsigned long long x5 = strtoull(a5.c_str(), nullptr, 16);
     // Slot mode: resolve func from live vtable memory; guard obj's identity.
     if (!name.empty()) {
-        std::vector<unsigned long long> vt_rvas;
+        unsigned long long obj = 0, fva = 0;
         std::string cname;
-        {
-            std::lock_guard<std::mutex> lk(g_rtti_mu);
-            if (!g_rtti_ready && !rtti_build_locked(nullptr) && !g_rtti_ready)
-                return std::string("{\"ok\":false,\"error\":\"rtti_scan_failed\",\"version\":\"") + BRIDGE_VERSION + "\"}";
-            std::string key = rtti_match_key(name);
-            auto it = g_rtti_index.find(key);
-            if (it == g_rtti_index.end()) it = g_rtti_index.find(name);
-            if (it == g_rtti_index.end())
-                return std::string("{\"ok\":false,\"error\":\"class_not_found\",\"name\":\"") +
-                       json_escape(name) + "\",\"version\":\"" + BRIDGE_VERSION + "\"}";
-            for (const auto& vt : g_rtti_classes[it->second].vts) vt_rvas.push_back(vt.rva);
-            cname = g_rtti_classes[it->second].name;
-        }
-        HMODULE hm = obj_find_sandbox_module();
-        if (!hm)
-            return std::string("{\"ok\":false,\"error\":\"module_not_loaded\",\"version\":\"") + BRIDGE_VERSION + "\"}";
-        const unsigned long long mbase = (unsigned long long)(uintptr_t)hm;
-        const unsigned long long obj = strtoull(obj_str.c_str(), nullptr, 16);
-        // instance-of guard: obj's vtable qword must match one of the class vtables
-        unsigned long long obj_vt = 0;
-        unsigned char hdr[8];
-        SIZE_T hg = 0;
-        if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)obj, hdr, 8, &hg))
-            obj_vt = *(unsigned long long*)hdr;
-        bool owned = false;
-        for (unsigned long long rva : vt_rvas) {
-            if (obj_vt == mbase + rva) owned = true;
-        }
-        if (!owned)
-            return std::string("{\"ok\":false,\"error\":\"not_instance\",\"name\":\"") +
-                   json_escape(cname) + "\",\"obj_vtable\":\"0x" +
-                   [](unsigned long long v){ char b[32]; snprintf(b, sizeof(b), "%llx", v); return std::string(b); }(obj_vt) +
-                   "\",\"hint\":\"obj->vtable does not match any vtable of this class\",\"version\":\"" +
-                   BRIDGE_VERSION + "\"}";
-        // read the live vtable memory to get the exact slot function VA
-        // (class may have several vtables; try each until slot reads inside module)
-        MODULEINFO mi;
-        if (!GetModuleInformation(GetCurrentProcess(), hm, &mi, sizeof(mi)))
-            return std::string("{\"ok\":false,\"error\":\"module_info_failed\",\"version\":\"") + BRIDGE_VERSION + "\"}";
-        const unsigned long long base = (unsigned long long)(uintptr_t)mi.lpBaseOfDll;
-        const unsigned long long limit = base + mi.SizeOfImage;
-        // prefer the vtable the instance actually uses (obj_vt) if present among rvas
-        if (obj_vt) {
-            unsigned long long fva = 0;
-            if (ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)(obj_vt + (unsigned long long)slot * 8),
-                                  &fva, 8, &hg) && fva >= base && fva < limit)
-                return callv_exec_json(obj, fva, x1, x2, x3, x4, x5, has_coord ? &coord : nullptr);
-            return std::string("{\"ok\":false,\"error\":\"slot_out_of_range\",\"name\":\"") +
-                   json_escape(cname) + "\",\"slot\":" + std::to_string(slot) +
-                   ",\"version\":\"" + BRIDGE_VERSION + "\"}";
-        }
-        return std::string("{\"ok\":false,\"error\":\"not_instance\",\"version\":\"") + BRIDGE_VERSION + "\"}";
+        std::string err = resolve_slot_target(obj_str, name, slot, obj, fva, cname);
+        if (!err.empty()) return err;
+        return callv_exec_json(obj, fva, x1, x2, x3, x4, x5, has_coord ? &coord : nullptr);
     }
     // Raw-func mode (kept for cross-verification; use slot mode in production)
     if (func_str.empty())
@@ -2667,6 +2717,117 @@ static std::string callv_json(const std::string& obj_str, const std::string& fun
     const unsigned long long obj = strtoull(obj_str.c_str(), nullptr, 16);
     const unsigned long long func = strtoull(func_str.c_str(), nullptr, 16);
     return callv_exec_json(obj, func, x1, x2, x3, x4, x5, has_coord ? &coord : nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// POST /block_write (v2.7.5): batched native block write in one HTTP round trip.
+// Body: {"obj":"0x..","name":"World","slot":85,"src":3,
+//        "items":[{"x":10,"y":60,"z":8,"blockid":605,"state":0}, ...]}
+//       items may also be compact 5-element arrays [x,y,z,blockid,state].
+// Loop calls fn5(obj, &coord, blockid, state, src, 0) on the HTTP thread —
+// resolved via RTTI instance-of guard, no Lua VM / callback chain involvement.
+static constexpr size_t MAX_BLOCK_WRITE_ITEMS = 20000;
+
+static void handle_block_write(const std::string& body, std::string& out, int& status) {
+    JVal j;
+    if (!parse_json(body, j) || j.type != JVal::OBJ) {
+        status = 400;
+        out = make_error_json("request", "invalid json body");
+        return;
+    }
+    const std::string obj_str = j.s("obj");
+    const std::string name = j.s("name", "World");
+    const int slot = j.i("slot", 85);
+    const unsigned long long src = (unsigned long long)j.i("src", 3);
+    const JVal* items = j.get("items");
+    if (obj_str.empty() || !items || items->type != JVal::ARR || items->arr.empty()) {
+        status = 400;
+        out = make_error_json("request", "obj and non-empty items array required");
+        return;
+    }
+    if (items->arr.size() > MAX_BLOCK_WRITE_ITEMS) {
+        status = 400;
+        out = make_error_json("request", "too many items (max 20000)");
+        return;
+    }
+    unsigned long long obj = 0, fva = 0;
+    std::string cname;
+    std::string err = resolve_slot_target(obj_str, name, slot, obj, fva, cname);
+    if (!err.empty()) { status = 400; out = err; return; }
+    unsigned char probe8[8];
+    SIZE_T got8 = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), (LPCVOID)(uintptr_t)obj, probe8, 8, &got8)) {
+        status = 400;
+        out = std::string("{\"ok\":false,\"error\":\"obj_not_readable\",\"obj\":\"") + json_escape(obj_str) +
+              "\",\"version\":\"" + BRIDGE_VERSION + "\"}";
+        return;
+    }
+    using fn5 = unsigned long long (*)(void*, unsigned long long, unsigned long long,
+                                       unsigned long long, unsigned long long, unsigned long long);
+    auto fn = (fn5)(uintptr_t)fva;
+    size_t done = 0, failed = 0, skipped = 0;
+    unsigned long long last_ret = 0;
+    LARGE_INTEGER c0, c1;
+    QueryPerformanceCounter(&c0);
+    for (const auto& it : items->arr) {
+        int x = 0, y = 0, z = 0, bid = 0, st = 0;
+        if (it.type == JVal::ARR && it.arr.size() >= 5) {
+            x = (int)it.arr[0].num; y = (int)it.arr[1].num; z = (int)it.arr[2].num;
+            bid = (int)it.arr[3].num; st = (int)it.arr[4].num;
+        } else if (it.type == JVal::OBJ) {
+            x = it.i("x"); y = it.i("y"); z = it.i("z");
+            bid = it.i("blockid"); st = it.i("state", 0);
+        } else {
+            ++skipped;
+            continue;
+        }
+        MWCoord3 coord = {(int32_t)x, (int32_t)y, (int32_t)z};
+        last_ret = fn((void*)(uintptr_t)obj, (unsigned long long)(uintptr_t)&coord,
+                      (unsigned long long)(uint32_t)bid, (unsigned long long)(uint32_t)st, src, 0);
+        ++done;
+        if (!last_ret) ++failed;
+    }
+    QueryPerformanceCounter(&c1);
+    LARGE_INTEGER freq;
+    QueryPerformanceFrequency(&freq);
+    const double us = (double)(c1.QuadPart - c0.QuadPart) * 1000000.0 / (double)freq.QuadPart;
+    char buf[64];
+    out = std::string("{\"ok\":true,\"version\":\"") + BRIDGE_VERSION + "\",\"obj\":\"";
+    snprintf(buf, sizeof(buf), "%llx", obj);
+    out += buf;
+    out += "\",\"name\":\"" + json_escape(cname) + "\",\"slot\":" + std::to_string(slot) +
+           ",\"done\":" + std::to_string(done) +
+           ",\"failed\":" + std::to_string(failed) +
+           ",\"skipped\":" + std::to_string(skipped) +
+           ",\"elapsed_us\":" + std::to_string(us).substr(0, 8) +
+           ",\"per_us\":" + (done ? std::to_string(us / (double)done).substr(0, 8) : std::string("0")) +
+           ",\"last_ret\":\"";
+    snprintf(buf, sizeof(buf), "0x%llx", last_ret);
+    out += std::string(buf) + "\"}";
+}
+
+// GET /slot_policy: self-describing admission guard (always enabled diagnostic).
+static std::string slot_policy_json() {
+    std::string s = std::string("{\"ok\":true,\"version\":\"") + BRIDGE_VERSION +
+                    "\",\"allow_unvetted\":" + (feat_enabled("callv_unvetted") ? "true" : "false") +
+                    ",\"vetted\":[";
+    bool first = true;
+    for (const auto& v : kVettedSlots) {
+        if (!first) s += ",";
+        first = false;
+        s += "{\"class\":\"" + json_escape(v.cls) + "\",\"slot\":" + std::to_string(v.slot) +
+             ",\"desc\":\"" + json_escape(v.desc) + "\"}";
+    }
+    s += "],\"forbidden_rvas\":[";
+    first = true;
+    for (unsigned long long r : kForbiddenRvas) {
+        if (!first) s += ",";
+        first = false;
+        char b[32]; snprintf(b, sizeof(b), "\"0x%llx\"", r);
+        s += b;
+    }
+    s += "]}";
+    return s;
 }
 
 #ifdef MW_STANDALONE_CLI
@@ -2762,6 +2923,8 @@ static std::string capabilities_json() {
     s += "{\"method\":\"GET\",\"path\":\"/objects\",\"desc\":\"heap scan for live instances: ?name=Class&read=64&max=20&scan_mb=4096 -> instance addresses (+hex preview); read-only, SEH-guarded\"},";
     s += "{\"method\":\"GET\",\"path\":\"/probe\",\"desc\":\"arbitrary read-only memory read: ?addr=0x1A2B3C&read=64 -> hex + first qwords + module_rva (crash-safe via ReadProcessMemory)\"},";
     s += "{\"method\":\"GET\",\"path\":\"/callv\",\"desc\":\"L1 direct native call: ?obj=0x..&name=Class&slot=N (preferred) or &func=0x.., [&arg1=&arg2=&arg3=&arg4=&arg5=] (hex, arg4/arg5 on stack), [&coord=X,Y,Z] (stack WCoord* as arg1) -> rax; func must be inside module image; vet slots offline first\"},";
+    s += "{\"method\":\"POST\",\"path\":\"/block_write\",\"desc\":\"Batched native block write: {obj,name,slot,src,items:[{x,y,z,blockid,state}]} (or [x,y,z,blockid,state]); loops pure-engine slot in one HTTP round trip (max 20000 items)\"},";
+    s += "{\"method\":\"GET\",\"path\":\"/slot_policy\",\"desc\":\"Function admission guard: vetted slots, blacklisted RVAs, callv_unvetted feature state\"},";
     s += "{\"method\":\"GET\",\"path\":\"/capabilities\",\"desc\":\"this self-description\"},";
     s += "{\"method\":\"GET\",\"path\":\"/config\",\"desc\":\"runtime feature switches (read live map)\"},";
     s += "{\"method\":\"POST\",\"path\":\"/config\",\"desc\":\"toggle endpoint groups: {features:{lua:false,...}, persist?}\"},";
@@ -3270,6 +3433,7 @@ static void handle_client(SOCKET s) {
     else if (path == "/objects") feat_req = "objects";
     else if (path == "/probe") feat_req = "probe";
     else if (path == "/callv") feat_req = "callv";
+    else if (path == "/block_write") feat_req = "block_write";
     else if (path == "/session/reset") feat_req = "session";
     else if (path == "/config") feat_req = "config";
     if (!feat_req.empty() && !feat_enabled(feat_req)) {
@@ -3308,6 +3472,8 @@ static void handle_client(SOCKET s) {
                          query_str(query, "coord"));
     } else if (method == "GET" && path == "/capabilities") {
         out = capabilities_json();
+    } else if (method == "GET" && path == "/slot_policy") {
+        out = slot_policy_json();
     } else if (method == "GET" && path == "/logs") {
         handle_logs(query, out);
     } else if (method == "GET" && path == "/stream") {
@@ -3320,6 +3486,8 @@ static void handle_client(SOCKET s) {
         handle_lua(body, out, status);
     } else if (method == "POST" && path == "/batch") {
         handle_batch(body, out, status);
+    } else if (method == "POST" && path == "/block_write") {
+        handle_block_write(body, out, status);
     } else if (method == "POST" && path == "/watch") {
         handle_watch_post(body, out, status);
     } else if (method == "POST" && path == "/unwatch") {

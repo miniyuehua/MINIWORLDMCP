@@ -392,6 +392,28 @@ def callv(obj: str, func: str, arg1: int = 0, arg2: int = 0, arg3: int = 0,
     return res
 
 
+def slot_policy(timeout: float = 4.0) -> dict[str, Any]:
+    """Query the bridge's function admission guard (v2.7.6+): vetted slots + blacklisted RVAs."""
+    return _http("GET", "/slot_policy", timeout=timeout)
+
+
+def block_write(obj: str, name: str = "World", slot: int = 85, items: Any = None,
+                src: int = 3, timeout: float = 30.0) -> dict[str, Any]:
+    """Batched native block write via a single HTTP round trip (bridge v2.7.5+).
+
+    items: list of dicts {x,y,z,blockid,state} or compact 5-element arrays
+           [x,y,z,blockid,state]. Bridge resolves the function from the live
+           vtable with RTTI instance-of guard and loops the pure-engine slot.
+    """
+    body = {"obj": obj, "name": name, "slot": int(slot), "src": int(src), "items": items or []}
+    try:
+        res = _http("POST", "/block_write", body=body, timeout=timeout)
+    except NativeBridgeError as e:
+        return {"ok": False, "stage": "transport", "error": str(e), "code": e.code}
+    res["via"] = "native_bridge"
+    return res
+
+
 def logs(since: int = 0, limit: int = 100, level: str = "", event: str = "", timeout: float = 4.0) -> dict[str, Any]:
     """Query the bridge's in-memory operation log ring (seq cursor based, newest last)."""
     return _http("GET", "/logs", timeout=timeout,
@@ -453,7 +475,7 @@ def reset_session(session: str = "", all_sessions: bool = False) -> dict[str, An
 
 
 # ---------------------------------------------------------------------------- feature switches (v2.4)
-KNOWN_FEATURES = ("lua", "batch", "wait", "watch", "stream", "logs", "api", "modules", "session", "config", "rtti", "objects", "probe", "callv")
+KNOWN_FEATURES = ("lua", "batch", "wait", "watch", "stream", "logs", "api", "modules", "session", "config", "rtti", "objects", "probe", "callv", "block_write", "callv_unvetted")
 
 
 def bridge_config(timeout: float = 4.0) -> dict[str, Any]:

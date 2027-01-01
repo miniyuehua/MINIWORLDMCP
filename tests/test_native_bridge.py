@@ -126,6 +126,13 @@ class _FakeBridge(BaseHTTPRequestHandler):
                              "features": dict(self.state.get("features", {})),
                              "persist_file": "native_bridge_features.json",
                              "always_on": ["/health", "/state", "/capabilities"]})
+        elif u.path == "/slot_policy":
+            self._send(200, {"ok": True, "version": "2.7.6",
+                             "allow_unvetted": bool(self.state.get("allow_unvetted", False)),
+                             "vetted": [{"class": "MainWorldProxy", "slot": 25, "desc": "getter"},
+                                        {"class": "World", "slot": 85, "desc": "block write"},
+                                        {"class": "World", "slot": 128, "desc": "state"}],
+                             "forbidden_rvas": ["0x1bf5560"]})
         elif u.path == "/rtti":
             q = parse_qs(u.query)
             name = q.get("name", [""])[0]
@@ -235,6 +242,13 @@ class _FakeBridge(BaseHTTPRequestHandler):
             self._send(200, {"ok": True, "version": "2.4", "features": dict(st["features"]),
                              "persist_file": "native_bridge_features.json",
                              "always_on": ["/health", "/state", "/capabilities"]})
+        elif path == "/block_write":
+            items = body.get("items") or []
+            self._send(200, {"ok": True, "version": "2.7.5", "obj": body.get("obj"),
+                             "name": body.get("name", "World"), "slot": body.get("slot", 85),
+                             "done": len(items), "failed": 0, "skipped": 0,
+                             "elapsed_us": 12.5, "per_us": 0.5,
+                             "items": items})
         elif path == "/log":
             self._send(200, {"ok": True, "seq": 7})
         elif path == "/logs/clear":
@@ -1071,3 +1085,38 @@ def test_callv_coord_forwarded(fake_bridge):
     res = server.mw_native_callv_slot(obj="0x1f2a3b40", name="MainWorldProxy",
                                       slot=85, arg2=605, arg4=3, coord="8,60,8")
     assert res.structuredContent["ok"] is True and res.structuredContent["coord"] == "8,60,8"
+
+
+def test_block_write_batch_forwarded(fake_bridge):
+    """v2.7.5: /block_write forwards object and compact-array items in one POST."""
+    items = [{"x": 10, "y": 60, "z": 8, "blockid": 605, "state": 0}, [11, 60, 8, 605, 0]]
+    r = nb.block_write("0xe45d4870", items=items)
+    assert r["ok"] and r["version"] == "2.7.5" and r["done"] == 2
+    assert r["items"] == items
+    assert "block_write" in nb.KNOWN_FEATURES
+    from minworld_mcp import server
+    no = server.mw_native_block_write(obj="0xe45d4870", items=items)
+    assert no.structuredContent["ok"] is False
+    yes = server.mw_native_block_write(obj="0xe45d4870", items=items, confirm=True)
+    assert yes.structuredContent["ok"] is True and yes.structuredContent["done"] == 2
+
+
+def test_slot_policy_healthcheck(fake_bridge):
+    """v2.7.6: knowledge base vs live bridge policy and World vtable slot self-check."""
+    from minworld_mcp import slot_policy, server
+    pol = nb.slot_policy()
+    assert pol["ok"] and pol["version"] == "2.7.6" and "0x1bf5560" in pol["forbidden_rvas"]
+    rtti = {"ok": True, "vtables": [{"rva": 56152968, "funcs": 130}, {"rva": 56154016, "funcs": 20}]}
+    ok = slot_policy.check(pol, rtti)
+    assert ok["ok"] is True and "World:85" in ok["kb_vetted"]
+    # version drift (World vtable shrunk) -> self-heal guidance
+    drift = slot_policy.check(pol, {"ok": True, "vtables": [{"funcs": 100}]})
+    assert drift["ok"] is False and any("版本重排" in i for i in drift["issues"])
+    assert drift["self_heal"]
+    # unvetted opt-in -> risk warning
+    risky = slot_policy.check({"ok": True, "version": "2.7.6", "allow_unvetted": True,
+                               "vetted": pol["vetted"], "forbidden_rvas": pol["forbidden_rvas"]}, rtti)
+    assert risky["ok"] is False and any("callv_unvetted" in i for i in risky["issues"])
+    assert "callv_unvetted" in nb.KNOWN_FEATURES
+    tool = server.mw_native_slot_policy()
+    assert "kb_vetted" in tool.structuredContent

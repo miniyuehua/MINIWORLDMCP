@@ -216,3 +216,23 @@ arg1 传坐标缓冲指针。所需 DLL 改动（v2.7.4 计划）：/callv 新�
   `callv_slot(0xe45d4870, "World", 85, arg2=605, arg3=0, arg4=3, coord="10,60,8")`
   → ret=0x2fea4d01、46.6us；GetBlockID 读回 (10,60,8)=605（原为 0），
   幂等写 (8,60,8)=605 读回仍 605。slot128(world, blockid) 对 0/1/100/605/610/900 均返回 0。
+
+### 9.6 v2.7.5 / v2.7.6 落地（C++ 批量端点 + 准入护栏 + 槽语义自愈）
+
+- **v2.7.5 `POST /block_write`**：单次 HTTP 往返内在桥线程循环调用已解析的纯引擎槽
+  `fn5(obj, &MWCoord3, blockid, state, src, 0)`，支持 `{x,y,z,blockid,state}` 与
+  紧凑 `[x,y,z,blockid,state]` 两种 items 形态，上限 20000；独立 feature 开关 `block_write`；
+  Python `native_bridge.block_write` + MCP 工具 `mw_native_block_write`（需 confirm=true）。
+  - 真机实测（v2.7.6 pid 31484，World 0xe2fb1d60）：16 格 **82.9us（5.18us/格）**、
+    256 格 **1000.9us（3.91us/格）**，逐格 `GetBlockID` 读回全 605；
+    对比单格 /callv 46.6us/格，C++ 循环把格均开销压低约 10 倍。
+- **v2.7.6 函数准入护栏（崩溃 #2 固化为代码）**：
+  - `kVettedSlots` 白名单：`MainWorldProxy:25`、`World:85`、`World:128`；
+    未验证槽默认拒绝 `slot_not_vetted`，可用 `/config {features:{callv_unvetted:true}}` 显式放开。
+  - `kForbiddenRvas` 黑名单：`0x1bf5560`（Lua 复合函数），命中返回 `func_blacklisted`。
+  - `GET /slot_policy` 自描述；`minworld_mcp/resources/slot_semantics.json` 知识库 +
+    `minworld_mcp/slot_policy.py` 启动体检（核对白名单/黑名单/World 主虚表槽数 >=130，
+    漂移时输出自愈命令）；MCP 工具 `mw_native_slot_policy`。
+  - 真机实测：World 槽 0 → `slot_not_vetted`；base+0x1bf5560 → `func_blacklisted`；
+    `slot_policy.check()` ok=true、World 130 槽、体检无 issue。
+- **离线锚点**：`tools/exports_map.py` 产出 58 DLL / 116580 导出锚点快照（版本更新后 diff 导出名表）。

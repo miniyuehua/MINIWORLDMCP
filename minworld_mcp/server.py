@@ -952,6 +952,34 @@ def mw_native_callv_slot(obj: str, name: str, slot: int, arg1: int = 0, arg2: in
                       obj, name, slot, arg1, arg2, arg3, arg4, arg5, coord)
 
 
+@mcp.tool(annotations=RO)
+def mw_native_slot_policy() -> Any:
+    """槽语义知识库 + 启动体检（原生桥 v2.7.6+）：核对 resources/slot_semantics.json 与在线桥准入白名单、
+    黑名单 RVA 及 World 主虚表槽数；发现版本漂移/未验证槽开启时返回自愈命令，不盲目直调。"""
+    try:
+        from . import slot_policy
+        return _safe_call("mw_native_slot_policy", slot_policy.check)
+    except Exception as e:
+        return _respond("mw_native_slot_policy", {"ok": False, "success": False, "error": str(e)})
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def mw_native_block_write(obj: str, items: list[Any], name: str = "World", slot: int = 85,
+                          src: int = 3, confirm: bool = False) -> Any:
+    """C++ 批量原生写块（原生桥 v2.7.5+，单次 HTTP 往返循环调用纯引擎虚表槽）。
+
+    在桥线程内按 World 槽 85 原语逐格写入，不经 Lua VM / OnCreate 回调链，
+    避免每格一次 HTTP/JSON 往返（实测单格 ~50us，万格级建图的性能质变点）。
+    items: [{x,y,z,blockid,state}] 或紧凑数组 [x,y,z,blockid,state]；
+    obj 由 mw_native_objects(name="World") 得到的主虚表实例；slot 必须先经
+    slot_semantics 白名单验证。写操作不可逆，需 confirm=true。"""
+    if not confirm:
+        return _respond("mw_native_block_write", {"ok": False, "success": False,
+                                                  "error": _err("CONFIRM_REQUIRED", "批量原生写块需 confirm=true")})
+    return _safe_call("mw_native_block_write", native_bridge.block_write,
+                      obj, name, slot, items, src)
+
+
 @mcp.tool(annotations=RW)
 def mw_native_callv(obj: str, func: str, arg1: int = 0, arg2: int = 0, arg3: int = 0,
                     arg4: int = 0, arg5: int = 0, coord: str = "") -> Any:

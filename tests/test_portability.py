@@ -41,7 +41,7 @@ def test_dead_file_bridge_artifacts_removed():
     pkg_files = {p.name for p in (REPO / "minworld_mcp").glob("*.py")}
     assert "bridge.py" not in pkg_files and "script_bootstrap.py" not in pkg_files
     res_files = {p.name for p in (REPO / "minworld_mcp" / "resources").iterdir() if p.is_file()}
-    assert res_files == {"native_stdlib.lua", "resource_import.default.json"}
+    assert res_files == {"native_stdlib.lua", "resource_import.default.json", "slot_semantics.json"}
 
 
 def test_dll_exports_injector_config_hook():
@@ -150,7 +150,7 @@ def test_package_runs_from_foreign_cwd_with_isolated_runtime(tmp_path):
     data = json.loads(out.stdout.strip().splitlines()[-1])
     assert Path(data["runtime"]) == (tmp_path / "isolated_runtime").resolve()
     assert data["stdlib_ok"] and data["dll_ok"]
-    assert data["tools"] == 81 and data["has_bridge_tool"] is False
+    assert data["tools"] == 83 and data["has_bridge_tool"] is False
 
 
 def test_module_entrypoint_and_console_script_declared():
@@ -216,4 +216,4 @@ def test_wheel_tag_and_clean_install_outside_repo(tmp_path):
     assert out.returncode == 0, out.stderr
     data = json.loads(out.stdout.strip().splitlines()[-1])
     assert Path(data["pkg"]).resolve().is_relative_to(target.resolve())
-    assert data["dll_in_target"] is True and data["ver"] == "1.4.1" and data["tools"] == 81
+    assert data["dll_in_target"] is True and data["ver"] == "1.4.1" and data["tools"] == 83

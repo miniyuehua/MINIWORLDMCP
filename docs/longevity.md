@@ -66,7 +66,10 @@
 
 ## 5. 落地优先级
 
-1. `tools/exports_map.py`（导出表锚点，半天，纯离线）；
-2. 槽语义知识库 `slot_semantics.json` + 探针白名单（把已验证的 MWP 槽 25/15 先入库）；
-3. RTTI 索引缓存 + 启动体检兼容矩阵；
-4. `BlockOperation` 写路径逆向（当前已定位：编辑态 2 持久实例，实例 2 `+0x10` = 世界核心对象）。
+1. ✅ `tools/exports_map.py`（导出表锚点，2027-01-01 完成，实测 58 DLL / 116580 导出）；
+2. ✅ 槽语义知识库 `minworld_mcp/resources/slot_semantics.json` + 探针白名单 +
+   `minworld_mcp/slot_policy.py` 启动体检 + 桥 DLL v2.7.6 代码级准入护栏
+   （白名单 MWP:25 / World:85 / World:128，黑名单 0x1bf5560，默认拒绝未验证槽）；
+3. ⏳ RTTI 索引缓存 + 启动体检兼容矩阵；
+4. ✅ `BlockOperation` 写路径逆向 → 结论：buffer 路线降级；改为绕过 Lua 的
+   World 槽 85 纯写入原语 + C++ 批量端点 `POST /block_write`（详见 docs/blockop_re.md §9）。
