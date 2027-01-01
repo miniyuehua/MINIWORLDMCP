@@ -20,7 +20,7 @@ def _names() -> set[str]:
 
 def test_profiles_are_valid_subsets():
     all_names = {t.name for t in MCP._tool_manager.list_tools()}
-    assert len(all_names) == 43  # 42 + mw_toolset
+    assert len(all_names) == 44  # 43 + mw_toolset + mw_plan
     for pname in ("compact", "build", "debug"):
         target = toolsets._resolve(pname, all_names)
         assert target <= all_names

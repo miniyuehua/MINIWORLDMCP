@@ -283,3 +283,13 @@
 | `brief._routing` → `route_learner.suggest_for_recent/stats` | brief.routing 新增 suggestions（仅 ≥2 臂的真实分叉 intent）与 experience（账本统计）；冷启动回落静态表 | ✅ verified | tests/test_route_learner.py::test_suggest_for_recent_skips_single_arm_intents |
 | `route_learner.suggest` 三段阶梯 | <3 样本=cold_static 静态表；3–49=Beta(1,1) 后验均值+UCB1 探索红利 0.1/√n；≥50=纯 python logistic 上下文模型（特征 [1, log1p(n_items), bridge_online]，L2+SGD，全成功/全失败退化臂 Beta 外推并打标 extrapolated） | ✅ verified | test_bandit_prefers_proven_route；test_linear_context_learns_size_dependent_route（p_success 尺寸依赖 <0.5/✓>0.7） |
 | 递归上卷 | 子 intent（如 block_write.bulk）样本不足时自动上卷父 intent 取证据；plan IR 落地后路由递归 plan→op 两级、深度受预算门控 | ✅ verified（v1 上卷） | test_hierarchical_rollup_child_to_parent |
+
+### 6.11 2027-01-02 Plan IR 执行引擎 + D0 蒸馏数据集（EV-PLAN-IR-D0）
+
+| 联系 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| `server.mw_plan` → `plans.validate_ops/dry_run/execute` | 封闭词表 6 op（block_fill/block_write/verify_blocks/model_import/lua/scene_commit）；dry_run=展开+相邻写块合并（≤20000/批）+route_learner 选后端+成本估算（RTT 11.2ms）；execute 幂等重放（plan_id=sha256[0:16]，失败即停断点续跑） | ✅ verified | tests/test_plan_ir.py 10 用例；真机 dry_run est_ms=100.9 vs execute 1141.9ms（含 4 次读） |
+| `plans._exec_block_write` ok 判定 | 必须看 done/failed 计数：真机 slot85 写远端坐标 done=1,failed=1 时传输层仍 ok=True——verify_blocks 回读 4/4 失配（blockid=4095 空/无效）首次抓出该盲区 | ✅ 修复+实机确认 | 已加载区块 (3,7,3)：done=4,failed=0，回读 4/4 匹配，清理验证 0 失配 |
+| 残留 RU-SLOT85-UNLOADED-CHUNK | 未加载区块的 slot85 写语义（done/failed 含义与 4095 回读）待确认；MoE 基准(10000,20,10000) 的清理"验证"当时未严格回读 | ⚠️ open | 本节真机记录 |
+| D0 数据集 | tools/gen_plan_dataset.py：5 模板×60=300 样本（279 train/21 val），零自然语言（结构化任务描述符→封闭 op 词表）；avg 4.01 ops/plan | ✅ verified | runtime/training/plans_dataset.jsonl + vocab.json |
+| 蒸馏三铁律 | ①API 事实进注册表不进权重②数值由代码填槽不进网络③特异性靠封闭词表强制——学生只学组合 | ✅ 定案 | docs/skills/README.md Plan 引擎节 |

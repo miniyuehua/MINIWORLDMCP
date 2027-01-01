@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 00:45:27 — Plan IR 执行引擎 + D0 蒸馏数据集（mw_plan 落地，llama.cpp/Vulkan 模式映射）
+
+mw_plan（mode=validate/dry_run/execute）：封闭词表 6 op 校验、block_fill 展开+相邻写块合并（≤20000/批）、route_learner 经验选后端、成本干跑（RTT 11.2ms 基准）、幂等重放断点续跑、写操作 confirm 门控。D0 数据集生成器（5 模板×60=300 样本零自然语言+vocab.json 学生词表）。蒸馏三铁律定案：API 事实进注册表不进权重/数值代码填槽/特异性靠封闭词表。真机发现并修复：slot85 写 ok 判定必须看 done/failed 计数（verify_blocks 首次抓出远端坐标 failed=1+回读4095 的历史盲区——已加载区块端到端全绿）。
+- 新增/更新证据 ID：`EV-PLAN-IR-D0`
+
+
 ### 2027-01-02 00:09:24 — 学习型路由核心 route_learner：经验账本 + 三段学习阶梯 + 递归上卷
 
 MoE router 从静态表升级为学习体：每次工具调用自动写 routing_experience.jsonl（intent/route/成败/耗时/批量）；三段阶梯（冷启动静态表 → Beta 频带臂 UCB1 → ≥50 样本纯 python logistic 上下文模型，特征 [1,log1p(n),bridge_online]，退化臂 Beta 外推打标）；brief.routing 新增 suggestions（仅真实分叉 intent）与 experience 统计；子 intent 递归上卷父 intent；真机账本自动积累 16 样本。神经网络（numpy MLP）升级路径文档化，留待数千样本；明确路由推理微秒级、禁 GPU/Vulkan。

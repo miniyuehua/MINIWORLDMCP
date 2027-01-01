@@ -19,7 +19,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from . import asset_registry, brief, deep_ops, input_helper, launcher, native_bridge, native_ops, quick_ops, route_c_local, route_learner, session_cache, toolsets, ui_fallback, winops
+from . import asset_registry, brief, deep_ops, input_helper, launcher, native_bridge, native_ops, plans, quick_ops, route_c_local, route_learner, session_cache, toolsets, ui_fallback, winops
 from .config import RUNTIME_DIR, get_config, update_config
 from .model_tools import candidate_model_strings
 
@@ -112,6 +112,10 @@ _NEXT_HINTS: dict[str, list[str]] = {
     ],
     "mw_native_probe": [
         "probe 返回的 module_rva 可喂给离线 tools/vtable_disasm.py 交叉验证后再决定是否 callv",
+    ],
+    "mw_plan": [
+        "先 dry_run 看成本报告（批量合并/后端/RTT 数）再 execute；执行失败重放会从断点续跑",
+        "学生网络（蒸馏）产出的 plan 草案必须过 validate+dry_run 再请求确认",
     ],
     "mw_toolset": [
         "轻任务切 compact 档省 token，完成后切回 full；切换在下次 tools/list 对客户端可见",
@@ -584,6 +588,31 @@ def mw_native_probe(kind: str = "probe", addr: str = "", read: int = 64, rtti_na
                               since=since, limit=limit, level=level, event=event)
     res.update({"via": "deep_native", "reason": reason})
     return _respond("mw_native_probe", res, started=started)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def mw_plan(ops: list[dict[str, Any]] | None = None, mode: str = "dry_run", confirm: bool = False) -> Any:
+    """【Plan IR 执行引擎】声明式操作计划：mode=validate（封闭词表+参数校验）/ dry_run（默认：批量合并+后端调度+成本估算报告）/ execute（后端分发执行，幂等可重放，写操作需 confirm=True）。
+
+    ops 为声明式 op 列表（封闭词表：block_fill/block_write/verify_blocks/model_import/lua/scene_commit，
+    封闭词表由注册表强制，未知 op loudly 拒绝）。引擎自动合并相邻写块（吃掉 334× 往返税）、
+    按 route_learner 经验选后端、干跑返回 RTT 数/预计耗时/门控需求；执行失败即停，重放从断点续跑。
+    API 事实在注册表（version_rebase 跟随更新），神经网络学生只学组合——设计铁律见 plans.py docstring。"""
+    started = time.monotonic()
+    try:
+        if mode == "validate":
+            out = {"ok": True, "validated_ops": len(plans.validate_ops(ops or [])),
+                   "vocab": plans.VOCAB}
+        elif mode == "dry_run":
+            out = plans.dry_run(plans.validate_ops(ops or []))
+        elif mode == "execute":
+            out = plans.execute(ops or [], confirm=confirm)
+        else:
+            out = {"ok": False, "error": {"code": "MODE_UNKNOWN",
+                                          "message": f"mode='{mode}' 不支持，可选 validate/dry_run/execute"}}
+    except plans.PlanError as e:
+        out = {"ok": False, "error": {"code": e.code, "message": e.message}}
+    return _respond("mw_plan", out, is_error=not out.get("ok", False), started=started)
 
 
 @mcp.tool(annotations=IDEM)

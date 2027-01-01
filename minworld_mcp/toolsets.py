@@ -35,7 +35,7 @@ PROFILES: dict[str, dict[str, Any]] = {
             "mw_lua_exec", "mw_model_import", "mw_block_place_blocks",
             "mw_block_remove_blocks", "mw_block_get", "mw_scene_commit",
             "mw_job_status", "mw_open_map", "mw_game_launch", "mw_official_tool",
-            "mw_asset_registry", "mw_ui_screenshot", "mw_mcp_audit_log",
+            "mw_asset_registry", "mw_ui_screenshot", "mw_mcp_audit_log", "mw_plan",
         ],
         "trim_descriptions": True,
     },

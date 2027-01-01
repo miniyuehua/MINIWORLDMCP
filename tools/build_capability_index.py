@@ -102,6 +102,9 @@ TOOL_META = {
     # 9. b 路线：运行时工具面管理
     "mw_toolset": ("运行时工具面管理", "【b 路线】按任务强度动态增删暴露的 MCP 工具：action=current/profiles/apply，profile=full/compact/build/debug；compact 档描述压缩省 token；mw_toolset 与 mw_brief 任何档位常驻；客户端下次 tools/list 可见变更", False,
                    'mw_toolset(action="apply", profile="compact")'),
+    # 10. Plan IR 执行引擎（P2/D0）
+    "mw_plan": ("Plan 引擎（T1 主链）", "【Plan IR 执行引擎】声明式操作计划：mode=validate 封闭词表+参数校验 / dry_run 批量合并+后端调度+成本估算报告 / execute 幂等执行（写操作需 confirm=True，失败即停断点重放）；封闭词表由注册表强制，未知 op loudly 拒绝；API 事实进注册表（version_rebase 跟随更新），蒸馏学生网络只学组合", True,
+                'mw_plan(ops=[{"op": "block_fill", "origin": [10000, 20, 10000], "dims": [32, 1, 32], "blockid": 410}], mode="dry_run")'),
 }
 
 # 分层标签：T0 观测 / T1 主链 / T2 应急 UI / T3 深层原生 / T3-offline 离线重算
@@ -113,7 +116,7 @@ TOOL_TIERS = {
     "mw_ui_tree_probe": "T0",
     "mw_ui_fallback": "T2",
     "mw_native_callv": "T3", "mw_native_probe": "T3",
-    "mw_toolset": "T0",
+    "mw_toolset": "T0", "mw_plan": "T1",
 }
 
 PYTHON_APIS = [
@@ -168,6 +171,9 @@ PYTHON_APIS = [
 ]
 
 OFFLINE_TOOLS = [
+    {"path": "tools/gen_plan_dataset.py", "interpreter": "任意 Python（纯 stdlib）",
+     "cmd": "python tools/gen_plan_dataset.py [--per-template N] [--seed S]",
+     "purpose": "【D0 蒸馏数据集】结构化任务模板×参数网格→金标 Plan IR（零自然语言）；输出 runtime/training/plans_dataset.jsonl + vocab.json（学生网络词表与输入 schema）"},
     {"path": "tools/version_rebase.py", "interpreter": "系统 python（需 capstone）",
      "cmd": "python tools/version_rebase.py rebase [--apply] [--update-manifest] / init-baseline",
      "purpose": "【版本重算主工具】模块 SHA256 漂移、11 个掩码签名函数锚点重定位、ZipCrypto 密码重提取+官方包真解密验证、Lua↔C 绑定自动重提 diff、lua51 导出重列"},
@@ -212,7 +218,7 @@ KEY_FILES = [
     {"path": "docs/capability_index.md", "git": True, "kind": "任务进度与工具索引（人读）",
      "purpose": "本文件：由 tools/build_capability_index.py 生成，勿手改工具表"},
     {"path": "runtime/capability_index.json", "git": True, "kind": "工具与资产索引（机器读）",
-     "purpose": "43 个工具精确签名与元数据（含层级标签）+ 技能索引 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取"},
+     "purpose": "44 个工具精确签名与元数据（含层级标签）+ 技能索引 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取"},
     {"path": "docs/route_c_progress.md", "git": True, "kind": "任务进度主档",
      "purpose": "当前阶段状态、纯 API 标准序列、方法论与近期进展流水"},
     {"path": "runtime/route_c_progress.json", "git": True, "kind": "REA 机器进度台账",
@@ -253,7 +259,7 @@ PROGRESS_SNAPSHOT = {
     "closed_obligations": ["RC-O1", "RC-O2", "RC-O3", "RC-O4", "RC-O5", "RC-O6", "BOOT-O1"],
     "route_c_stages": "Stage 1–5 全部 verified（OBJ 通道纯 API 本地导入→加密→零上传注册→真实几何挂载→安全清理全闭环）",
     "login_bootstrap": "桥 v2.7.7 + session_bootstrap.py 冷启动到地图编辑态实测 45.5s，ui_timeouts=0",
-    "mcp_surface": "88 -> 43 个工具（37 纯 API + 2 门控应急 UI 备选 + mw_brief 决策证据包 + 2 个 T3 门控深层原生逃生舱 + mw_toolset 运行时工具面管理），分层模型 docs/skills/README.md；轻任务 compact 档实测省 83% 描述 token；pytest 全绿",
+    "mcp_surface": "88 -> 44 个工具（37 纯 API + 2 门控应急 UI 备选 + mw_brief 决策证据包 + 2 个 T3 门控深层原生逃生舱 + mw_toolset 运行时工具面管理），分层模型 docs/skills/README.md；轻任务 compact 档实测省 83% 描述 token；pytest 全绿",
     "open_items_non_blocking": [
         "OMOD 通道（assetType=1，根目录 body.omod，ModelImportExe .mesh 产物可能归属此通道）尚未打通 —— 可选扩展",
         ".fbx 直接路线 C 未封装（当前先离线转 .obj 或 .glb，.glb 已内置支持） —— 可选扩展",
