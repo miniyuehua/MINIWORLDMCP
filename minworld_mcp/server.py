@@ -22,7 +22,7 @@ from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from . import asset_registry, fgui_client, input_helper, launcher, native_bridge, native_ops, official_bridge, official_mcp, quick_ops, session_cache, winops
+from . import asset_registry, fgui_client, input_helper, launcher, native_bridge, native_ops, official_bridge, official_mcp, quick_ops, route_c_local, session_cache, winops
 from .config import RUNTIME_DIR, get_config, update_config
 from .importer import load_profile, run_full_import, save_profile
 from .native_ops import NativeBridgeAdapter
@@ -493,15 +493,53 @@ def mw_model_import_auto(
 def mw_model_quick(
     input_path: str = "", model_str: str = "", asset_id: str = "", target: str = "host_player",
     apply: bool = True, package_format: str = "auto", target_height: float | None = 2.0,
-    flip_z: bool = False,
+    flip_z: bool = False, prefer_local_api: bool = False,
 ) -> Any:
     """智能体急速模型挂载：一次调用完成「内容哈希查表 → 复用已导入 ID 或完整导入 → 挂载」。
 
     同一源文件（sha256 + 打包变体）已导入过时直接走 set_model 快路径，跳过打包、FGUI 点击、
     文件框、固定 sleep 与全盘候选扫描；缓存 ID 失效时自动清除坏记录并降级完整导入。
+    传 prefer_local_api=True（针对 .obj/.glb）时启用纯 API 路线 C：离线打官方 body.obj 包 +
+    EncryptFile + 本地零上传注册 + 真实子网格几何验证，缓存命中也走纯 API 挂载，零 FGUI/云上传。
     也可直接传 model_str / asset_id 挂载。返回 elapsed_ms、model_str_used 与 next 建议。"""
     return _safe_call("mw_model_quick", quick_ops.model_quick, input_path, model_str, asset_id,
-                      target, apply, package_format, target_height, flip_z)
+                      target, apply, package_format, target_height, flip_z, prefer_local_api)
+
+
+@mcp.tool(annotations=RW)
+def mw_model_import_local_api(
+    input_path: str, name: str = "", desc: str = "", file_type: int = 0,
+    apply: bool = True, target: str = "host_player", restore_after: bool = False,
+    texture_path: str = "", expected_submesh: int = 0, verify_timeout: float = 8.0,
+    flip_z: bool = False, target_height: float | None = 2.0,
+) -> Any:
+    """纯 API 路线 C 本地模型导入与挂载（推荐替代 mw_model_import_auto 的非云方案）。
+
+    全程零 FGUI 点击、零系统文件对话框、零云上传、零官方审核：
+    离线把 .obj/.glb 规范化为官方 OBJ 包布局（根目录 body.obj + body.png）→
+    UGCMapResourceImport:PrepareImportTask(2) 生成官方任务 → mrm:EncryptFile 打 ZipCrypto 加密 .uasset →
+    curMap:AddNewResource(needUpload=false, serverId="") 本地注册并 Save() →
+    生成模型串 UGCObj_<logicId> 并挂载到目标 Model 组件，按真实几何指标
+    IsLoadModelFinished / GetSubmeshNum / GetMaterialCount 验证（带默认回退网格防误判护栏）。
+    apply=True 默认保持挂载（并把已验证 model_str 写入资产登记表供 mw_model_quick 复用）；
+    restore_after=True 则验证后按逆序恢复原模型（用于无残留验证）。"""
+    return _safe_call(
+        "mw_model_import_local_api", route_c_local.import_obj_local,
+        input_path, name=name, desc=desc, file_type=file_type, apply=apply, target=target,
+        restore_after=restore_after, texture_path=texture_path, expected_submesh=expected_submesh,
+        verify_timeout=verify_timeout, flip_z=flip_z, target_height=target_height,
+    )
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def mw_model_local_remove(logic_id: str, confirm: bool = False, delete_file: bool = True) -> Any:
+    """删除纯 API 路线 C 注册的本地地图资源（支持传 logicId 或 UGCObj_<id>）。
+
+    安全护栏：仅允许删除 serverId 为空的纯本地资源（云端已上传资源一律拒绝）；
+    调用 curMap:RemoveResourceInfo({lid}, false) + curMap:Save() 持久化；
+    delete_file=True 时把对应 .uasset 移入 runtime/quarantine/ 隔离而非硬删。需 confirm=True。"""
+    return _safe_call("mw_model_local_remove", route_c_local.remove_local_resource,
+                      logic_id, confirm=confirm, delete_file=delete_file)
 
 
 @mcp.tool(annotations=RO)

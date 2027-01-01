@@ -151,10 +151,11 @@ static fn_lua_rawset p_lua_rawset = nullptr;
 static fn_lua_settable p_lua_settable = nullptr;
 static fn_lua_rawgeti p_lua_rawgeti = nullptr;
 
-static const char* BRIDGE_VERSION = "2.7.6";
+static const char* BRIDGE_VERSION = "2.7.7";
 
 static HMODULE g_self = nullptr;
 static std::atomic<lua_State*> g_L{nullptr};
+static std::atomic<DWORD> g_lua_tid{0};  // v2.7.7: thread id that actually executes lua_pcall/lua_resume
 static std::atomic<int> g_capture_count{0};
 static std::atomic<long> g_lua_calls{0};
 static std::atomic<long> g_lua_errors{0};
@@ -382,6 +383,7 @@ static void note_capture(lua_State* L, const char* via) {
 extern "C" {
 static int __cdecl hook_lua_pcall(lua_State* L, int nargs, int nresults, int errfunc) {
     if (L && g_L.load() != L) { g_L.store(L); note_capture(L, "lua_pcall"); }
+    g_lua_tid.store(GetCurrentThreadId());
     g_lua_calls++;
     return p_lua_pcall(L, nargs, nresults, errfunc);
 }
@@ -397,6 +399,7 @@ static int __cdecl hook_luaL_loadbuffer(lua_State* L, const char* buff, size_t s
 }
 static int __cdecl hook_lua_resume(lua_State* L, lua_State* from, int nargs) {
     if (L && g_L.load() != L) { g_L.store(L); note_capture(L, "lua_resume"); }
+    g_lua_tid.store(GetCurrentThreadId());
     g_lua_calls++;
     return p_lua_resume(L, from, nargs);
 }
@@ -1151,6 +1154,8 @@ static std::deque<std::shared_ptr<ExecJob>> g_jobs;
 static std::mutex g_exec_mu;  // serializes callers (one UI-marshalled task at a time)
 static std::atomic<HWND> g_hwnd{nullptr};
 static WNDPROC g_orig_proc = nullptr;
+static std::atomic<bool> g_rehook_needed{false};  // v2.7.7: set on WM_APP timeout to re-bind a responsive window
+static std::atomic<int> g_ui_timeouts{0};
 
 static const char* TIMEOUT_JSON = "{\"ok\":false,\"stage\":\"timeout\",\"error\":\"main thread did not process the request in time\"}";
 static const char* POSTFAIL_JSON = "{\"ok\":false,\"stage\":\"post\",\"error\":\"PostMessage to game window failed\"}";
@@ -1214,19 +1219,48 @@ static BOOL CALLBACK enum_windows_cb(HWND h, LPARAM lp) {
     return TRUE;
 }
 
+static void unhook_window() {
+    HWND old = g_hwnd.exchange(nullptr);
+    WNDPROC orig = g_orig_proc;
+    g_orig_proc = nullptr;
+    if (old && orig && IsWindow(old)) {
+        if ((WNDPROC)GetWindowLongPtrW(old, GWLP_WNDPROC) == &wndproc_hook) {
+            SetWindowLongPtrW(old, GWLP_WNDPROC, (LONG_PTR)orig);
+        }
+    }
+}
+
+static bool window_pumps_messages(HWND h) {
+    DWORD_PTR res = 0;
+    LRESULT ok = SendMessageTimeoutW(h, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 250, &res);
+    return ok != 0;
+}
+
 static void setup_window_hook() {
+    unhook_window();
     g_win_infos.clear();
     EnumCtx ctx{GetCurrentProcessId()};
     EnumWindows(enum_windows_cb, (LPARAM)&ctx);
-    // pick the largest visible window (main game window)
+    if (g_win_infos.empty()) { logf("no suitable window found for main-thread marshalling"); return; }
+    DWORD ltid = g_lua_tid.load();
+    // v2.7.7: prefer windows owned by the thread that actually executes Lua, then largest area.
+    auto score_of = [ltid](const WinInfo& w) -> long long {
+        return w.area + (ltid && w.tid == ltid ? 100000000000LL : 0LL);
+    };
+    std::vector<WinInfo> sorted = g_win_infos;
+    std::sort(sorted.begin(), sorted.end(), [&](const WinInfo& a, const WinInfo& b) { return score_of(a) > score_of(b); });
     WinInfo best{nullptr, 0, 0};
-    for (auto& w : g_win_infos) if (w.area > best.area) best = w;
-    if (!best.hwnd) { logf("no suitable window found for main-thread marshalling"); return; }
+    bool responsive = false;
+    for (auto& w : sorted) {
+        if (window_pumps_messages(w.hwnd)) { best = w; responsive = true; break; }
+    }
+    if (!best.hwnd) best = sorted.front();  // all temporarily busy (e.g. loading): take best candidate
     LONG_PTR prev = SetWindowLongPtrW(best.hwnd, GWLP_WNDPROC, (LONG_PTR)&wndproc_hook);
     if (prev) {
         g_orig_proc = (WNDPROC)prev;
         g_hwnd.store(best.hwnd);
-        logf("subclassed hwnd=%p tid=%lu area=%lld", (void*)best.hwnd, (unsigned long)best.tid, best.area);
+        logf("subclassed hwnd=%p tid=%lu lua_tid=%lu responsive=%d area=%lld", (void*)best.hwnd,
+             (unsigned long)best.tid, (unsigned long)ltid, responsive ? 1 : 0, best.area);
     } else {
         logf("SetWindowLongPtrW failed err=%lu", GetLastError());
     }
@@ -1234,6 +1268,10 @@ static void setup_window_hook() {
 
 static std::string exec_on_ui(const std::function<std::string(lua_State*)>& task, int timeout_ms) {
     std::lock_guard<std::mutex> lk(g_exec_mu);
+    if (g_rehook_needed.exchange(false) || (g_hwnd.load() && !IsWindow(g_hwnd.load()))) {
+        logf("re-binding window hook (rehook_needed or hwnd destroyed)");
+        setup_window_hook();
+    }
     if (!g_hwnd.load() || !g_orig_proc) setup_window_hook();  // self-heal if the main window appeared late
     HWND hw = g_hwnd.load();
     if (hw && g_orig_proc) {
@@ -1246,11 +1284,14 @@ static std::string exec_on_ui(const std::function<std::string(lua_State*)>& task
         }
         if (PostMessageW(hw, MW_WM_EXEC, 0, 0)) {
             DWORD w = WaitForSingleObject(job->ev, (DWORD)(timeout_ms > 0 ? timeout_ms : 5000));
-            if (w == WAIT_OBJECT_0) return job->result;
+            if (w == WAIT_OBJECT_0) { g_ui_timeouts.store(0); return job->result; }
             job->cancelled.store(true);
+            g_ui_timeouts.fetch_add(1);
+            g_rehook_needed.store(true);  // v2.7.7: next /lua picks a responsive / Lua-thread window instead of spinning on a dead HWND
             return TIMEOUT_JSON;
         }
         job->cancelled.store(true);
+        g_rehook_needed.store(true);
         return POSTFAIL_JSON;
     }
     // Never run Lua on a worker thread: the game's LuaJIT state is not thread-safe.
@@ -2957,9 +2998,12 @@ static std::string health_json() {
     s += ",\"lua_calls\":" + std::to_string((long)g_lua_calls);
     s += ",\"lua_errors\":" + std::to_string((long)g_lua_errors);
     s += ",\"requests\":" + std::to_string((long)g_req_count);
-    char b[128];
-    snprintf(b, sizeof(b), ",\"hwnd\":\"0x%llx\",\"uptime_ms\":%llu", (unsigned long long)(uintptr_t)g_hwnd.load(),
-             (unsigned long long)(GetTickCount64() - g_started_ms));
+    char b[224];
+    DWORD hwnd_tid = g_hwnd.load() ? GetWindowThreadProcessId(g_hwnd.load(), nullptr) : 0;
+    snprintf(b, sizeof(b), ",\"hwnd\":\"0x%llx\",\"uptime_ms\":%llu,\"lua_tid\":%lu,\"hwnd_tid\":%lu,\"ui_timeouts\":%d",
+             (unsigned long long)(uintptr_t)g_hwnd.load(),
+             (unsigned long long)(GetTickCount64() - g_started_ms), (unsigned long)g_lua_tid.load(),
+             (unsigned long)hwnd_tid, g_ui_timeouts.load());
     s += b;
     s += ",\"log_seq\":";
     {

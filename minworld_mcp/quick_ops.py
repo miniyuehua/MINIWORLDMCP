@@ -9,9 +9,10 @@ from __future__ import annotations
 
 import itertools
 import time
+from pathlib import Path
 from typing import Any
 
-from . import asset_registry, native_bridge, native_ops, session_cache
+from . import asset_registry, native_bridge, native_ops, route_c_local, session_cache
 from .importer import run_full_import
 
 MAX_BLOCKS_PER_REQUEST = 20000
@@ -39,12 +40,69 @@ def model_quick(
     package_format: str = "auto",
     target_height: float | None = 2.0,
     flip_z: bool = False,
+    prefer_local_api: bool = False,
 ) -> dict[str, Any]:
-    """One-call model mount with content-hash registry fast path."""
+    """One-call model mount with content-hash registry fast path.
+
+    prefer_local_api=True (Route C pure API): new imports use offline body.obj packaging +
+    EncryptFile + AddNewResource(needUpload=false) with zero UI/cloud; cached hits mount via
+    Model cmp geometry verification (never falls back to FGUI silently).
+    """
     started = time.monotonic()
     if not (input_path or model_str or asset_id):
         return {"ok": False, "success": False, "error": {"code": "INVALID_PARAMS",
                 "message": "需提供 input_path / model_str / asset_id 之一"}, "via": "mw_model_quick"}
+
+    if prefer_local_api:
+        if not input_path:
+            if model_str or asset_id:
+                mnt = route_c_local.mount_and_verify(
+                    model_str=model_str or f"UGCObj_{asset_id}", target=target, restore_after=not apply,
+                ) if apply else {"verified": False}
+                ok = bool(mnt.get("verified")) if apply else True
+                return {
+                    "ok": ok, "model_str_used": model_str or f"UGCObj_{asset_id}", "model_str": model_str or f"UGCObj_{asset_id}",
+                    "mount": mnt, "channel": "route_c_local_api",
+                    "elapsed_ms": round((time.monotonic() - started) * 1000, 1), "via": "mw_model_quick",
+                }
+            return {"ok": False, "success": False, "via": "mw_model_quick"}
+        ext = Path(input_path).suffix.lower()
+        if ext in (".obj", ".glb"):
+            hit_rc = asset_registry.lookup(input_path, package_format, target_height, flip_z)
+            if hit_rc and hit_rc.get("model_str") and hit_rc.get("channel") == "route_c_local_api":
+                if apply:
+                    mnt = route_c_local.mount_and_verify(
+                        model_str=hit_rc["model_str"], target=target, restore_after=False,
+                    )
+                    if mnt.get("verified"):
+                        out = {
+                            "ok": True, "model_str_used": hit_rc["model_str"], "model_str": hit_rc["model_str"],
+                            "model_str_candidates": [hit_rc["model_str"]], "mount": mnt,
+                            "registry_hit": True, "registry_key": hit_rc["key"],
+                            "channel": "route_c_local_api", "cloud_upload_called": False,
+                            "elapsed_ms": round((time.monotonic() - started) * 1000, 1), "via": "mw_model_quick",
+                        }
+                        out["next"] = _next_hints(out)
+                        return out
+                else:
+                    return {
+                        "ok": True, "model_str_used": hit_rc["model_str"], "model_str": hit_rc["model_str"],
+                        "registry_hit": True, "registry_key": hit_rc["key"],
+                        "channel": "route_c_local_api", "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+                        "via": "mw_model_quick",
+                    }
+            # Fresh Route C import (or stale cache refresh through pure API)
+            res = route_c_local.import_obj_local(
+                input_path, apply=apply, target=target, flip_z=flip_z, target_height=target_height,
+            )
+            out = dict(res)
+            out["model_str_used"] = res.get("model_str", "")
+            out["model_str"] = res.get("model_str", "")
+            out["model_str_candidates"] = [res["model_str"]] if res.get("model_str") else []
+            out["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
+            out["via"] = "mw_model_quick"
+            out["next"] = _next_hints(out)
+            return out
 
     hit = None
     if input_path and not (model_str or asset_id):

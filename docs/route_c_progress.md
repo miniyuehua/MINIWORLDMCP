@@ -1,0 +1,289 @@
+# 路线 C 任务进度总档（Route C Progress Master）
+
+> **固定路径（用户明确要求，跨会话唯一权威进度源）**
+> - 人类可读主档（本文件）：`D:\Project\MIINIWORLD\MINIWORLDMCP\docs\route_c_progress.md`
+> - 机器可读 REA 式台账 JSON：`D:\Project\MIINIWORLD\MINIWORLDMCP\runtime\route_c_progress.json`
+> - 自动更新辅助模块：`D:\Project\MIINIWORLD\MINIWORLDMCP\minworld_mcp\progress_ledger.py`
+> - 函数联系强制总表：`D:\Project\MIINIWORLD\MINIWORLDMCP\docs\function_links_registry.md`
+>
+> **工作纪律**
+> 1. **开工先读本文件与总表**（再查已有 dump），严禁重复做已打通的工作或重复反汇编已有成果。
+> 2. **每取得有用进展立即写入进度文件**：推荐调用 `minworld_mcp.progress_ledger.record_progress(...)`（同步原子更新 JSON 台账并向本文件「进展流水」追加条目），有重大状态变化时同步更新下表「分阶段状态」。
+> 3. 新取得的任何函数联系必须同步登记进 `docs/function_links_registry.md`。
+
+最后初始化：2027-01-01 19:35（机器可读最新状态与更新时戳以 `runtime/route_c_progress.json` 的 `updated_at` 为准）
+
+---
+
+## 0. 一句话现状（Where we are）
+
+- **登录「出现可登录按钮后还要等 5 分钟」已根治**：原生桥升 **v2.7.7**（自动跟踪 Lua 线程 tid、优先绑响应正常的窗口、超时/投递失败自动解绑重选）+ 新建 `minworld_mcp/session_bootstrap.py`，冷启动到地图编辑态实测 **45.5 秒**（其中登录按钮就绪后约 0.2s 完成点击，点击到进图约 23s）。
+- **路线 C（OBJ 场景模型通道）已全链路打通并封装进 MCP，全程零 UI、零云上传、零审核**：`.obj`（或 `.glb` 离线转 OBJ）按官方实物格式打包为根目录 **`body.obj` + `body.png`**（外加 `EncryptFile` 注入的 `desc.json`）→ `mrm:EncryptFile` 产出官方 ZipCrypto `.uasset` → `curMap:AddNewResource(needUpload=false, fileType=0或50)` 本地注册并 `Save()` → 模型串 **`UGCObj_<logicId>`** 挂载到真实 `Model` 组件后实测 **`submesh=1, matcount=1, IsLoadModelFinished=true`**（8 次连续轮询稳定，区别于负对照兜底 `submesh=3` 与坏 `.mesh` 包 `submesh=0`），测试后宿主 100% 恢复 `skin_259`（`submesh=3, matcount=3, custom=false`），所有测试资源/文件已清理隔离。
+- **已上线 MCP 工具与模块**：`minworld_mcp/route_c_local.py`（纯 Python + 原生桥 Lua API）；MCP 新工具 **`mw_model_import_local_api`** 与 **`mw_model_local_remove`**，并在 `mw_model_quick` 新增 **`prefer_local_api=True`** 纯 API 模式（缓存命中也走纯 API 几何验证挂载，不回退 FGUI）。全量测试 **129 passed**。
+- **关键认知修正（避免重复踩坑）**：`assetType=2`（OBJ）运行时包官方实物（本机 22 个官方 Mod `.uasset` 解密实证）内部就是**原始 `.obj` 文件 + `body*.png` 贴图**，**不需要** `ModelImportExe modelType=0` 产出的 `.mesh`/`.importer`（那是模型库/方块中间格式，塞入 OBJ 包会导致 `submesh=0`）。`UgcAssetMgr:GetModelZipFileResType` 必须传**完整 OS 路径**（传 `data/w...` 相对路径恒返回 `-1`，不是包不合格！）。
+
+---
+
+## 1. 从 REA（https://github.com/morluto/rea）学到的机制与本工程落地
+
+本轮重新研读了 REA 仓库 README、`docs/rea-guide.md`、`docs/getting-started/mcp-prompts.md`、`docs/reference/reconstruction-obligation-ledgers.md`。REA 本体的外部反汇编后端（Hopper/Ghidra/IDA/LLDB）在本机不可用，且附加调试器会被游戏 ACE 防护拦截，因此**不引入 REA 运行时服务**，而是吸收其四个核心设计落地为本地文件与模块契约：
+
+| REA 设计概念 | REA 原文核心思想 | 本工程落地位置 |
+|---|---|---|
+| **Evidence model**（`evidence_format: 2`） | 每条证据带 `subject.identity`（锁定二进制版本指纹）与 authority/confidence：**静态反汇编证据 ≠ 运行时观测证据**；「A static-only source cannot close a runtime or process claim」 | JSON 台账 `subject_identities`（已记录 `libSandboxGame.dll` SHA256 = `b37c5f3a...1cd1a7846`，所有 RVA 均相对此版本，禁止写死 ASLR VA）+ `evidence[]`（每条标注 `authority: static_disasm / runtime_observed`） |
+| **Obligation Ledger（义务台账）** | 每个声明有稳定 `obligation_id` 与 `obligation_version`；只有 verifier `status: "pass"` 且满足所需用例证据时才关闭；需求变化递增版本使旧证明失效（`inapplicable`）而非静默沿用 | JSON `obligations[]`（如 `RC-O1`～`RC-O6`、`BOOT-O1`），`route_c_stages` 与之对应；例如「`SetModel` 返回 true」不能关闭 `RC-O4`（要求真实网格几何/渲染证据） |
+| **Residual unknowns（未决未知项台账）** | 显式记录 `unknown_id / question / supporting_evidence_ids / contradicting_evidence_ids / status / next_evidence_needed`，不把未知当已知反复盲试 | JSON `residual_unknowns[]`（`U-RC-01`～`U-RC-03`、`U-LOGIN-01`），开工先查未决项决定下一步只收集哪项证据 |
+| **Guided workflows / check-first** | 低成本引导 agent：先查已留存 Evidence 与未知项，区分「观察 / 推断 / 未知」再动手 | 本文件 §0～§2 + `progress_ledger.py` 作为统一读写入口；函数总表顶部「先查表再动手」纪律 |
+
+---
+
+## 2. 路线 C 分阶段状态与精确调用链
+
+### 分阶段状态表
+
+| 阶段 | 内容 | 状态 | 关键证据 / 产物 |
+|---|---|---|---|
+| Stage 1 | 模型离线归一化（OBJ 通道直接规范化原始 `.obj` + 贴图；`.glb` 可经 `model_tools.glb_to_obj_and_png` 转 OBJ；`ModelImportExe modelType=0` 的 `.mesh` 不是 OBJ 通道输入） | ✅ verified | 22 个官方 OBJ `.uasset` 离线解密实证包内为 `body.obj`/`body0.obj` + `body*.png` + `desc.json`（`EV-OBJZIP-FORMAT`）；`ModelImportExe modelType=0` 离线 Assimp 转换 0.8s 亦可用作其它中间格式来源 |
+| Stage 2 | 本地加密 `.uasset` 打包（官方 ZipCrypto + 根目录 `desc.json`） | ✅ verified | `mrm:EncryptFile` → `ZipAssets` 产出 flags=`0x0003` ZipCrypto 加密包，内置密码 `M1N1w;,UGC_aSS5t`（`EV-ZIPCRYPTO-PWD`）；Python `zipfile` `pwd=` 可离线直接解密回读校验（`inspect_encrypted_uasset`） |
+| Stage 3 | 地图本地资源注册（零上传） | ✅ verified | `AddNewResource(needUpload=false, fileType=0/50)` → `serverId=""`、`uploadVersion=0`、`Status=91`、`isLocal=true`，出现在 `GetInfosByAssetType(2)`，`Save()` 持久化（`EV-ADDNEW-LOCAL`） |
+| Stage 4 | 场景 `UGCObj_<id>` 真实网格加载验证 + 测试残留清理 | ✅ **verified（已完成）** | `runtime/route_c_stage4_obj_zip_test.json`：`body.obj`+`body.png` 包在 `fileType=0` 与 `fileType=50` 下均稳定 `submesh=1, matcount=1, finished=true`（`EV-STAGE4-OBJZIP-MOUNT`）。宿主已复原；测试 lid 经 `RemoveResourceInfo({lid}, false)`+`Save()` 全部清除，`resourceList.data` 已验证无测试残留（`EV-RC05-CLEANUP`） |
+| Stage 5 | 封装纯 API Python/Lua 模块接入 MCP，替代 `importer.py` UI/云流程 | ✅ **verified（已完成）** | `minworld_mcp/route_c_local.py` + MCP 工具 `mw_model_import_local_api`、`mw_model_local_remove`、`mw_model_quick(prefer_local_api=True)`。活体端到端 `runtime/route_c_module_live_e2e.json` 一次通过（首次轮询 `submesh=1`、恢复宿主 `restored=true`、删除成功），全量测试 **129 passed**（`EV-ROUTE-C-MODULE-E2E`） |
+
+### 已验证的完整纯 API 打包 + 注册 + 挂载序列（可直接复用，模块已封装为 `route_c_local.import_obj_local`）
+
+```lua
+-- 前提：已在当前地图编辑态，mrm = UGCGetInst("UGCMapResourceMgr")，curMap = mrm:GetCurMap()
+-- 1) 实例必须走 UGCClassList（全局 _G.UGCMapResourceImport 是 boolean 开关，不能取 .instance）
+local impCls = UGCClassList.UGCMapResourceImport or ClassList.UGCMapResourceImport
+local task = impCls.instance():PrepareImportTask(2) -- assetType=2(OBJ)；每次只做一个任务（temp/ 共享）
+
+-- 2) Python 把 body.obj（原始 OBJ，o body + usemtl body，去掉 mtllib）和 body.png 写成普通未加密 zip
+--    放到 %APPDATA%/miniworddata112/<task.zipDir>/<task.fileName>（必须在 PrepareImportTask 之后写！）
+
+-- 3) 官方 ZipCrypto 加密打包（zip 根自动注入 desc.json；密码 M1N1w;,UGC_aSS5t，Python 可离线解密验证）
+local okE, outPath = mrm:EncryptFile(task.logicId, task.dir, task.fileName, true, 2, name, desc, nil, nil, 1)
+-- 校验包类型：必须传完整 OS 路径！UgcAssetMgr:GetModelZipFileResType("C:/.../s_xxx.uasset", true) == 2
+
+-- 4) 本地注册（fileType=0 或 50 均已实测可加载；needUpload=false 绝不走云上传）
+curMap:AddNewResource(task.logicId, 2, {
+  name = name, desc = desc, fileSize = gFunc_getStdioFileSize(task.dir .. task.fileName),
+  fileName = task.logicId, folderIndex = 0, fileType = 0, needUpload = false, serverId = "",
+}, function() end)
+curMap:Save()
+
+-- 5) 模型串与真实几何验证：取真实组件表 cmp 后看 IsLoadModelFinished / GetSubmeshNum / GetMaterialCount
+local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=1, matcount=1, finished=true
+-- 代理 mc 的 cmp 获取：local _, cmp = debug.getupvalue(mc.SetModel, 1)
+-- 逆序恢复宿主：cmp:SetCustomModel(true) -> cmp:SetModel(origModel) -> 等1.2s -> cmp:SetCustomModel(origCustom)
+-- 清理资源：curMap:RemoveResourceInfo({logicId}, false)（首参是 id 数组 table）+ curMap:Save()（会自动删对应 .uasset）
+```
+
+---
+
+## 3. 登录 5 分钟卡点根因与改进数据（已闭环）
+
+- **现象**：API 登录恢复脚本在屏幕上已出现可点击登录按钮后，仍卡住约 5 分钟才进入/推进。
+- **根因链**（代码 + 服务端日志时间戳双重证实）：
+  1. 旧桥 `mw_bridge.cpp`（≤2.7.6）`setup_window_hook()` 只挑注入时刻面积最大的可见窗口做 `GWLP_WNDPROC` 子类化（`g_hwnd` 非空时永不重选）。上次恢复脚本绑死了 `hwnd=0x5a096c (tid=5704)`。
+  2. 窗口切换/登录流程后该窗口不再泵 `MW_WM_EXEC (WM_APP+0x4D)`，桥工作线程 HTTP `/health` 虽正常，但 UI 窗口消息不消费 `/lua`。
+  3. 服务端每次 `exec_lua` 等 `timeout_ms + 2500 = 5500ms` 才超时，且 `g_exec_mu` 互斥串行；客户端 `timeout_ms=3000` HTTP 超时约 6.3s + 外层 `time.sleep(2)`，服务端日志实测精确间隔 **8.301s/次**，循环 `range(40)` → `40 × 8.3 ≈ 332s ≈ 5.5 分钟`。
+- **修复**：
+  - 桥 **v2.7.7**：`g_lua_tid`（`hook_lua_pcall`/`hook_lua_resume` 中记录）、`window_pumps_messages()`（`SendMessageTimeoutW(WM_NULL, SMTO_ABORTIFHUNG|SMTO_BLOCK, 250ms)`）、优先选 `tid == g_lua_tid` 且响应正常的窗口；`unhook_window()` + `g_rehook_needed` 在投递失败或超时后立即重绑；`/health` 暴露 `lua_tid`/`hwnd_tid`/`ui_timeouts`。
+  - `minworld_mcp/session_bootstrap.py`：硬截止时间预算、单次 Lua 往返判 `IsMiniLobbyShown()` 或 `login_homepageAutoGen.ctrl.Btn_into_loginClick` 就绪即点（`LoginManager:InterruptPrivatePolicyCheck()` + `ctrl:Btn_into_loginClick()`）、严格校验 `/health.pid` 匹配当前 `MiniGameApp.exe` 进程、进图前把 `assets/omod/temp/` 下 `<256B` 可疑 `.uasset` 移入 `_quarantine/`。
+  - `native_bridge.py`：`lua()` 新增可选 `http_timeout`（向后兼容）。
+- **实测数据**：`python -m minworld_mcp.session_bootstrap 31024076992189` → 总 **45.5s**（launch 5.5s + inject 10.8s + login 25.8s + enter_map 3.3s）。当前会话游戏 PID **25952**，`lua_tid = hwnd_tid = 28548`，`ui_timeouts = 0`。
+- 编译桥命令（**切勿加 `-fms-extensions`**）：
+  `C:\msys64\ucrt64\bin\clang++.exe -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -static -o ... minworld_mcp/native/mw_bridge.cpp -lws2_32 -lpsapi`
+
+---
+
+## 4. 映射关系专项索引（★ 可复用成果与映射表路径全表）
+
+### 4.1 映射文件与工具资产绝对路径
+
+| 类别 | 完整路径 | 内容与用法 |
+|---|---|---|
+| 函数联系总表 | `D:\Project\MIINIWORLD\MINIWORLDMCP\docs\function_links_registry.md` | 所有已确认函数联系单一事实源（含 libtolua 混淆符号密码本、RVA、栈位、Lua 行号） |
+| 精确 tolua 绑定表 | `D:\Project\MIINIWORLD\MINIWORLDMCP\runtime\exact_bindings.json` | **2370 对**方法名 → 绑定函数 RVA（100% 锚点校验）。生成原理：tolua 注册三元组 `lea r8,[func]` 在 `lea rdx,[str]` **之前**，按 `call` 切块配对（注册器区间 `[0x1772f30,0x1782cfa)` 与 `[0x17f2890,0x17fda1d)`），杜绝窗口近似配对错位 |
+| 主注册器绑定表 | `D:\Project\MIINIWORLD\MINIWORLDMCP\runtime\lua_bindings.csv` / `.json` / `.md` | `libSandboxGame.dll` `0x16c63a0–0x16d6e53` 区段 **2007 对**（去重 1732 名） |
+| ICM/自定义模型注册对 | `D:\Project\MIINIWORLD\MINIWORLDMCP\runtime\icm_regs.json` | **1292 项** `[name, rva]`（`ImportCustomModel(Mgr)`/`CustomModel`/`FullyCustomModel` 等，含 `0x17e8xxx–0x17ebxxx` 段） |
+| 自定义 opcode 映射 | `D:\Project\MIINIWORLD\MINIWORLDMCP\runtime\lua_opmap_full.json`（旧版 `lua_opmap.json`） | 已用外部 `lua51_copy.dll` `loadstring` 离线校准 **81 项**：修正旧表错误（`66=CALL`、`63=UCLO`、`64=FNEW`、`68=CALLT`、`67=CALLM`、`14=ISF`、`15=IST`、`11=ISEQP` 等） |
+| 干净反汇编器（带寄存器追踪） | `D:\Project\MIINIWORLD\MINIWORLDMCP\tools\lj_dis_clean.py` | 用**外部** `lua51_copy.dll` 离线跑 `jit.util`（严禁在游戏进程内 `luaL_newstate`），自动追踪 KSTR/GGET/TGETS/CAT/FNEW 寄存器并直接打印 `CALL 方法(实参...)`。注意 `funcbc` 高位置返回 `cdata` 须 `tonumber`；`CALLC?`（op65 或跨块指令）按上下文忽略 |
+| MRM 方法映射与干净反汇编 | `D:\Project\MIINIWORLD\MINIWORLDMCP\runtime\mrm_methods_clean.txt` | `UGCMapResourceMgr` 全 77 方法名 → `main.pXX` → `UGCMapResourceMgr.lua:行号` 映射（方法绑定在 main 表 `FNEW` + `TSETS`），含 `EncryptFile`/`ReadContent`/`ReadResourceContent`/`ImportZipFileTo`/`GetDirByType` 干净反汇编 |
+| `UGCMapResource` 关键方法反汇编 | `D:\Project\MIINIWORLD\MINIWORLDMCP\runtime\luascript_ugc_resource_UGCMapResource_key.clean.txt` | `AddNewResource`（317–537，`main.p40`）、`ImportResBase`（310–315）等干净反汇编 |
+| `UGCMapResourceImport` 反汇编 | `D:\Project\MIINIWORLD\MINIWORLDMCP\runtime\luascript_ugc_resource_UGCMapResourceImport_key.clean.txt` | `PrepareImportTask`（47–68，`main.p12`）与 `ImportModel`（250–286，`main.p24`） |
+| 导出函数总映射 | `D:\Project\MIINIWORLD\MINIWORLDMCP\runtime\exports_map.json` | **58 个 DLL / 116,580 个导出函数** 名称 → RVA 锚点 |
+| 方块内核虚表映射 | `D:\Project\MIINIWORLD\MINIWORLDMCP\runtime\blockop_vt1_map.json`、`blockop_vt2_map.json`、`blockop_op_vt_map.json` | BlockOperation 139 槽映射（配套 `docs/blockop_re.md`） |
+| ScriptBridge / World 槽映射 | `runtime\sb_slots.json`、`sbb_slots.json`、`mwp_slots.json`、`mwp_deep.json`（均在 `D:\Project\MIINIWORLD\MINIWORLDMCP\runtime\` 下） | ScriptBridge / Block / MainWorldProxy 原生槽位语义 |
+| SDK 虚表跨版本映射 | `D:\Project\MIINIWORLD\MINIWORLDMCP\runtime\sdk_verify_report.json` | DumpSDK RTTI 类跨版本匹配与槽位漂移报告（配套 `%TEMP%\dumpsdk\MiniWorld_SDK_*.h` 10 个头文件） |
+| 官方内置 MCP 工具表 | `D:\Project\MIINIWORLD\MINIWORLDMCP\runtime\lua_mcp_res_tools.json` | 48 个官方 MCP Lua 模块与资源工具 `.run` 清单（`ResourceAssetTools` 4 个实测可用） |
+| PE 交叉引用扫描器 | `D:\Project\MIINIWORLD\MINIWORLDMCP\tools\pe_xref.py` | 原 `xref_fast.py`（正则极速扫 `.text` LEA 字符串引用 + CALL 目标 + `.pdata` 函数边界） |
+| C++ bin 离线反汇编器 | `C:\Users\www\AppData\Roaming\miniworddata112\route_c_test\dis_live.py` | 对已 dump 的 `*.bin` 离线展开（注意内置 `BASE` 配旧进程 `rdata_full_live.bin`，纯代码可用 DLL capstone 直接按 RVA 读，如本轮离线展开 `0x1a70eb0`） |
+| 已有 Lua/C++ dump 库 | `C:\Users\www\AppData\Roaming\miniworddata112\route_c_test\luac\*.luac` / `*.dis.txt`；`route_c_test\*.bin` / `*.asm` | 大量已 dump 的 `.luac` 与 C++ 函数汇编（`impl_za.bin.asm` 等），**先查再用** |
+
+### 4.2 核心领域映射表（速查）
+
+1. **LuaJIT 自定义 FR2 双槽帧调用 ABI（已用 raw word 验证）**
+   - `CALL`（op=66）：`A`=函数所在寄存器；`R[A+1]` 为保留间隔槽；**实参在 `R[A+2] .. R[A+C]`**（冒号方法调用时 `R[A+2]` = `self`）；**返回值 `B-1` 个写入 `R[A] .. R[A+B-2]`**。
+   - `CALLT`（op=68）尾调用、`CALLM`（op=67）、`UCLO`（op=63，`R[A]` 起上值，跳至 `pc+(D-32768)`）、`JMP`（op=88，跳至 `pc+(D-32768)`）。
+   - `KSTR`/`GGET`/`TDUP`/`FNEW` 常量索引在 `D`；`TGETS`/`TSETS`/`GGET`/`GSET` 字段名在 `C`（`K[k] = ju.funck(f, -(k+1))`）；`KPRI` `D`：`0=nil, 1=false, 2=true`。
+
+2. **`UgcAssetType` → 目录 / resType / 模型串前缀映射**
+
+| `UgcAssetType` | 值 | `GetDirByType(assetType)`（地图编辑态） | 模型串（`LoadResourceLibModel_UGC`） |
+|---|---|---|---|
+| `OMOD` | 1 | `data/w<mapid>/ugc/scene/assets/omod/` | `"UGCOmod_" .. res.id` |
+| `OBJ` | 2 | `data/w31024076992189/ugc/scene/assets/obj/` | `"UGCObj_" .. res.id` |
+| `FCM` / `CM` | 3 / 4 | `.../custommodel/` | 走 CustomModel 通道 |
+| `TEXTURE` | 5 | `data/ugc/resource/assets/pic/` | 贴图 |
+| `PREFAB` | 7 | prefab 目录 | prefab |
+| `ENGINE_PREFAB` | 10 | engine prefab 目录 | `"UGCPackage_" .. res.id`（无云版本时） |
+| `GAMEOBJECT` | 16 | `data/w<mapid>/ugc/scene/assets/` | `"UGCGameObject_" .. res.id` 或 `"importmodel_" .. res.id` |
+| `ENVSET` | 17 | `.../assets/envset/` | 环境配置 |
+| `BINJSON_CONFIG` | 103 | 配置 | `ReadDesc` 特例：`name="resourceList.data"`，栈 5 传 zip 完整路径 |
+
+3. **`ZipAssets` 栈参数与目录映射**（绑定 `0x1764590` → impl `sub_0x1a81c70`，RVA 相对 `libSandboxGame.dll`）
+   - 栈 1 `self`（`UgcAssetMgr` userdata/表）；栈 2 `jsonMeta`（字符串 → impl `rdx`/`rdi`）；栈 3 `fileName`（**含 `.uasset` 扩展名**，如 `"s_xxx.uasset"` → `r8`/`rbx`）；栈 4 `dir`（**以 `/` 结尾** → `r9`/`rsi`）；栈 5 `iszip` 布尔（`[rbp+0xe0]`）；栈 6 `extra`（字符串引用，传 `""`）。
+   - 返回 `(bool ok, string outPath)`，成功时 `outPath == dir .. fileName`。
+   - 内部流程：先检查 `<dir>temp/<fileName>` **必须存在**（否则立刻返回 `false`）→ 若 `iszip ~= false` 则用内置密码解压 `<dir>temp/<fileName>` 到 `<dir>temp/` 并删除该暂存 zip（解压失败返回 `false`）→ 把 `jsonMeta` 写入 **`<dir>temp/desc.json`** → 调 `sub_0x2e4dc60`（密码由 `sub_0x2e4cf70` 构造）把 **`<dir>temp/` 目录下的内容（非外层子目录！）** 压缩加密成 `<dir><fileName>.temp` → 改名为 `<dir><fileName>` 并清理 `temp/`。
+   - 产物验证：zip local header `50 4b 03 04 14 00 03 00 08 00`（flags=`0x0003`，ZipCrypto 加密 + deflate method 8），`desc.json` 位于 zip 根目录，与官方 `data/w31024076992189/resourceList.data` 头格式一致。注意裸 `g_DevEncrypt:zipStdioDir2File` 产的是**未加密** zip（加密标志不同，且传 `true` 返回 `1` 失败）；`g_DevEncrypt` userdata 单例才是真 self（`DevEncrypt` 全局普通表只是方法副本，`DevEncrypt:` 冒号调用报错）。
+
+4. **`mrm:EncryptFile` 参数 → `desc.json` 字段映射**（`UGCMapResourceMgr.lua:637..659`）
+   - 签名：`EncryptFile(self, resId, dir, fileName, iszip, assetType, name, desc, width, height, alpha)`。
+   - `desc.json` JSON 字段：`id=resId`, `name`, `desc`, `type=assetType`, `owner=AccountManager:getUin()`, `author=AccountManager:getNickName()`, `cver=GetClientInfo():clientVersion()`, `mapid=UGCGetInst("UGCMgr"):GetCurOwid()`, `cTime=os.time()`, `width`, `height`, `alpha`。
+
+5. **`curMap:AddNewResource` 的 `info` 字段映射**（`UGCMapResource.lua:317..537`）
+   - `srcMd5`（经 `IsArt(assetType)` 过滤后 `SetMD5`）、`desc`（`SetDesc`；TEXTURE 且有 `width` 时自动拼尺寸文案）、`fileSize`（`SetFileSize`）、`duration`、`fileType`（`SetFileType`）、`prefabType`（仅 `PREFAB`）、`httpVersion`、`sandboxID`（优先调 `SetServerId` 并强制 `httpVersion=3`）、`serverId`（`SetServerId`）、`createTime`（默认 `os.time()`）、`firstClassId`（`tonumber`）、`status`（`SetStatus`）、`uploadVersion`（`tonumber`）、`editInfo`、`author`、`folderIndex`（`SetFolderIdx`）、`name`（`SetName`）、`noRefreshResource`、`needReloadRes`。
+   - 分支：`info.needUpload == false` → `RefreshCenterData` + `self:Save()`（本地持久化 `resourceList.data`），**完全跳过** `UGCResourceServer:UploadResource`；`true` 才走云上传并 `SetIsUploading(true)`。
+
+6. **`ReadDesc` / `ReadContent` / ICM 其它函数联系补充**
+   - `UgcAssetMgr:ReadDesc`：绑定 RVA `0x175b300` → impl `sub_0x1a70eb0`。栈 1 `self`、栈 2 string `fileName`（`rdi`）、栈 3 number `assetType`（`r8d`，`0x67`=103 特判 `resourceList.data`）、栈 4 string（impl `rbp` 输出串引用）、栈 5 string `path/dir`（`rsi`）。`ReadDesc("resourceList.data", 103, "", "data/w31024076992189/resourceList.data")` 实测返回 `(true, true, descJson)`；普通 `assetType` 走 `[this+0x378]` 原生资产表查询（`sub_0x2e3cf30`），未挂载原生包时返回 `(false, "")`。
+   - `UgcAssetMgr:ReadContent`：绑定 RVA `0x175af10` → impl `sub_0x1a70960`（Lua 调用实参形态 `(resId, assetType, path)`）。
+   - ICM `checkModelLegitimacy`：绑定 RVA `0x17e8910` → impl `sub_0x247ce30`，为比对 `.icm` `authUin` 与当前玩家 UIN 的作者归属校验。ICM zip 内部读的是 `body.omod`/`hand.omod`/`g_DiffuseTex` 等**角色部件**（非普通场景静态 OBJ/OMOD 通道），不要再拿 ICM 部件通道硬套场景静态模型。
+   - 高危红线：`sandbox` GM 命令（分发器 `sub_0x2b1bea0`/`sub_0x2b22a90`，`std::function` Execute 包装 `sub_0x2b1e080`，签名 `(this, tl::optional<std::string>* out, const std::vector<std::string>* args)`，`args[0]="sandbox"`, `args[1]=子命令`）。`MakeAssetPacket` 生成的测试 `.assetpacket` 缺 sandbox version，**调 `sandbox LoadAssetPacket <file> 0` 会直接 `0xC0000005` 使游戏崩溃**（样本已隔离到 `route_c_test/sample_packets/`）。
+
+7. **桥与登录 API 契约**
+   - 桥配置：`runtime/native_bridge.json` 与 `%LOCALAPPDATA%\MiniWorldMCP\native_bridge.json`（端口 7801）。
+   - Python 调用：`from minworld_mcp import native_bridge as nb` → `nb.lua(code, timeout_ms=1200, http_timeout=4.8)`（用仓库 `.venv/Scripts/python.exe` 运行；系统 Python 缺 `win32api`，离线 capstone 脚本用系统 `python`）。
+   - 登录：`LoginManager:InterruptPrivatePolicyCheck()` → `GetInst("MiniUIManager"):GetUI("login_homepageAutoGen").ctrl:Btn_into_loginClick()`；进图：`WorldArchiveMgr:requestEnterWorld(worldId)` 后轮询 `IsUGCEditMode()` 且 `UGCGetInst("UGCMapResourceMgr"):GetCurMap() ~= nil`。
+
+### 4.3 离线转换器与测试样本路径
+
+- 转换器 exe：`C:\Users\www\AppData\Roaming\miniworddata112\data\ugc\tools\ModelImport\ModelImportExe.exe`
+- 已验证 ini 参数：`C:\Users\www\AppData\Roaming\miniworddata112\route_c_test\mt0_obj\ini_obj_fwd.json`（外层键 `ModelImportSetting`：`modelType:0, exportAsJson:false, importPath, exportPath, fileHash, settingPath, forceNegativeZ:false, meshReadable:true, scaleFactor:1.0, skeletonPath:"", m_MeshCompression:0`）
+- 转换产物目录：`...\route_c_test\mt0_obj\out\`（`Model\crate_default.mesh` 1616B、`crate.importer` 776B、`crate_diffuse.png` 2566B）
+- `.importer` 二进制结构（⚠️ 已修正：字符串间夹杂非字符串二进制字段，不是纯字符串序列）：精确 `len@` 偏移为 **12(mesh), 116(png), 220(crate_root), 292(default), 364(mesh2), 492(crate_mat), 568(png2)**，其中 `112` 处的 `u32 1` 不是字符串长度（旧扫描法把它误判为 len=1 字符串导致 684B 文件全错位）。改写只能按这些定点 `len@` 替换并原样保留 GAP 段。**OBJ 场景通道不用 `.importer`**。
+
+### 4.4 历史路线 C 打通位置索引（防止遗忘重查）
+
+- 历史会话记录（只读检索）：`C:\Users\www\.workbuddy\projects\c-Users-www-WorkBuddy-2026-12-31-01-10-25\f50e2179-f9a5-4012-9def-714670aad7b1.jsonl`
+  - `@13710` 附近：离线 `ModelImportExe` `modelType=0` 转换打通（0.8s 出 `.mesh`/`.importer`/`.png`）。
+  - `@14486` 附近：`ZipAssets` 出包打通（当时因文件放在 `temp/<子目录>/` 多了一层目录）。
+  - `@14661–14673`：`LoadResourceLibModel_UGC` 模型串前缀规则与 `AddNewResource(needUpload=false)` 本地保存分支确认。
+- 既有文档：`docs/native_bridge.md`（§3.14 模型导入 profile 演进）、`docs/blockop_re.md`、`docs/sandbox_lua_api.md`、`docs/longevity.md`。
+
+---
+
+## 5. 路线 C 收尾状态与后续可选方向
+
+1. **OBJ 场景模型主链已闭环（Stage 1–5 中 OBJ 链全部 verified）**：纯 API 导入、挂载验证、逆序恢复、本地资源清理均已通过活体端到端验证，并接入 MCP（工具总数 86 → 88，测试同步更新，全套 129 passed）。
+2. **测试残留已全部清理**：
+   - 地图 OBJ 资源表 `GetInfosByAssetType(2)` 已为空（测试前基线也是 0 个 OBJ），`curMap:Save()` 已持久化，离线解密 `resourceList.data` 确认不含任何测试 lid。
+   - `obj/` 下测试 `.uasset` 全部清除（含孤儿 `9320`），`_rc_scratch/`、`obj/temp`、`omod/temp` 及历史测试 `.icm`（`rc_p1.icm`、`rc_p2.icm`、`strD_val.icm`、空 key `.icm`）均已**移入隔离目录** `route_c_test/quarantine_route_c_<ts>/`（可追溯恢复，未硬删）。
+   - `data/sandbox/download/` 下剩余文件均为游戏自身的 sha256 命名下载缓存（非本次测试产物），按个人文件安全纪律保留未动。宿主模型保持 `skin_259`（`custom=false, submesh=3, matcount=3`）。
+3. **后续可选扩展（不阻塞路线 C OBJ 主链，按需推进）**：
+   - OMOD（`assetType=1`，`GetModelZipFileResType` 认根目录 `body.omod`）包格式来源与 `ModelImportExe modelType=0` `.mesh/.importer` 产物的真实归宿（避免把 `.mesh` 塞 OBJ 包）。
+   - 视觉渲染截图：第一人称下宿主主模型不在镜头内，且 HUD 菜单面板遮挡右侧；后续可用 `GameCamera:setCameraMode` 第三人称或已验证场景生物/装饰物实体（非 `ObjType.Empty` 空壳）截一张带贴图箱子的直观画面。
+   - 任务 #43（云端 `UploadFileV3` 审核模型 `importmodel_s_601249875678605317` 复测）已被本地路线 C 替代，仅作云端链对照保留。
+   - 未决未知项 `U-RC-03`（`ReadDesc` 通用分支对未挂载原生包返回 false 的精确参数语义）保留开放，仅作参考资料（OBJ 挂载无需走 `ReadDesc`）。
+
+---
+
+## 6. 安全红线汇总（每次会话必须遵守）
+
+- 严禁在游戏进程内 FFI 调用 `lua51.dll` 的 `luaL_newstate` / `luaL_openlibs`。
+- 严禁通过桥 `/callv`（worker 线程）直接创建引擎 GameObject 或盲调未确认签名的 C++ 方法。
+- 严禁调用 `sandbox LoadAssetPacket` 加载测试 `.assetpacket`（已实测 `0xC0000005` 崩溃退出）。
+- 严禁对 `_G` 做触发 `__index` 的深扫。
+- 地图 `assets/*/temp/` 残留损坏小 `.uasset` 会导致进图崩溃：进图前检查清理（`session_bootstrap.py` 已内置自动隔离）。
+
+---
+
+## 进展流水（追加式）
+
+<!-- APPEND_PROGRESS_LOG_BELOW -->
+
+### 2027-01-01 19:52:05 — 路线 C OBJ 通道全链路打通：原始 body.obj 包真实挂载 submesh=1，纯 API 模块与 MCP 工具上线，测试残留清零
+
+1) 从 22 个官方 Mod OBJ `.uasset` 离线解密实证官方 OBJ 包布局（`body.obj`/`body0.obj` + `body.png`/`body0.png` + `desc.json`，无 `.mesh`/`.importer`），打包 `body.obj`（`o body`+`usemtl body`）+ `body.png` 暂存 zip 经 `PrepareImportTask(2)` → `mrm:EncryptFile` → `curMap:AddNewResource(needUpload=false)`（`fileType=0` 与 `fileType=50` 两组对照）→ `curMap:Save()`。
+2) 挂载验证（真实组件表 `cmp`）：`UGCObj_<新lid>` 在两组 `fileType` 下均 8 次连续轮询稳定 **`submesh=1, matcount=1, finished=true`**（crate 立方体正好 1 子网格 1 材质）；与负对照不存在 lid 兜底 `submesh=3`、旧 `.mesh` 包 `submesh=0` 明确区分（`EV-STAGE4-OBJZIP-MOUNT`）。独立空壳测试对象原生 `smc:GetSubmeshNum()` 也返回 1。
+3) 查明 `UgcAssetMgr:GetModelZipFileResType` 必须传**完整 OS 路径**（相对 `data/w...` 路径恒返回 `-1`；传完整路径实测我们加密 `.uasset`、官方 `.uasset`、普通 zip 均返回 `2`）。
+4) 宿主恢复：逆序法（先 `SetCustomModel(true)`+`SetModel(origModel)` → 等 1.2s → `SetCustomModel(origCustom)`）精确复原到 `skin_259, custom=false, submesh=3, matcount=3, finished=true`（反序会先置 `submesh=1` 卡住，已验证纠正）。
+5) `RC-O5` 清理：4 个测试 lid 经 `curMap:RemoveResourceInfo({lid}, false)` + `curMap:Save()` 全部从内存资源表移除且 `.uasset` 被自动删除，离线解密 `resourceList.data` 验证无测试 lid；`_rc_scratch`、临时 `temp` 目录、历史测试 `.icm` 与孤儿包共 11 项移入 `route_c_test/quarantine_route_c_1798803706/`（非硬删）。`data/sandbox/download` 为游戏自带哈希缓存未动。
+6) `RC-O6` 封装上线：新增 `minworld_mcp/route_c_local.py`，接入 MCP 工具 `mw_model_import_local_api`、`mw_model_local_remove`（带 `serverId` 非空拒删护栏）与 `mw_model_quick(prefer_local_api=True)`（缓存命中也纯 API 几何验证挂载，绝不静默回退 UI）。工具总数 86 → 88，顺手修正 4 个旧文件硬编码绝对路径使可移植性测试全绿，全量 pytest **129 passed**（含 wheel 隔离构建、stdio MCP 工具集测试），模块活体 E2E 一次通过。
+- 新增/更新证据 ID：`EV-STAGE4-OBJZIP-MOUNT`, `EV-GETMODELZIPTYPE-FULLPATH`, `EV-RC05-CLEANUP`, `EV-ROUTE-C-MODULE-E2E`
+- 关闭义务：`RC-O4`, `RC-O5`, `RC-O6`
+- 解决未知项：`U-RC-01`
+
+
+### 2027-01-01 19:32:11 — 破译 ZipCrypto 密码与官方 OBJ 包格式；Stage 4 负对照定位 submesh=0 根因
+
+1) 从 `libSandboxGame.dll` `sub_0x2e4cf70` 取得 ZipCrypto 密码 **`M1N1w;,UGC_aSS5t`**，Python `zipfile` `pwd=` 可离线直接解密所有 `.uasset` 与 `resourceList.data`（✅ 实测）。
+2) `UgcAssetMgr:GetModelZipFileResType`（`0x1758d00` → `sub_0x1a5c4d0`）：zip 内 `body.omod` → 1（OMOD），`.obj` 条目 → 2（OBJ），否则 `-1`。旧自产 `.mesh` 包四种调用实测均返回 `-1`。
+3) 离线解密本机 22 个官方 Mod OBJ `.uasset` 实物：根目录 `body.obj`/`body0.obj`（或 `<name>.obj`）+ `body.png`/`body0.png`/`bodyN_emi.png` 贴图 + `desc.json`（**无 `.importer`/`.mesh`**）。查明 Stage 4 实验 #1 `submesh=0` 根因 = 包格式不符 OBJ 通道约定。
+4) Stage 4 实验 #1 负对照基线：宿主 `skin_259` `submesh=3, matcount=3, finished=true`；不存在的 `UGCObj_..._nonexist` 约 0.8s 后回退默认兜底网格 `submesh=3`；旧 `.mesh` 包稳定 `submesh=0, matcount=0`。宿主已恢复 `skin_259`。证据：`runtime/route_c_stage4_mount_test.json`（`EV-STAGE4-EXP1-NEGCTRL`）。
+5) 真实组件表获取 `local _, cmp = debug.getupvalue(mc.SetModel, 1)`，指标用 `cmp:IsLoadModelFinished()` / `cmp:GetSubmeshNum()` / `cmp:GetMaterialCount()`。`PrepareImportTask` 入口 `(UGCClassList.UGCMapResourceImport or ClassList.UGCMapResourceImport).instance()`（`_G.UGCMapResourceImport` 是 boolean）；清理 `RemoveResourceInfo` 首参为 id 数组 table。
+- 证据 ID：`EV-ZIPCRYPTO-PWD`、`EV-OBJZIP-FORMAT`、`EV-STAGE4-EXP1-NEGCTRL`
+
+### 2027-01-01 19:35 — 初始化进度台账：登录卡点根治 + 打包/注册三环闭合
+
+- 登录 5 分钟根因根治（桥 v2.7.7 + `session_bootstrap.py`），冷启动到地图编辑态实测 45.5s，UI 超时 0 次。
+- `ZipAssets` 真实语义修正并经运行时实测：暂存 zip 放 `<dir>temp/<fileName>`，`iszip=true` 自动解压 → 注入 `desc.json` → ZipCrypto 加密重打包 `<dir><fileName>`（flags `0x0003`，与官方一致）。
+- `mrm:EncryptFile` 与 `curMap:AddNewResource(needUpload=false)` 纯 API 跑通：本地 OBJ 资源 `s_7725796077040217789_9319` 已入库可查询，未走任何云上传。
+- 固化校准 opcode 映射 `runtime/lua_opmap_full.json` 与带符号寄存器追踪的干净反汇编器 `tools/lj_dis_clean.py`，彻底破译自定义 FR2 `CALL` 实参窗口（`R[A+2..A+C]`）。
+
+
+---
+
+## 方法论与上下文压缩恢复/定期回看协议（长期纪律，2027-01-01 用户明确要求）
+
+> 目的：即使对话上下文被压缩、甚至完全丢失对话历史，仅凭本文件、`runtime/route_c_progress.json` 与 `docs/function_links_registry.md` 即可恢复**当前进度、已取得的成果（含路径与映射）以及可复用的方法论**。同时避免长会话里「做出了工具/破了格式却只留在临时脚本里」导致的成果遗失。
+
+### A. 突破 / 工具强制落盘规则（当轮完成，不留到下一轮）
+1. **凡取得突破、破译文件/协议格式、写出可复用 Python 模块 / Lua 片段 / 反汇编或离线处理工具**，必须在当轮结束前记录：
+   - 成果结论 + **精确工具路径 / 证据文件路径**（写绝对路径或仓库根相对路径，严禁只写「那个脚本」）；
+   - **映射关系**（如 格式→通道 assetType、函数名→模块 RVA / Lua 行号、错误码→真实根因、组件代理→真实 cmp 的取法），同步写入 `runtime/route_c_progress.json` 的 `key_mappings` 与 `reusable_assets_and_mappings_index`；
+   - **函数联系**（若涉及 Lua↔C、C++↔C++、虚表、CLI 参数）必须同时登记 `docs/function_links_registry.md`。
+2. **工具优先固化进仓库**：一次性验证脚本放在 `runtime/`（被 `.gitignore` 忽略，换机即丢）；一旦证明可复用（跑通 ≥2 次或构成核心链路），**必须提炼进 `minworld_mcp/` 或 `tools/`（受 git 追踪）**，并在本文件写明模块路径与入口函数签名。
+3. **完成里程碑即 `git commit`**（确认 `.gitignore` 例外放行了需要跨机器共享的台账/映射 JSON），避免成果只存在于工作区。
+
+### B. 定期回看节奏（防走回头路、防台账漂移）
+- **触发时机**：① 每关闭一个大义务（Obligation）或打通一段链路后；② 连续调试超过约 30–45 分钟或游戏桥 `lua_calls` 增长数万次后；③ 准备转换技术方向 / 开始反汇编一个新模块前；④ 感觉对话已很长、临近上下文压缩时。
+- **回看动作（只读核验 + 对账）**：
+  1. 重读本文件 §0–§2（分阶段状态）与末尾「进展流水」，确认当前假设不与已 `verified` 结论冲突；
+  2. 读 `runtime/route_c_progress.json` 的 `obligations`（别重复做已 `closed` 的义务）、`residual_unknowns` 与 `key_mappings`；
+  3. 用 Grep 查 `docs/function_links_registry.md` 与 `runtime/lua_bindings.csv` / `runtime/exact_bindings.json`，确认目标函数是否已有 RVA/签名/dump；
+  4. 对账「对话里刚做成但没写进台账的事」与「`runtime/` 下新写但未提炼进仓库的脚本」——发现即补登，形成闭环。
+
+### C. 路线 C 核心方法论速查（压缩后必读，防重犯本次踩过的坑）
+1. **先拆官方实物，再猜中间产物**：此前用 `ModelImportExe modelType=0` 的 `.mesh`/`.importer` 塞进 `assetType=2` 包导致 `submesh=0`。正确方法是用已知 ZipCrypto 密码（`M1N1w;,UGC_aSS5t`）离线解开本机官方 Mod `.uasset`，直接观察根目录结构——真相是**原始 `body.obj` + `body.png`（+ `desc.json`）**，OBJ 场景模型通道根本不走 `.mesh`。
+2. **SetModel 返回 true ≠ 加载出真实网格**：
+   - `GetComponent("Model")` 返回的是 Lua 代理表（不含 `GetSubmeshNum` 等方法）；真实组件表用 `local _, cmp = debug.getupvalue(mc.SetModel, 1)` 取。
+   - 必须区分四种基线：初始 `skin_259`（`submesh=3, mat=3, custom=false`）/ 不存在 lid（瞬间 0，约 0.8s 回退**默认兜底网格 `submesh=3, mat=3`**）/ 格式错误包（`submesh=0, mat=0`）/ 真实 OBJ 成功（稳定 `submesh=1, mat=1` 且多轮不回落）。因此判据必须有**多轮轮询稳定 + 防默认兜底网格护栏 + 负对照**。
+   - 宿主恢复必须**逆序**：`SetCustomModel(true)` + `SetModel(origModel)` → 延时 ~1.2s → `SetCustomModel(origCustom)`；反序会卡在 `submesh=1`。
+3. **包格式三铁律**：
+   - `GetModelZipFileResType` 必须传**完整 OS 绝对路径**（正斜杠）；传 stdio 相对路径（`data/w...`）无论 `iszip` 为何恒返回 `-1`（卡在打开 zip 阶段）。
+   - `mrm:EncryptFile` 共用 `temp/` 暂存目录，**多任务必须串行**；它返回 `(true, outPath)` 并自动注入 `desc.json`、加密、清理 `temp/`。
+   - 本地清理用 `curMap:RemoveResourceInfo({lid}, false)` + `curMap:Save()`（首参是 id 数组 table；会自动删磁盘 `.uasset`），只删 `serverId` 为空的本地资源。
+4. **Lua/桥通信防坑清单**：
+   - 编码用 `pcall(function() return JSON:encode(v) end)`（**冒号调用**），**禁止把 userdata（Vector3/Model）塞进 table 编码**；Lua 5.1 无 `table.pack`（用 `{n=select('#',...), ...}`）；禁止裸表达式语句 `a and b()`。
+   - `PrepareImportTask` 从 `UGCClassList.UGCMapResourceImport.instance()` 取（`_G.UGCMapResourceImport` 是布尔开关）；调用它会重建 `temp/`，所以暂存 zip 要在它之后写。
+   - 反汇编离线做（系统 Python 有 capstone，仓库 `.venv` 有 win32api；从 `runtime/` 跑仓库模块要带 `PYTHONPATH=.`）；严禁在游戏进程内 FFI 调 `luaL_newstate`。
+   - **含 Markdown 反引号的文本绝不放进 bash 双引号 `python -c "..."`**（bash 会执行反引号命令替换污染文件），一律先写 `.py` 脚本文件再运行。
+5. **临时摆拍 vs 几何判据**：`GO:CreateEditEmptyActor()` 创建的空壳对象（`ObjType.Empty`）即使挂载成功也不在画面渲染，但其 `smc:GetSubmeshNum()` 指标可靠；需要视觉截图时应走真实角色第三人称视角并先关闭遮挡菜单面板。用完的测试对象必须 `go:Destroy()` 销毁。
+
+### D. 上下文压缩后的标准恢复步骤（给未来的自己）
+1. 读本文件（§0–§2 状态表 + §C 方法论 + 最后 3 条进展流水）与 `runtime/route_c_progress.json`（`current_focus`、`obligations`、`key_mappings`）。
+2. 查 `docs/function_links_registry.md` 最近新增的节（当前最新到 §6.4）获取函数签名与参数约定。
+3. 跑一次只读健康检查（用 `native_bridge.status()` 看 `lua_tid==hwnd_tid`、`ui_timeouts`，用 `route_c_local` 的 `cmp` 读取法确认宿主模型当前是什么，别假设还是 `skin_259`）。
+4. 只从未 `closed` 的 obligation / open 的 `residual_unknowns` 继续，**绝不重做已 `verified` 的阶段**。

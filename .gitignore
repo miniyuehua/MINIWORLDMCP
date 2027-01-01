@@ -9,6 +9,9 @@ runtime/*
 !runtime/lua_bindings.csv
 !runtime/lua_bindings.json
 !runtime/lua_bindings.md
+!runtime/exact_bindings.json
+!runtime/lua_opmap_full.json
+!runtime/route_c_progress.json
 dist/
 build/
 *.egg-info/

@@ -427,12 +427,14 @@ def api(path: str = "_G", prefix: str = "", depth: int = 1, limit: int = 200, ti
 
 
 def lua(code: str, timeout_ms: int = 5000, session: str | None = None,
-        detail: str | None = None) -> dict[str, Any]:
+        detail: str | None = None, http_timeout: float | None = None) -> dict[str, Any]:
     """Evaluate Lua in the game's own LuaJIT state; returns {"ok":..., "count":..., "results":[...]}.
 
     session: optional named environment (isolated table with __index=_G, kept in the Lua registry).
     detail: "full" adds elapsed_ms/timeout_ms/hook/lua_mem_kb (+session, error_line) to the response;
             compact (default) adds elapsed_ms only.
+    http_timeout: optional explicit HTTP socket timeout (seconds). Default keeps legacy behavior.
+            Pass a tight value (e.g. 2.5 for timeout_ms=800) for fast UI-thread stall probes.
     """
     if not isinstance(code, str) or not code.strip():
         return {"ok": False, "stage": "request", "error": "code 不能为空"}
@@ -441,8 +443,9 @@ def lua(code: str, timeout_ms: int = 5000, session: str | None = None,
         body["session"] = session
     if detail:
         body["detail"] = str(detail)
+    ht = float(http_timeout) if http_timeout is not None else max(3.0, timeout_ms / 1000.0 + 3.0)
     try:
-        res = _http("POST", "/lua", body, timeout=max(3.0, timeout_ms / 1000.0 + 3.0))
+        res = _http("POST", "/lua", body, timeout=ht)
     except NativeBridgeError as e:
         return {"ok": False, "stage": "transport", "error": str(e), "code": e.code}
     res["via"] = "native_bridge"

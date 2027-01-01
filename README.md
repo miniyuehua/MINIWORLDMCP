@@ -6,6 +6,8 @@
 
 > **已彻底移除 UGC3.0 下的死路代码**：真机沙盒脚本环境无文件 IO（`io.open`、`loadstring` 等被掏空），旧「文件桥 + 脚本粘贴/配方注入」永远无法上线。本项目已删除 `bridge.py`、`script_bootstrap.py`、`resources/bridge.lua`、`script_bootstrap.default.json` 及 6 个纯文件桥工具（`mw_bridge_status`、`mw_bridge_get_script`、`mw_editor_live_view`、`mw_script_recipe`、`mw_script_auto_install`、`mw_script_inject_official`）。玩法工具**只走原生桥**，离线统一返回结构化 `NATIVE_BRIDGE_UNAVAILABLE`（含提权助手启动指引），绝不引导用户粘贴脚本，也不再回退文件桥。
 
+> **逆向与函数联系维护纪律**：所有反汇编/代理追踪得到的函数调用关系、绑定 RVA、参数签名与文件格式约定，必须登记在 [`docs/function_links_registry.md`](docs/function_links_registry.md)（函数联系总登记表）。任何模块的进一步逆向或 API 封装前，先查该表与 `runtime/lua_bindings.csv`（2007 对自动绑定表），严禁重复反汇编已有成果。
+
 核心能力：
 
 - **原生桥 v2.7.2 + stdlib 1.4.1（不依赖 7800）**：
