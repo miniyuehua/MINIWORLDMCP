@@ -22,7 +22,7 @@ from mcp.server.fastmcp import FastMCP, Image
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from . import fgui_client, input_helper, launcher, native_bridge, native_ops, official_bridge, official_mcp, winops
+from . import asset_registry, fgui_client, input_helper, launcher, native_bridge, native_ops, official_bridge, official_mcp, quick_ops, session_cache, winops
 from .config import RUNTIME_DIR, get_config, update_config
 from .importer import load_profile, run_full_import, save_profile
 from .native_ops import NativeBridgeAdapter
@@ -63,6 +63,9 @@ mcp = FastMCP(
         "7800 仅作编辑器数据模型补充（大厅不可达）。旧文件桥已移除（UGC3.0 沙盒无文件 IO，不可用）。"
         "【结果契约】structuredContent 为权威结构化结果；业务失败 isError=false 且 error.code 说明原因；TIMEOUT 表示 outcome=unknown，非幂等操作重试前先查状态。"
         "【模型导入】mw_model_prepare_package 离线打包 -> mw_model_import_auto（FGUI 语义点击优先 + 原生 set_model 验证）-> mw_model_set / mw_model_attach 挂载验证。"
+        "【智能体急速调用】同一模型优先 mw_model_quick（内容哈希资产登记表命中即直挂，跳过 UI 导入）；"
+        "地形+模型+传送一次提交用 mw_scene_commit(confirm=true)（会话缓存 World 句柄，免重复扫堆）；"
+        "mw_asset_registry 查已导入 ID，mw_native_slot_policy 附会话缓存状态。"
     ),
 )
 
@@ -106,8 +109,30 @@ def _audit(tool_name: str, ok: bool, is_error: bool, elapsed_ms: float, extra: d
         pass  # 审计日志失败绝不阻塞业务
 
 
+_NEXT_HINTS: dict[str, list[str]] = {
+    "mw_native_block_write": [
+        "重复写入可直接复用结果中的 obj，无需再调 mw_native_objects 扫堆；坐标回读用 mw_block_get",
+        "多模型+地形一次提交可用 mw_scene_commit（会话级句柄缓存命中）",
+    ],
+    "mw_model_import_auto": [
+        "同一源文件再次使用请调用 mw_model_quick，命中内容哈希登记表可跳过 UI 导入",
+    ],
+    "mw_native_objects": [
+        "把 instances[0].addr 作为 obj 传给 mw_native_block_write；会话内已缓存该句柄",
+    ],
+    "mw_open_map": [
+        "开图后可用 mw_scene_commit 一次提交方块与模型，World 句柄由会话缓存自动解析",
+    ],
+}
+
+
 def _respond(tool_name: str, data: dict[str, Any], is_error: bool = False, images: list[ImageContent] | None = None,
              started: float | None = None, audit_detail: dict[str, Any] | None = None) -> CallToolResult:
+    if not is_error and data.get("ok", data.get("success", True)) and "next" not in data:
+        hints = _NEXT_HINTS.get(tool_name)
+        if hints:
+            data = dict(data)
+            data["next"] = hints
     elapsed = (time.monotonic() - started) * 1000.0 if started is not None else 0.0
     if audit_detail is None and isinstance(data.get("error"), dict):
         audit_detail = {"error_code": data["error"].get("code")}
@@ -462,6 +487,38 @@ def mw_model_import_auto(
     return _safe_call("mw_model_import_auto", run_full_import, input_path, package_format=package_format, target_height=target_height,
                       flip_z=flip_z, mode=mode, ui_steps=ui_steps, apply_after=apply_after, target=target,
                       model_str=model_str or None, asset_id=asset_id or None)
+
+
+@mcp.tool(annotations=RW)
+def mw_model_quick(
+    input_path: str = "", model_str: str = "", asset_id: str = "", target: str = "host_player",
+    apply: bool = True, package_format: str = "auto", target_height: float | None = 2.0,
+    flip_z: bool = False,
+) -> Any:
+    """智能体急速模型挂载：一次调用完成「内容哈希查表 → 复用已导入 ID 或完整导入 → 挂载」。
+
+    同一源文件（sha256 + 打包变体）已导入过时直接走 set_model 快路径，跳过打包、FGUI 点击、
+    文件框、固定 sleep 与全盘候选扫描；缓存 ID 失效时自动清除坏记录并降级完整导入。
+    也可直接传 model_str / asset_id 挂载。返回 elapsed_ms、model_str_used 与 next 建议。"""
+    return _safe_call("mw_model_quick", quick_ops.model_quick, input_path, model_str, asset_id,
+                      target, apply, package_format, target_height, flip_z)
+
+
+@mcp.tool(annotations=RO)
+def mw_asset_registry(input_path: str = "", key: str = "", package_format: str = "auto",
+                      target_height: float | None = 2.0, flip_z: bool = False) -> Any:
+    """查询内容哈希资产登记表：已导入源文件的 sha256 → model_str / asset_id 映射。
+
+    不传 input_path/key 时返回全部登记条目；传 input_path 时按内容哈希 + 打包变体精确查找。
+    由 mw_model_import_auto / mw_model_quick 自动维护，用于一次取回可复用模型 ID，避免重复导入。"""
+    def _query() -> dict[str, Any]:
+        if key or input_path:
+            hit = asset_registry.lookup(input_path or None, package_format, target_height, flip_z, key=key or None)
+            return {"ok": True, "hit": hit is not None, "entry": hit}
+        items = asset_registry.entries()
+        return {"ok": True, "count": len(items), "entries": items,
+                "next": ["把 entry.model_str 传给 mw_model_quick(model_str=...) 可直接挂载"]}
+    return _safe_call("mw_asset_registry", _query)
 
 
 @mcp.tool(annotations=RO)
@@ -957,8 +1014,11 @@ def mw_native_slot_policy() -> Any:
     """槽语义知识库 + 启动体检（原生桥 v2.7.6+）：核对 resources/slot_semantics.json 与在线桥准入白名单、
     黑名单 RVA 及 World 主虚表槽数；发现版本漂移/未验证槽开启时返回自愈命令，不盲目直调。"""
     try:
-        from . import slot_policy
-        return _safe_call("mw_native_slot_policy", slot_policy.check)
+        def _with_cache() -> dict[str, Any]:
+            res = dict(session_cache.policy_check())
+            res["session_cache"] = session_cache.status()
+            return res
+        return _safe_call("mw_native_slot_policy", _with_cache)
     except Exception as e:
         return _respond("mw_native_slot_policy", {"ok": False, "success": False, "error": str(e)})
 
@@ -978,6 +1038,23 @@ def mw_native_block_write(obj: str, items: list[Any], name: str = "World", slot:
                                                   "error": _err("CONFIRM_REQUIRED", "批量原生写块需 confirm=true")})
     return _safe_call("mw_native_block_write", native_bridge.block_write,
                       obj, name, slot, items, src)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def mw_scene_commit(
+    blocks: list[Any] | None = None, box: dict[str, int] | None = None,
+    blockid: int | str = 605, models: list[dict[str, Any]] | None = None,
+    teleport: dict[str, Any] | None = None, obj: str = "", name: str = "World",
+    slot: int = 85, src: int = 3, confirm: bool = False,
+) -> Any:
+    """声明式一次提交场景：批量原生写块 + 模型挂载（走内容哈希快路径）+ 可选玩家传送。
+
+    obj 留空时自动使用会话级缓存的 World 实例句柄（游戏重启自动失效，UUID 漂移时自动重扫一次），
+    避免每次建图重复 4GB 堆扫。blocks 为 [{x,y,z,blockid,state}] / [x,y,z,blockid,state]，
+    box 为 {x0,x1,y0,y1,z0,z1,blockid?,state?}；models 为 [{input_path|model_str|asset_id,target?}]。
+    写操作不可逆，需 confirm=true；单次写块上限 20000，超出自动分片。"""
+    return _safe_call("mw_scene_commit", quick_ops.scene_commit,
+                      blocks, box, blockid, models, teleport, obj, name, slot, src, confirm)
 
 
 @mcp.tool(annotations=RW)

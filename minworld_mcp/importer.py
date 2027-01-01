@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import fgui_client, winops
+from . import asset_registry, fgui_client, winops
 from .native_ops import NativeBridgeAdapter
 from .config import PROFILE_PATH, RUNTIME_DIR, RUNTIME_PROFILE_PATH, get_config
 from .model_tools import (
@@ -119,7 +119,40 @@ def run_full_import(
       2. DPI 感知（Per-Monitor V2）Win32 客户区物理像素点击（仅 profile 已标定或显式传入坐标步骤时兜底）
       3. 原生文件对话框 WM_SETTEXT + BM_CLICK 自动填路径
     """
+    started = time.monotonic()
     result: dict[str, Any] = {"ok": False, "stages": {}}
+
+    # 内容哈希快路径：同一源文件 + 打包变体已导入，跳过打包 / FGUI / 文件框 / 固定等待 / 全盘扫描
+    if input_path and not (model_str or asset_id):
+        try:
+            hit = asset_registry.lookup(input_path, package_format, target_height, flip_z)
+        except Exception:
+            hit = None
+        if hit and (hit.get("model_str") or hit.get("asset_id")):
+            res = run_full_import(
+                input_path="", package_format=package_format, target_height=target_height,
+                flip_z=flip_z, mode=mode, ui_steps=ui_steps, apply_after=apply_after,
+                target=target, model_str=hit.get("model_str", ""), asset_id=hit.get("asset_id", ""),
+            )
+            res["registry_hit"] = True
+            res["registry_key"] = hit["key"]
+            res["registry_confidence"] = hit.get("confidence")
+            res["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
+            return res
+
+    def _remember(r: dict[str, Any], import_file: str = "") -> dict[str, Any]:
+        r["elapsed_ms"] = round((time.monotonic() - started) * 1000, 1)
+        if r.get("ok") and input_path:
+            try:
+                rec = asset_registry.record_import_result(
+                    input_path, r, package_format=package_format,
+                    target_height=target_height, flip_z=flip_z, import_file=import_file,
+                )
+                if rec:
+                    r["registry_key"] = rec["key"]
+            except Exception:
+                pass
+        return r
 
     if model_str or asset_id:
         mstrs = [model_str] if model_str else []
@@ -137,7 +170,7 @@ def run_full_import(
         else:
             result["ok"] = True
             result["model_str_candidates"] = mstrs
-        return result
+        return _remember(result)
 
     pkg = prepare_model_package(input_path, target_height=target_height, flip_z=flip_z, package_format=package_format)
     result["stages"]["package"] = pkg
@@ -175,7 +208,7 @@ def run_full_import(
                     if all(item.get("ok") for item in log):
                         steps_before = safe_steps
                         # 直接进入后续文件对话框流程（跳过重复前置点击）
-                        return _finish_ui_import_steps(br, hwnd, import_file, result, steps_before, use_profile_after, use_copy_steps, profile, steps_already_run=True, apply_target=target)
+                        return _remember(_finish_ui_import_steps(br, hwnd, import_file, result, steps_before, use_profile_after, use_copy_steps, profile, steps_already_run=True, apply_target=target), import_file)
             except Exception as e:
                 result["stages"]["ui_semantic_probe_error"] = str(e)
 
@@ -192,7 +225,7 @@ def run_full_import(
         })
         return result
 
-    return _finish_ui_import_steps(br, hwnd, import_file, result, steps_before, use_profile_after, use_copy_steps, profile, steps_already_run=False, apply_target=target)
+    return _remember(_finish_ui_import_steps(br, hwnd, import_file, result, steps_before, use_profile_after, use_copy_steps, profile, steps_already_run=False, apply_target=target), import_file)
 
 
 def _finish_ui_import_steps(

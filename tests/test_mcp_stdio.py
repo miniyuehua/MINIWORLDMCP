@@ -20,8 +20,9 @@ EXPECTED_TOOLS = {
     "mw_game_launch", "mw_game_state", "mw_game_status", "mw_get_config", "mw_input_helper",
     "mw_item_add_part", "mw_item_del_part", "mw_job_status", "mw_local_maps",
     "mw_lua_exec", "mw_lua_run", "mw_mcp_audit_log", "mw_model_attach", "mw_model_discover_candidates",
-    "mw_model_import_auto", "mw_model_play_anim", "mw_model_prepare_package", "mw_model_recover",
-    "mw_model_remove_part", "mw_model_set", "mw_native_api", "mw_native_batch", "mw_native_capabilities",
+    "mw_model_import_auto", "mw_model_play_anim", "mw_model_prepare_package", "mw_model_quick", "mw_model_recover",
+    "mw_model_remove_part", "mw_model_set", "mw_asset_registry", "mw_scene_commit",
+    "mw_native_api", "mw_native_batch", "mw_native_capabilities",
     "mw_native_config", "mw_native_clear_logs", "mw_native_inject", "mw_native_log_event", "mw_native_logs", "mw_native_lua",
     "mw_native_block_write", "mw_native_slot_policy", "mw_native_callv", "mw_native_callv_slot", "mw_native_modules", "mw_native_objects", "mw_native_probe", "mw_native_rtti", "mw_native_session", "mw_native_status", "mw_native_stream", "mw_native_wait",
     "mw_native_watch", "mw_notify", "mw_official_mcp_call", "mw_official_mcp_status", "mw_official_tool",
@@ -54,7 +55,7 @@ async def _run_client_test(tmp_dir: Path):
 
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
-            assert len(names) == 83
+            assert len(names) == 86
             assert names == EXPECTED_TOOLS, f"tool set mismatch: extra={names - EXPECTED_TOOLS}, missing={EXPECTED_TOOLS - names}"
             assert not (names & REMOVED_FILE_BRIDGE_TOOLS)
             # 校验所有工具都声明了 MCP 行为注解

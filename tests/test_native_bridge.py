@@ -361,9 +361,12 @@ def fake_bridge(tmp_path, monkeypatch):
     nb._STATE_OK_CACHE["cfg"] = None
     nb.reset_auto_state()
     native_ops.reset_stdlib_cache()
+    from minworld_mcp import session_cache
+    session_cache.invalidate()
     yield srv
     nb._STATE_OK_CACHE["cfg"] = None
     nb.reset_auto_state()
+    session_cache.invalidate()
     srv.shutdown()
     srv.server_close()
 

@@ -409,3 +409,23 @@ RTTI 层（§3.11）解决了「类 → vtable RVA」；对象层解决「这个
   两值跨进程实例稳定（疑似地图常量），slot15 是确定性纯函数——直调约定完全可信；
 - 方块写入路径排查：SetBlockTickCommand / TLFrameEventSetBlock / BlockBaseTable /
   ScriptBridgeBlock 编辑态全部 0 存活（命令类为瞬态对象），批量写直调的目标类待下一轮定位。
+
+## 3.14 智能体急速调用（Python/MCP 层，v2.7.6 之后，不改 DLL）
+
+底层原生写块已到 3.9µs/格，剩余瓶颈是**智能体每完成一个建图任务所需的工具调用轮次**。本轮在纯 Python/MCP 层落地三件事：
+
+- **内容哈希资产登记表**（`minworld_mcp/asset_registry.py`，`runtime/asset_registry.json`）：
+  key = `sha256(源文件)` + 打包变体（`format|target_height|flip_z`），值 = 已导入的 `model_str`/`asset_id`。
+  `run_full_import` 命中即走既有 `set_model` 快路径，跳过打包、FGUI 点击、文件框、`sleep(1.5)+sleep(5.0)`、全盘 `rglob` 与候选试探。
+  `mw_model_quick` 在缓存 ID 挂载失败时自动 `forget` 坏记录并降级完整导入（自愈）。
+- **一次调用闭环**：`mw_model_quick`（查表→导入/复用→挂载，返回 `elapsed_ms` 与 `next`）、
+  `mw_scene_commit(confirm=true)`（声明式提交方块数组/box + 模型挂载 + 可选传送；自动分片 ≤20000；
+  `not_instance` 时自动刷新 World 句柄重试一次）、`mw_asset_registry`（查已导入 ID）。
+- **会话级句柄缓存与返回自带下一步**（`minworld_mcp/session_cache.py`）：
+  按 `pid|lua_state|version` 缓存 World 实例地址与 `slot_policy` 体检结果，游戏重启自动失效；
+  `_respond` 对 `mw_native_block_write` / `mw_model_import_auto` / `mw_native_objects` / `mw_open_map`
+  注入 `next` 提示，减少试探性调用。缓存命中数随 `mw_native_slot_policy` 返回。
+
+**真机验证（pid 31484，地图 31024076992189）**：World 首次扫描 2094ms，第二次缓存命中；
+`mw_scene_commit` 5 格写块总耗时 9ms（104µs 引擎侧），逐格 `GetBlockID` 回读全 605；
+MCP 工具 confirm 守卫与坏句柄刷新路径通过，106 个测试全过，工具总数 86。
