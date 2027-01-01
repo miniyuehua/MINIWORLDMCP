@@ -108,11 +108,13 @@ TOOL_META = {
     # 11. D1 蒸馏学生 plan 提案者
     "mw_plan_student": ("蒸馏学生提案者（D1+D2 级联）", "【plan 提案者+级联路由】纯 numpy 小网络（约 34 万参数，训练侧 torch/CUDA tools/train_plan_proposer.py，服务侧零 torch）：mode=propose 结构化任务描述符（封闭词表 8 任务类型 + params 数值槽，零自然语言）→ op 骨架 → 确定性组合引擎填槽 → validate+dry_run + router 建议（LinUCB 级联：student_first=信任草案/teacher_direct=先云端修订）；mode=feedback 两阶段回流——①决策：accepted + teacher_plan（agr=plan 哈希精确比对，一致=多余调用 reward-1，不同=有用 +（1-τ)/τ）②验证：执行回读后 verified 二次调用（student_first verified=True→+1/False→-1，真值来自 verify_blocks）；奖励实时喂 cascade LinUCB（探索红利仅 teacher_direct，arXiv:2612.45373）；mode=exemplars（教师 few-shot 范例：replay 真值+缓存骨架）/stats/info。提案绝不执行——确认后交 mw_plan(execute, confirm=True)", False,
                         'mw_plan_student(task_type="wall", params={"origin": [3, 7, 3], "axis": "x", "length": 4, "height": 2, "thickness": 1, "blockid": 410})'),
+    "mw_session_bootstrap": ("一键会话恢复（崩溃恢复链）", "【崩溃/重启后单命令恢复】拉起游戏(MicroMiniNew)→注入原生桥→API 登录（无 UI 点击，按钮就绪即 Lua API 点击，限 2 次）→API 进图编辑态。硬超时 150/60/60s，五类结构化错误返回决策层（LAUNCH_TIMEOUT/BRIDGE_NOT_READY/LOGIN_TIMEOUT/MAP_ENTER_TIMEOUT/UI_THREAD_BLOCKED），phases 带各阶段耗时。幂等：已在目标地图编辑态时 already_in_map 跳过。需 confirm=true；前置=注入助手已运行（runtime/tools/start_native_bridge_admin.bat，一次 UAC 人工确认）", True,
+                        'mw_session_bootstrap(world_id=31024076992189, confirm=True)'),
 }
 
 # 分层标签：T0 观测 / T1 主链 / T2 应急 UI / T3 深层原生 / T3-offline 离线重算
 TOOL_TIERS = {
-    "mw_brief": "T0", "mw_ping": "T0", "mw_game_status": "T0", "mw_game_state": "T0",
+    "mw_brief": "T0", "mw_ping": "T0", "mw_game_status": "T0", "mw_game_state": "T0", "mw_session_bootstrap": "T0",
     "mw_native_status": "T0", "mw_native_rtti": "T0", "mw_native_slot_policy": "T0",
     "mw_native_config": "T0", "mw_get_config": "T0", "mw_mcp_audit_log": "T0",
     "mw_local_maps": "T0", "mw_asset_registry": "T0", "mw_ui_screenshot": "T0",
@@ -221,7 +223,7 @@ KEY_FILES = [
     {"path": "docs/capability_index.md", "git": True, "kind": "任务进度与工具索引（人读）",
      "purpose": "本文件：由 tools/build_capability_index.py 生成，勿手改工具表"},
     {"path": "runtime/capability_index.json", "git": True, "kind": "工具与资产索引（机器读）",
-     "purpose": "45 个工具精确签名与元数据（含层级标签）+ 技能索引 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取"},
+     "purpose": "46 个工具精确签名与元数据（含层级标签）+ 技能索引 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取"},
     {"path": "docs/route_c_progress.md", "git": True, "kind": "任务进度主档",
      "purpose": "当前阶段状态、纯 API 标准序列、方法论与近期进展流水"},
     {"path": "runtime/route_c_progress.json", "git": True, "kind": "REA 机器进度台账",

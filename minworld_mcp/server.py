@@ -1034,6 +1034,28 @@ def mw_open_map(worldid: int | None = None, index: int | None = None, name_conta
     return _respond("mw_open_map", out, started=started)
 
 
+@mcp.tool(annotations=DESTRUCTIVE)
+def mw_session_bootstrap(world_id: int = 31024076992189, confirm: bool = False) -> Any:
+    """【一键会话恢复】游戏崩溃/重启/桥失联后的单命令恢复链：拉起游戏(MicroMiniNew) → 注入原生桥 → API 登录（无 UI 点击，
+    检测到登录按钮就绪即经 Lua API 点击，限 2 次防重复）→ API 进图编辑态。全程硬超时（总体 150s / 登录 60s / 进图 60s），
+    每阶段耗时与失败原因以结构化 phases 返回决策层（LAUNCH_TIMEOUT / BRIDGE_NOT_READY / LOGIN_TIMEOUT /
+    MAP_ENTER_TIMEOUT / UI_THREAD_BLOCKED），绝不无限盲等。已在目标地图编辑态时幂等跳过（already_in_map）。
+    会离开当前世界，需 confirm=true。前置依赖：原生注入助手已运行（runtime/tools/start_native_bridge_admin.bat，
+    需一次 UAC——安全中心禁止程序化提权，此步必须人工）。"""
+    started = time.monotonic()
+    if not confirm:
+        return _respond("mw_session_bootstrap", {"ok": False, "success": False,
+                      "error": _err("CONFIRM_REQUIRED", "会话恢复会拉起游戏并进入目标地图（离开当前世界），请确认后传 confirm=true")}, started=started)
+    try:
+        from .session_bootstrap import ensure_logged_in_map
+        out = ensure_logged_in_map(int(world_id))
+    except Exception as e:  # noqa: BLE001
+        return _respond("mw_session_bootstrap", {"ok": False, "success": False,
+                      "error": _err("BOOTSTRAP_FAILED", str(e))}, started=started)
+    out["via"] = "mw_session_bootstrap"
+    return _respond("mw_session_bootstrap", out, started=started)
+
+
 @mcp.tool(annotations=RO)
 def mw_game_state() -> Any:
     """【当前游戏状态快照】读取状态探针的当前采样：lobby(是否在大厅) / edit(是否 UGC 编辑模式) / editing / running /

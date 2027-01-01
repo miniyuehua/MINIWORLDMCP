@@ -181,9 +181,9 @@ def ensure_logged_in_map(
     world_id: int = 31024076992189,
     *,
     launch_if_missing: bool = True,
-    overall_timeout_s: float = 240.0,
-    login_timeout_s: float = 90.0,
-    map_timeout_s: float = 90.0,
+    overall_timeout_s: float = 150.0,
+    login_timeout_s: float = 60.0,
+    map_timeout_s: float = 60.0,
     do_login: bool = True,
     verbose: bool = True,
 ) -> dict[str, Any]:

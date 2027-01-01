@@ -273,7 +273,7 @@
 |---|---|---|---|
 | 真机基准：`nb.health`×50 / `nb.block_write(1000 items)` / `nb.block_write(1 item)`×100 / LuaJIT 1M table 循环 | 往返 11.2ms；批量 1000 块 31.2ms（31µs/格，桥内 21.6ms）；单发 10.4ms/块；Lua 22ns/op → 路由决定变量=往返次数 | ✅ 实测（EV-ROUTING-BENCH） | docs/skills/README.md#路由表 |
 | `brief._routing` ← `runtime/logs/audit.jsonl` 尾部 200 条 | 分布统计 + 塌缩信号（同工具 run>15、lua_exec≥10 无 batch/session）；真机当场抓到 24 次 lua_exec 无 batch 退化信号 | ✅ 实测 | tests/test_deep_and_brief.py routing 4 用例 |
-| `World.setBlockEx(World, x,y,z,id)` 显式 self | 返回 nil 且未写入（回读 4095 空）——Lua 侧参数语义未确认，禁止继续盲猜 | ⚠️ open → RU-LUA-SETBLOCK-EX | 真机试探记录 |
+| `World.setBlockEx`（tolua 类方法，World 表成员） | **真实签名（debug hook 捕获）**：`(world_userdata, blockid, x, y, z, face)`；global `setBlockEx`/`getWorld` 均不存在（nil），只有 `World` 类表成员 `World.setBlockEx` 为 function；旧试探失败根因=①把 World 类表当实例传 ②参数序错。**待解：Lua 侧 world_userdata 获取方式**（BindWorldPtr 盲调崩溃 #3 后冻结，候选=从 UGC Block 服务内省/Block.lua 逆向取实例持有方式，禁止盲调） | 🔍 部分解决 → RU-LUA-SETBLOCK-EX（剩实例获取） | 真机捕获 docs/blockop_re.md §9.2 + 崩溃 #3 2027-01-02 |
 
 ### 6.10 2027-01-01 学习型路由核心 route_learner（EV-ROUTE-LEARNER）
 
@@ -290,7 +290,7 @@
 |---|---|---|---|
 | `server.mw_plan` → `plans.validate_ops/dry_run/execute` | 封闭词表 6 op（block_fill/block_write/verify_blocks/model_import/lua/scene_commit）；dry_run=展开+相邻写块合并（≤20000/批）+route_learner 选后端+成本估算（RTT 11.2ms）；execute 幂等重放（plan_id=sha256[0:16]，失败即停断点续跑） | ✅ verified | tests/test_plan_ir.py 10 用例；真机 dry_run est_ms=100.9 vs execute 1141.9ms（含 4 次读） |
 | `plans._exec_block_write` ok 判定 | 必须看 done/failed 计数：真机 slot85 写远端坐标 done=1,failed=1 时传输层仍 ok=True——verify_blocks 回读 4/4 失配（blockid=4095 空/无效）首次抓出该盲区 | ✅ 修复+实机确认 | 已加载区块 (3,7,3)：done=4,failed=0，回读 4/4 匹配，清理验证 0 失配 |
-| 残留 RU-SLOT85-UNLOADED-CHUNK | 未加载区块的 slot85 写语义（done/failed 含义与 4095 回读）待确认；MoE 基准(10000,20,10000) 的清理"验证"当时未严格回读 | ⚠️ open | 本节真机记录 |
+| slot85 写未加载区块（World 实例 0xe5bff760，slot85 原语） | 未加载区块：逐格 slot85 返回 0/false（last_ret=0x0），桥报 `done=尝试数, failed=失败数`（done 命名误导：done=2 AND failed=2 可同时出现），传输层 ok=True——**写入静默丢弃：不排队、不物化**（写后传送加载区块回读仍 0/4095）；已加载区块：done=N,failed=0，回读精确匹配。读侧：未加载区块 GetBlockID 返回 4095。**实践规则**：slot85 批量写前必须确认区块已加载（玩家邻近或 AlwaysLoaded）；ok=True 不代表写入成功，必须看 failed 计数；远端坐标写入后必须传送加载后回读验收 | ✅ 实机闭环（RU-SLOT85-UNLOADED-CHUNK 已解决） | 真机实验 2027-01-02：写(1000,20,1000..1001)→failed=2/回读4095→传送加载→回读仍0（丢弃）→加载后重写 done=2,failed=0/回读605→清理回读0 |
 | D0 数据集 | tools/gen_plan_dataset.py：5 模板×60=300 样本（279 train/21 val），零自然语言（结构化任务描述符→封闭 op 词表）；avg 4.01 ops/plan | ✅ verified | runtime/training/plans_dataset.jsonl + vocab.json |
 | 蒸馏三铁律 | ①API 事实进注册表不进权重②数值由代码填槽不进网络③特异性靠封闭词表强制——学生只学组合 | ✅ 定案 | docs/skills/README.md Plan 引擎节 |
 

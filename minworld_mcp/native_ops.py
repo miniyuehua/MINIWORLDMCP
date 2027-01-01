@@ -165,11 +165,24 @@ def dispatch(op: str, params: dict[str, Any] | None = None, timeout_ms: int = 50
         f'if type(__MW) ~= "table" or __MW.version ~= {_lua_str(ver)} then return "{MISSING_MARK}" end\n'
         f'return __MW.dispatch({_lua_str(op)}, {lit})'
     )
+    nowindow_healed = False
     for _ in range(2):
         res = native_bridge.lua(code, timeout_ms=timeout_ms, session=SESSION)
         stage = res.get("stage")
         if stage in ("transport", "state"):
             raise NativeBridgeUnavailable(str(res.get("error") or f"native op {op} unavailable ({stage})"))
+        if stage == "nowindow" and not nowindow_healed:
+            # 2027-01-02 根因：窗口最小化时 GetWindowRect 面积 <200x200，桥的窗口枚举
+            # 拒绝之 → UI 线程编组无窗口可用，所有 player 等 op 报 nowindow。
+            # 自愈：还原窗口后重试一次（只试一次，绝不无限重试拖死决策层）。
+            nowindow_healed = True
+            try:
+                from . import launcher
+                launcher.restore_game_window()
+                time.sleep(0.6)
+                continue
+            except Exception:
+                pass
         results = res.get("results") or []
         if res.get("ok") and results and results[0] == MISSING_MARK:
             ensure_stdlib(force=True)
