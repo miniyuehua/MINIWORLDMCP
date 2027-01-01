@@ -188,6 +188,12 @@ def is_uac_prompt_visible() -> bool:
     return bool(found)
 
 
+def _game_cfg() -> dict[str, Any]:
+    """Lazy config import (avoids circular import at module load)."""
+    from .config import get_config
+    return get_config()
+
+
 def game_status() -> dict[str, Any]:
     procs = snapshot_game_processes()
     hwnd = find_game_window_safe()
@@ -223,7 +229,7 @@ def game_status() -> dict[str, Any]:
         "lua_bridge": br,
         "executables": exes,
         "screen_px_size": [winops.user32.GetSystemMetrics(0), winops.user32.GetSystemMetrics(1)],
-        "config": {"game_install_dir": _gc().get("game_install_dir"), "window_title": _gc().get("window_title")},
+        "config": {"game_install_dir": _game_cfg().get("game_install_dir"), "window_title": _game_cfg().get("window_title")},
     }
 
 

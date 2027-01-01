@@ -3,7 +3,7 @@
   "project": "MINIWORLDMCP Route C (offline model import -> local .uasset -> local registration -> local mesh load, zero UI / zero cloud upload)",
   "rea_reference": "https://github.com/morluto/rea (evidence_format:2 concepts, residual unknowns, reconstruction obligation ledgers, guided workflow check-first)",
   "created_at": "2027-01-01 19:16:06",
-  "updated_at": "2027-01-01 22:25:25",
+  "updated_at": "2027-01-01 23:23:34",
   "current_focus": "Architecture converged to 37 pure-API MCP tools + 2 gated emergency FGUI fallback tools (39 total) (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
   "subject_identities": {
     "libSandboxGame.dll": {
@@ -216,6 +216,22 @@
         "D:/Project/MIINIWORLD/MINIWORLDMCP/minworld_mcp/resources/resource_import.default.json"
       ],
       "recorded_at": "2027-01-01 22:25:25"
+    },
+    {
+      "evidence_id": "EV-TIER-ARCH-42",
+      "kind": "runtime_observed",
+      "claim": "T2/T3 门控统一 confirm+reason（拒绝先于桥流量）；mw_brief 真机聚合成功（bridge v2.7.7 online / route_c evidence=18 / skills=6）；launcher _gc NameError 修复后 game.pid=25952, lua_bridge_online=true",
+      "verifier": "pytest 112 passed, 1 skipped; 真机只读验证",
+      "paths": [
+        "minworld_mcp/deep_ops.py",
+        "minworld_mcp/brief.py",
+        "minworld_mcp/launcher.py",
+        "tests/test_deep_and_brief.py",
+        "docs/skills/",
+        "docs/function_links_registry.md#6.7"
+      ],
+      "status": "pass",
+      "recorded_at": "2027-01-01 23:23:34"
     }
   ],
   "obligations": [
@@ -394,7 +410,7 @@
     ],
     "host_model_restore_reverse_order": "cmp:SetCustomModel(true); cmp:SetModel(origModel); sleep(1.2); cmp:SetCustomModel(origCustom)",
     "methodology_and_compaction_recovery_protocol": "docs/route_c_progress.md 末尾「方法论与上下文压缩恢复/定期回看协议」（含 A 突破/工具落盘规则、B 定期回看节奏、C 路线 C 方法论速查、D 压缩恢复步骤）",
-    "mcp_tool_count": 39,
+    "mcp_tool_count": "42（37 纯 API + 2 应急 UI + mw_brief + 2 T3 门控）",
     "mcp_tool_surface_policy": "pure_api_only_37_tools_no_7800_no_fgui_no_unverified_slot",
     "mcp_tool_renames_current": {
       "mw_model_import_local_api": "mw_model_import",
@@ -427,7 +443,11 @@
       ],
       "kill_switch_env": "MW_UI_FALLBACK=0",
       "selector_priority": "语义(text/name/cls/path)优先；盲坐标仅步骤内显式 fallback"
-    }
+    },
+    "tier_model": "T0 观测 / T1 主链 API / T2 应急 UI(MW_UI_FALLBACK) / T3 深层原生(MW_DEEP_NATIVE) / T3-offline 离线重算",
+    "evidence_first_rule": "决策/升级前必调 mw_brief；升级 reason 必须引用证据字段；逐级 T0→T1→T2→T3 禁止跨层盲调",
+    "skills_index": "docs/skills/index.json（mw_brief.skills 节直接读取）",
+    "deep_gate_codes": "DEEP_NATIVE_DISABLED / DEEP_NATIVE_NOT_CONFIRMED / REASON_REQUIRED；slot 形式优先于 func 形式"
   },
   "reusable_assets_and_mappings_index": [
     {
@@ -596,6 +616,11 @@
       "time": "2027-01-01 22:25:25",
       "title": "FGUI 适应性保留为门控应急备选通道（API 失效/超时兜底）",
       "summary": "按用户指令把此前删除的 FGUI 自动化能力升级并保留：新模块 minworld_mcp/ui_fallback.py （语义 FGUI 选择器优先 + fill_file_dialog 步骤 + Win32 显式 fallback + Set-of-Mark 截图标注），新增 MCP 工具 mw_ui_tree_probe（只读诊断）与 mw_ui_fallback（写操作，强制 confirm=True + 非空 reason，环境变量 MW_UI_FALLBACK=0 全局停用），以及 adaptive(api_fn, ui_steps, reason, confirm, max_wait_s, bridge) API 先行/超时兜底运行器（API 失败=异常/None/ok=False/超 max_wait_s）。MCP 工具 37→39。验证：pytest 100 passed, 1 skipped；真实游戏只读探测 ui_find text=地图 返回 2 个匹配（含 rect/center/ref/interactive），桥 v2.7.7 lua_tid==hwnd_tid=28548 ui_timeouts=0。"
+    },
+    {
+      "time": "2027-01-01 23:23:34",
+      "title": "类 Skill 分层架构落地（T0 证据包 + T3 深层门控 + 技能库）",
+      "summary": "T0 决策证据包 mw_brief（聚合桥/游戏/台账/资产/审计/技能七节）；T3 深层原生逃生舱 mw_native_callv（slot 形式优先，RTTI 校验）与 mw_native_probe（probe/objects/logs）强制 confirm+reason 门控（MW_DEEP_NATIVE=0 停用）；技能配方库 docs/skills/（README 分层模型+证据先行纪律 + index.json + 6 配方）；MCP 工具 39→42。证据先行纪律：决策/升级前必调 mw_brief，升级 reason 必须引用证据字段。附带修复 launcher.game_status 重构遗留 _gc NameError（mw_game_status 此前静默失败）。"
     }
   ],
   "safety_red_lines": [

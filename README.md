@@ -2,7 +2,7 @@
 
 面向智能体自动建图、模型导入与场景控制的标准 **Model Context Protocol（MCP）** 服务端（支持 `stdio` 与 `streamable-http`），可直接接入 WorkBuddy、Claude Desktop、Cursor 等 MCP 客户端。
 
-当前版本 **0.8.0**，原生桥 **`mw_bridge.dll` v2.7.7**（进程内注入，监听 `127.0.0.1:7801` + 隔离会话助手库 `native_stdlib.lua` 1.4.1），默认暴露 **39 个工具：37 个纯 API / 原生桥高价值工具 + 2 个门控应急 FGUI 备选工具**。
+当前版本 **0.8.0**，原生桥 **`mw_bridge.dll` v2.7.7**（进程内注入，监听 `127.0.0.1:7801` + 隔离会话助手库 `native_stdlib.lua` 1.4.1），默认暴露 **42 个分层工具：37 个纯 API 主链 + 2 个门控应急 FGUI 备选（T2）+ `mw_brief` 决策证据包（T0）+ 2 个 T3 深层原生逃生舱**（分层模型与证据先行纪律见 `docs/skills/README.md`）。
 
 > **架构与能力纪律（2027-01-01 收敛）**：
 > - **单一主通道**：只走 **7801 原生桥**在游戏主 LuaJIT 状态同步执行 Lua 并回读结构化结果，或走带准入护栏的 C++ 原生端点（如槽 85 批量写块）。
@@ -17,7 +17,7 @@
 
 | 你要查什么 | 权威入口（路径固定，优先看这几份） |
 |---|---|
-| **当前任务进度 + 39 个工具索引表 + Python/离线工具签名与路径** | **`docs/capability_index.md`**（由 `python tools/build_capability_index.py` 自动生成；机器可读版 `runtime/capability_index.json`） |
+| **当前任务进度 + 42 个工具索引表 + Python/离线工具签名与路径** | **`docs/capability_index.md`**（由 `python tools/build_capability_index.py` 自动生成；机器可读版 `runtime/capability_index.json`） |
 | **官方未公布的高价值资产**（ZipCrypto 密码与包格式、Lua↔C 绑定、槽 85/128、未公开 API、自定义 LuaJIT FR2 opcode） | **`docs/high_value_knowledge.md`** |
 | **版本更新后快速重算路线、方法论与工具** | **`docs/version_rebase_playbook.md`**（一键工具 `tools/version_rebase.py`） |
 | **全量函数联系、精确栈参数/寄存器/行号与证据** | `docs/function_links_registry.md` |

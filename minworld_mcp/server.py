@@ -19,7 +19,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from . import asset_registry, input_helper, launcher, native_bridge, native_ops, quick_ops, route_c_local, session_cache, ui_fallback, winops
+from . import asset_registry, brief, deep_ops, input_helper, launcher, native_bridge, native_ops, quick_ops, route_c_local, session_cache, ui_fallback, winops
 from .config import RUNTIME_DIR, get_config, update_config
 from .model_tools import candidate_model_strings
 
@@ -38,7 +38,8 @@ LUA_EXEC = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentH
 mcp = FastMCP(
     "MiniWorld MCP",
     instructions=(
-        "迷你世界 UGC 纯 API 自动化 MCP（UGC3.0，37 个高价值工具，已剔除 FGUI/Win32 点击与 7800 重复代理）。"
+        "迷你世界 UGC 纯 API 自动化 MCP（UGC3.0，42 个工具，分层暴露：T0 观测 / T1 主链 API / T2 应急 UI / T3 深层原生）。"
+        "【证据先行】任何决策（尤其层级升级）前先调 mw_brief 取实际证据快照，禁止凭推测跳层；升级必须逐级 T0→T1→T2→T3 并在 reason 中引用证据。技能配方见 docs/skills/（索引 docs/skills/index.json）。"
         "【唯一主通道】注入式原生桥 127.0.0.1:7801（mw_bridge.dll v2.7.7），由提权助手常驻自动注入与重注入；"
         "Lua 同步执行唯一入口 mw_lua_exec(confirm=true，支持 session 持久会话)，批量用 mw_native_batch、持久 REPL 用 mw_native_session。"
         "【模型导入】只用 mw_model_import（路线 C 纯 API：.obj/.glb → body.obj+body.png 加密包 → 本地零上传注册 → 真实几何验证挂载，"
@@ -101,6 +102,15 @@ _NEXT_HINTS: dict[str, list[str]] = {
     ],
     "mw_ui_fallback": [
         "应急完成后尽快回到纯 API 主链；用 mw_native_status 核对 ui_timeouts 是否增长",
+    ],
+    "mw_brief": [
+        "依据 tiers 升级规则逐级决策；T2/T3 门控工具的 reason 必须引用本快照中的实际字段",
+    ],
+    "mw_native_callv": [
+        "调用完成后用 mw_native_probe(kind=logs) 或 mw_game_state 复核副作用；禁止把 T3 当主链复用",
+    ],
+    "mw_native_probe": [
+        "probe 返回的 module_rva 可喂给离线 tools/vtable_disasm.py 交叉验证后再决定是否 callv",
     ],
     "mw_model_import": [
         "同一源文件再次导入会自动命中资产登记表并做几何验证挂载",
@@ -513,6 +523,59 @@ def mw_ui_fallback(steps: list[dict[str, Any]] | None = None, reason: str = "",
     if not res.get("ok") and res.get("error_code") in ui_fallback.GATE_ERROR_CODES:
         return _respond("mw_ui_fallback", res, is_error=True, started=started)
     return _respond("mw_ui_fallback", res, started=started)
+
+
+# ============================================================================
+# 6.8 T0 决策证据包 + T3 深层原生逃生舱（强制门控；让 AI 知道但不轻易使用）
+# ============================================================================
+@mcp.tool(annotations=RO)
+def mw_brief() -> Any:
+    """【T0 决策前必读】一次调用返回全部只读态势证据：桥健康、游戏状态、路线C台账（current_focus/未决义务/证据计数）、资产登记、最近失败审计、可用技能索引与分层升级规则。
+
+    纪律：任何层级升级或方案选择前必须先取本证据；升级 reason 必须引用本快照字段，禁止凭推测跳层。"""
+    started = time.monotonic()
+    data = brief.build_brief()
+    return _respond("mw_brief", data, started=started)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def mw_native_callv(obj: str, name: str = "", func: str = "", slot: int | None = None,
+                    arg1: int = 0, arg2: int = 0, arg3: int = 0, arg4: int = 0, arg5: int = 0,
+                    coord: str = "", timeout: float = 10.0, reason: str = "",
+                    confirm: bool = False) -> Any:
+    """【T3 深层原生·终极逃生舱】直调虚表槽或原生函数。slot 形式优先（活虚表+RTTI 校验解析地址，不手搓地址）；func 形式必须落在游戏模块镜像内。
+
+    强制门控：confirm=True + 非空 reason（必须引用 mw_brief/状态工具的实际证据，说明 T1 API 与 T2 UI 备选为何无法达成）。
+    未经 tools/vtable_disasm.py 离线审定语义的槽位严禁盲调（历史崩溃教训）。MW_DEEP_NATIVE=0 可整体停用本层。
+    日常业务严禁使用本工具——它是排错/逆向验证的最后一层，不是 T1 的替代品。"""
+    started = time.monotonic()
+    gate = deep_ops.check_deep_gate(confirm, reason)
+    if gate:
+        return _respond("mw_native_callv", gate, is_error=True, started=started)
+    res = deep_ops.deep_callv(obj, name=name, func=func, slot=slot, arg1=arg1, arg2=arg2,
+                              arg3=arg3, arg4=arg4, arg5=arg5, coord=coord or "", timeout=timeout)
+    res.update({"via": "deep_native", "reason": reason})
+    return _respond("mw_native_callv", res, started=started)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def mw_native_probe(kind: str = "probe", addr: str = "", read: int = 64, rtti_name: str = "",
+                    read_bytes: int = 64, max_results: int = 20, since: int = 0, limit: int = 100,
+                    level: str = "", event: str = "", reason: str = "",
+                    confirm: bool = False) -> Any:
+    """【T3 深层原生·强制门控】只读深层诊断：kind=probe 任意内存读取（返回 hex/qwords/module_rva）；kind=objects 按 RTTI 类名堆扫存活实例；kind=logs 查询桥内操作日志环。
+
+    强制门控：confirm=True + 非空 reason（引用实际证据）。probe 返回的 module_rva 可喂给离线 vtable_disasm 交叉验证。
+    优先级提醒：T0 的 mw_native_status / mw_game_state / mw_mcp_audit_log 已覆盖大部分诊断，先用它们。"""
+    started = time.monotonic()
+    gate = deep_ops.check_deep_gate(confirm, reason)
+    if gate:
+        return _respond("mw_native_probe", gate, is_error=True, started=started)
+    res = deep_ops.deep_probe(kind, addr=addr, read=read, rtti_name=rtti_name,
+                              read_bytes=read_bytes, max_results=max_results,
+                              since=since, limit=limit, level=level, event=event)
+    res.update({"via": "deep_native", "reason": reason})
+    return _respond("mw_native_probe", res, started=started)
 
 
 # ============================================================================

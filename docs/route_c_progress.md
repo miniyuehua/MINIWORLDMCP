@@ -21,7 +21,7 @@
 > - MCP 工具面已由 88 收敛为 **37 个纯 API 高价值工具**，并按用户指令把 FGUI 适应性保留为门控应急备选（模块 `minworld_mcp/ui_fallback.py` + 工具 `mw_ui_tree_probe` / `mw_ui_fallback`，现行共 **39** 个工具；备选仅 API 失效/超时后启用，confirm+reason 强制门控，`MW_UI_FALLBACK=0` 可停用）。下文历史流水中的 `mw_model_import_local_api` 与 `mw_model_quick(prefer_local_api=True)` 现已统一为 **`mw_model_import`**（内部调 `quick_ops.model_quick` → `route_c_local.import_obj_local` / `mount_and_verify`）；`mw_model_local_remove` 保留原名；`mw_model_import_auto` / `mw_model_prepare_package` / `mw_model_quick` 不再作为 MCP 工具暴露（Python 函数 `quick_ops.model_quick` 保留内部复用）。
 > - 已彻底删除 `official_bridge.py` / `official_mcp.py` / `importer.py` / `import_events.py` / `fgui_client.py` 模块与 `mw_lua_run` 的 7800 盲发回退，**所有 Lua 只走 7801 原生桥**（不可用时返回结构化 `NATIVE_BRIDGE_UNAVAILABLE`，绝不静默回退）。
 > - **下一个 agent 优先读的四份入口**：
->   1. `docs/capability_index.md`（39 工具精确签名 / Python API / 离线工具 / 核心文件路径索引，由 `tools/build_capability_index.py` 自动生成，机器版 `runtime/capability_index.json`）；
+>   1. `docs/capability_index.md`（42 工具精确签名 / Python API / 离线工具 / 核心文件路径索引，由 `tools/build_capability_index.py` 自动生成，机器版 `runtime/capability_index.json`）；
 >   2. `docs/high_value_knowledge.md`（官方未公开高价值资产总册：ZipCrypto 密码 `M1N1w;,UGC_aSS5t`、官方 OBJ 包格式、Lua↔C 2007 绑定、FR2 自定义 opcode、虚表槽位与内部 API 精确参数）；
 >   3. `docs/version_rebase_playbook.md` + `tools/version_rebase.py`（版本更新一键重算：系统 `python tools/version_rebase.py rebase`，基线 `runtime/version_manifest.json`）；
 >   4. `docs/function_links_registry.md`（§6.5 起为最新函数与锚点联系）。
@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-01 23:23:34 — 类 Skill 分层架构落地（T0 证据包 + T3 深层门控 + 技能库）
+
+T0 决策证据包 mw_brief（聚合桥/游戏/台账/资产/审计/技能七节）；T3 深层原生逃生舱 mw_native_callv（slot 形式优先，RTTI 校验）与 mw_native_probe（probe/objects/logs）强制 confirm+reason 门控（MW_DEEP_NATIVE=0 停用）；技能配方库 docs/skills/（README 分层模型+证据先行纪律 + index.json + 6 配方）；MCP 工具 39→42。证据先行纪律：决策/升级前必调 mw_brief，升级 reason 必须引用证据字段。附带修复 launcher.game_status 重构遗留 _gc NameError（mw_game_status 此前静默失败）。
+- 新增/更新证据 ID：`EV-TIER-ARCH-42`
+
+
 ### 2027-01-01 22:25:25 — FGUI 适应性保留为门控应急备选通道（API 失效/超时兜底）
 
 按用户指令把此前删除的 FGUI 自动化能力升级并保留：新模块 minworld_mcp/ui_fallback.py （语义 FGUI 选择器优先 + fill_file_dialog 步骤 + Win32 显式 fallback + Set-of-Mark 截图标注），新增 MCP 工具 mw_ui_tree_probe（只读诊断）与 mw_ui_fallback（写操作，强制 confirm=True + 非空 reason，环境变量 MW_UI_FALLBACK=0 全局停用），以及 adaptive(api_fn, ui_steps, reason, confirm, max_wait_s, bridge) API 先行/超时兜底运行器（API 失败=异常/None/ok=False/超 max_wait_s）。MCP 工具 37→39。验证：pytest 100 passed, 1 skipped；真实游戏只读探测 ui_find text=地图 返回 2 个匹配（含 rect/center/ref/interactive），桥 v2.7.7 lua_tid==hwnd_tid=28548 ui_timeouts=0。
@@ -265,6 +271,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 
 ---
+
+## 类 Skill 分层架构（2027-01-01 起）
+
+- 分层：T0 观测 / T1 主链 API / T2 应急 UI（mw_ui_fallback）/ T3 深层原生（mw_native_callv/mw_native_probe，MW_DEEP_NATIVE=0 可停用）/ T3-offline 离线重算。
+- **证据先行纪律**：任何决策/层级升级前必须先调 `mw_brief` 取实际证据；升级 reason 必须引用证据字段；逐级 T0→T1→T2→T3。
+- 技能配方库：`docs/skills/`（README=分层模型+纪律，index.json=机器索引，6 个配方：路线C导入/场景提交/登录恢复/UI应急/深层调试/版本重算）。
 
 ## 方法论与上下文压缩恢复/定期回看协议（长期纪律，2027-01-01 用户明确要求）
 

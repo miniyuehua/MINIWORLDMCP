@@ -247,3 +247,14 @@
 | `ui_fallback.click_selector` / `run_semantic_steps` → `ops.ui_act` | `bridge.call("ui_act", {target=<ui_find 返回的 match>, op:"click"/"set", confirm?, text?, notify?}, timeout=15)`（引擎内 `simulateClick`，绕开 UIPI） | `native_stdlib.lua:1045`（op 分派，:1100 处未知 op 报 INVALID_PARAMS） | click 成功返回 `{success:true}`；点击「导入本地资源」进入模态文件框时 act 超时但 `winops.find_file_dialog` 探到框即视为成功；set 用于 TextInput 赋值并 notify | ✅ 实测（旧 importer 全闭环）+ pytest 单测；证据 `minworld_mcp/ui_fallback.py` | 2027-01-01 |
 | `ui_fallback.capture_game_screenshot(mark_targets=...)` → `ops.ui_coord_convert` | `bridge.call("ui_coord_convert", {space:"fgui", x,y, client_w/h, client_origin_x/y}, timeout=10)` | `native_stdlib.lua:1103` | 返回 `client_px` 坐标与 `fgui_root_size`；用于把 FGUI 逻辑矩形映射到截图像素画 Set-of-Mark 编号框（只改图不改 UI） | ✅ 实测（旧标定流程）+ pytest；证据 `minworld_mcp/ui_fallback.py` | 2027-01-01 |
 | 应急备选政策（用户 2027-01-01 指令）与门控 | `mw_ui_tree_probe(...)`（只读，无需 confirm）/ `mw_ui_fallback(steps, reason, confirm, hwnd)`（写操作）/ `ui_fallback.adaptive(api_fn, ui_steps, reason, confirm, max_wait_s, bridge)` | `minworld_mcp/ui_fallback.py`（桥接 `minworld_mcp/native_ops.py:40` `NativeBridgeAdapter.call`） | 触发条件=纯 API 完全失效（异常/None/`ok=False`/`NATIVE_BRIDGE_UNAVAILABLE`）或超过 `max_wait_s`；门控拒绝码 `UI_FALLBACK_DISABLED` / `UI_FALLBACK_NOT_CONFIRMED` / `REASON_REQUIRED`；杀总开关 env `MW_UI_FALLBACK=0`；语义选择器优先、盲坐标仅显式 fallback | ✅ pytest 100 passed + 只读活体探测；证据 `tests/test_ui_fallback.py`、`runtime/capability_index.json` | 2027-01-01 |
+
+### 6.7 2027-01-01 类 Skill 分层架构：T3 深层门控与 mw_brief（EV-TIER-ARCH-42）
+
+| 调用方→被调方 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| `server.mw_native_callv` → `deep_ops.deep_callv` → `native_bridge.callv_slot`（slot 形式优先） | slot=None 时走 `callv(obj, func, ...)`；slot 形式由活虚表+RTTI instance-of 解析函数地址，不手搓地址；返回带 `tier=T3`/`form=slot\|func`/`via=deep_native` | ✅ verified | tests/test_deep_and_brief.py::test_deep_callv_prefers_slot_form；门控拒绝实测（DEEP_NATIVE_NOT_CONFIRMED） |
+| `server.mw_native_probe` → `deep_ops.deep_probe` → `native_bridge.probe/objects/logs` | kind=probe(任意内存读，含 module_rva 回映射)/objects(RTTI 堆扫)/logs(桥日志环)；参数校验码 ADDR_REQUIRED/RTTI_NAME_REQUIRED/KIND_UNSUPPORTED | ✅ verified | tests/test_deep_and_brief.py::test_deep_probe_kind_routing |
+| `server.mw_brief` → `brief.build_brief` | 聚合 bridge/game/route_c/assets/audit/skills/tiers 七节，全节容错；tiers 升级规则内嵌 | ✅ verified | 真机实测：bridge v2.7.7 online=true、route_c evidence=18、skills=6 |
+| `launcher.game_status` 内 `_gc()` → `_game_cfg()`（config.get_config 懒导入） | 修复重构遗留 NameError：mw_game_status 此前一直静默 EXEC_FAILED | ✅ verified | 真机 mw_brief.game 返回 pid=25952/hwnd=6490884/lua_bridge_online=true |
+
+门控纪律：T2/T3 统一 confirm+reason 拒绝码族（UI_FALLBACK_* / DEEP_NATIVE_DISABLED / DEEP_NATIVE_NOT_CONFIRMED / REASON_REQUIRED），拒绝发生在任何桥流量之前；杀开关 MW_UI_FALLBACK / MW_DEEP_NATIVE。

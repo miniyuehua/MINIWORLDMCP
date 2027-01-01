@@ -4,7 +4,7 @@
 为什么做成生成器：手工维护工具索引表必然随代码修改而失真。本脚本直接从
 `minworld_mcp/server.py` 用 AST 提取所有 `@mcp.tool` 函数的精确参数签名，与内置
 `TOOL_META`（用途/分组/示例元数据）做严格集合比对后同时生成：
-  - `docs/capability_index.md`（人读：进度快照 + 39 工具索引 + Python API + 离线工具 + 资产路径表）
+  - `docs/capability_index.md`（人读：进度快照 + 42 工具索引（分层） + Python API + 离线工具 + 资产路径表）
   - `runtime/capability_index.json`（机器读：供 agent 直接读取工具签名与文件路径）
 单测 `tests/test_capability_index.py` 强制磁盘文件与生成结果一致，防止索引过期。
 
@@ -92,6 +92,24 @@ TOOL_META = {
                         'mw_ui_tree_probe(text="导入本地资源")'),
     "mw_ui_fallback": ("应急 UI 备选（FGUI 通道）", "【应急备选·写操作】API 完全失效或超时后执行标定 FGUI 语义步骤（fgui_click/fgui_wait/fgui_set/fill_file_dialog/Win32 显式兜底）；强制 confirm=True + 非空 reason 审计；MW_UI_FALLBACK=0 全局停用", True,
                       'mw_ui_fallback(steps=[{"action": "fgui_click", "text": "确定"}], reason="纯API导入超时", confirm=True)'),
+    # 8. T0 决策证据包 + T3 深层原生逃生舱（分层模型见 docs/skills/README.md）
+    "mw_brief": ("T0 决策证据包", "【决策前必读】一次调用聚合全部只读态势证据：桥健康、游戏状态、路线C台账(未决义务/证据)、资产登记、最近失败审计、技能索引与分层升级规则；升级层级前必须先取本证据", False,
+                 "mw_brief()"),
+    "mw_native_callv": ("T3 深层原生逃生舱", "【终极逃生舱】直调虚表槽(slot 形式优先，活虚表+RTTI 校验)或原生函数(func 须在游戏模块镜像内)；强制 confirm=True + 非空 reason 引用证据；严禁盲调未审定槽位；MW_DEEP_NATIVE=0 可停用", True,
+                        'mw_native_callv(obj="0x...", name="World", slot=25, reason="T1/T2 失败证据...", confirm=True)'),
+    "mw_native_probe": ("T3 深层原生逃生舱", "【深层只读诊断】kind=probe 任意内存读取(hex/qwords/module_rva)；kind=objects RTTI 堆扫存活实例；kind=logs 桥操作日志环；强制 confirm=True + 非空 reason", True,
+                        'mw_native_probe(kind="probe", addr="0x...", reason="验证 vtable 与离线推断一致", confirm=True)'),
+}
+
+# 分层标签：T0 观测 / T1 主链 / T2 应急 UI / T3 深层原生 / T3-offline 离线重算
+TOOL_TIERS = {
+    "mw_brief": "T0", "mw_ping": "T0", "mw_game_status": "T0", "mw_game_state": "T0",
+    "mw_native_status": "T0", "mw_native_rtti": "T0", "mw_native_slot_policy": "T0",
+    "mw_native_config": "T0", "mw_get_config": "T0", "mw_mcp_audit_log": "T0",
+    "mw_local_maps": "T0", "mw_asset_registry": "T0", "mw_ui_screenshot": "T0",
+    "mw_ui_tree_probe": "T0",
+    "mw_ui_fallback": "T2",
+    "mw_native_callv": "T3", "mw_native_probe": "T3",
 }
 
 PYTHON_APIS = [
@@ -135,6 +153,14 @@ PYTHON_APIS = [
      "signature": "adaptive(api_fn, ui_steps=None, reason='', confirm=False, max_wait_s=10.0, hwnd=None, bridge=None) / execute_fallback_steps(bridge, steps, reason, confirm=False, hwnd=None)",
      "interpreter": ".venv", "path": "minworld_mcp/ui_fallback.py",
      "summary": "适应性 UI 备选：API 先行+超时/失败兜底 FGUI 语义步骤（confirm+reason 门控，MW_UI_FALLBACK=0 停用；语义选择器优先、盲坐标仅显式 fallback）"},
+    {"module": "minworld_mcp.brief", "func": "build_brief",
+     "signature": "build_brief() -> dict",
+     "interpreter": ".venv", "path": "minworld_mcp/brief.py",
+     "summary": "mw_brief 实现：一次调用聚合桥/游戏/路线C台账/资产/审计/技能证据（全节容错，证据先行入口）"},
+    {"module": "minworld_mcp.deep_ops", "func": "check_deep_gate / deep_callv / deep_probe",
+     "signature": "check_deep_gate(confirm, reason) / deep_callv(obj, name='', func='', slot=None, arg1..arg5=0, coord='', timeout=10.0) / deep_probe(kind='probe'|'objects'|'logs', ...)",
+     "interpreter": ".venv", "path": "minworld_mcp/deep_ops.py",
+     "summary": "T3 深层原生门控与包装：MW_DEEP_NATIVE=0 停用；slot 形式优先（活虚表+RTTI 校验）；调用前必须持 mw_brief 证据"},
 ]
 
 OFFLINE_TOOLS = [
@@ -173,6 +199,8 @@ OFFLINE_TOOLS = [
 ]
 
 KEY_FILES = [
+    {"path": "docs/skills/README.md", "git": True, "kind": "类 Skill 分层模型与证据先行纪律",
+     "purpose": "T0/T1/T2/T3/T3-offline 分层定义、逐级升级规则、技能配方索引（机器版 docs/skills/index.json）"},
     {"path": "docs/high_value_knowledge.md", "git": True, "kind": "高价值未公开资产册",
      "purpose": "ZipCrypto 密码与格式、Lua↔C 关联、槽 85、未公开 API、FR2 编码、桥重编命令的置顶权威索引"},
     {"path": "docs/function_links_registry.md", "git": True, "kind": "函数联系总表（强制登记）",
@@ -180,7 +208,7 @@ KEY_FILES = [
     {"path": "docs/capability_index.md", "git": True, "kind": "任务进度与工具索引（人读）",
      "purpose": "本文件：由 tools/build_capability_index.py 生成，勿手改工具表"},
     {"path": "runtime/capability_index.json", "git": True, "kind": "工具与资产索引（机器读）",
-     "purpose": "39 个工具精确签名与元数据 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取"},
+     "purpose": "42 个工具精确签名与元数据（含层级标签）+ 技能索引 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取"},
     {"path": "docs/route_c_progress.md", "git": True, "kind": "任务进度主档",
      "purpose": "当前阶段状态、纯 API 标准序列、方法论与近期进展流水"},
     {"path": "runtime/route_c_progress.json", "git": True, "kind": "REA 机器进度台账",
@@ -204,7 +232,7 @@ KEY_FILES = [
 ]
 
 REMOVED_CAPABILITIES = {
-    "reason": "2027-01-01 架构收敛：删除低能、不抗版本更新（像素/UI/硬编码地址盲调）与重复的通道能力；MCP 工具由 88 精简至 37，随后按用户指令把 FGUI 适应性保留为门控应急备选（模块 ui_fallback.py + mw_ui_tree_probe / mw_ui_fallback），现行共 39。全部保留在 git 历史（提交前版本）可追溯，但禁止把旧通道当主链恢复。",
+    "reason": "2027-01-01 架构收敛：删除低能、不抗版本更新（像素/UI/硬编码地址盲调）与重复的通道能力；MCP 工具由 88 精简至 37，随后按用户指令把 FGUI 适应性保留为门控应急备选（T2：mw_ui_tree_probe / mw_ui_fallback），再建类 Skill 分层架构（mw_brief 证据包 + T3 深层门控 mw_native_callv/mw_native_probe），现行共 42。全部保留在 git 历史（提交前版本）可追溯，但禁止把旧通道当主链恢复。",
     "removed_mcp_tools_groups": {
         "Lua 重复入口与 7800 盲发回退": ["mw_lua_run", "mw_native_lua（功能并入 mw_lua_exec 的 session 参数）", "MW_7800_FALLBACK 环境变量默认回退逻辑", "native_bridge.try_lua", "ensure_injected 里的 official_bridge.lua_run 探活兜底"],
         "7800 HTTP 三套重复客户端": ["mw_7800_status/resources/prefabs/node/component/property_set/ui/blueprints/script_set", "mw_official_mcp_status", "mw_official_mcp_call", "对应模块 minworld_mcp/official_bridge.py 与 official_mcp.py（已 git rm）"],
@@ -221,7 +249,7 @@ PROGRESS_SNAPSHOT = {
     "closed_obligations": ["RC-O1", "RC-O2", "RC-O3", "RC-O4", "RC-O5", "RC-O6", "BOOT-O1"],
     "route_c_stages": "Stage 1–5 全部 verified（OBJ 通道纯 API 本地导入→加密→零上传注册→真实几何挂载→安全清理全闭环）",
     "login_bootstrap": "桥 v2.7.7 + session_bootstrap.py 冷启动到地图编辑态实测 45.5s，ui_timeouts=0",
-    "mcp_surface": "88 -> 39 个工具（37 个纯 API + 2 个门控应急 FGUI 备选 mw_ui_tree_probe/mw_ui_fallback），pytest 全绿（含 wheel 隔离与 stdio 工具契约测试）",
+    "mcp_surface": "88 -> 42 个工具（37 纯 API + 2 门控应急 UI 备选 + mw_brief 决策证据包 + 2 个 T3 门控深层原生逃生舱），分层模型 docs/skills/README.md；pytest 全绿（含 wheel 隔离与 stdio 工具契约测试）",
     "open_items_non_blocking": [
         "OMOD 通道（assetType=1，根目录 body.omod，ModelImportExe .mesh 产物可能归属此通道）尚未打通 —— 可选扩展",
         ".fbx 直接路线 C 未封装（当前先离线转 .obj 或 .glb，.glb 已内置支持） —— 可选扩展",
@@ -267,15 +295,20 @@ def render() -> tuple[str, dict]:
     tools_json = []
     for name, (group, summary, confirm_req, example) in TOOL_META.items():
         tools_json.append({
-            "name": name, "group": group, "signature": sigs[name],
+            "name": name, "group": group, "tier": TOOL_TIERS.get(name, "T1"),
+            "signature": sigs[name],
             "summary": summary, "confirm_required": confirm_req, "example": example,
         })
+
+    skills_idx_path = REPO_ROOT / "docs" / "skills" / "index.json"
+    skills_idx = json.loads(skills_idx_path.read_text(encoding="utf-8")) if skills_idx_path.exists() else []
 
     machine = {
         "schema": 1,
         "generator": "tools/build_capability_index.py（请勿手改本 JSON 与对应 md 的工具表；改 TOOL_META 后重跑生成器）",
         "mcp_tool_count": len(tools_json),
         "mcp_tools": tools_json,
+        "skills": skills_idx,
         "python_apis": PYTHON_APIS,
         "offline_tools": OFFLINE_TOOLS,
         "key_files": KEY_FILES,
@@ -306,14 +339,26 @@ def render() -> tuple[str, dict]:
     for g in groups:
         L.append(f"### {g}")
         L.append("")
-        L.append("| 工具 | 精确签名 | 用途与说明 | 需 confirm | 调用示例 |")
-        L.append("|---|---|---|---|---|")
+        L.append("| 工具 | 层级 | 精确签名 | 用途与说明 | 需 confirm | 调用示例 |")
+        L.append("|---|---|---|---|---|---|")
         for t in tools_json:
             if t["group"] != g:
                 continue
             ex = t["example"].replace("|", "\\|")
-            L.append(f"| `{t['name']}` | `{t['signature']}` | {t['summary']} | {'是' if t['confirm_required'] else '否'} | `{ex}` |")
+            L.append(f"| `{t['name']}` | {t['tier']} | `{t['signature']}` | {t['summary']} | {'是' if t['confirm_required'] else '否'} | `{ex}` |")
         L.append("")
+
+    L += [
+        "---",
+        "",
+        "## 1.5 技能配方索引（类 Skill 架构；证据先行纪律见 docs/skills/README.md）",
+        "",
+        "| 配方 | 层级 | 触发条件 | 路径 |",
+        "|---|---|---|---|",
+    ]
+    for s in skills_idx:
+        L.append(f"| {s['name']} | {s['tier']} | {s['trigger']} | `{s['path']}` |")
+    L.append("")
 
     L += [
         "---",

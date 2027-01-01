@@ -1,0 +1,8 @@
+[
+  {"name": "route_c_model_import", "tier": "T1", "trigger": "导入 .obj/.glb 模型到当前世界", "path": "docs/skills/route_c_model_import.md"},
+  {"name": "scene_commit", "tier": "T1", "trigger": "一次性提交方块地形+模型+传送", "path": "docs/skills/scene_commit.md"},
+  {"name": "session_login_recover", "tier": "T0", "trigger": "游戏未启动/未登录/桥未注入", "path": "docs/skills/session_login_recover.md"},
+  {"name": "ui_fallback_emergency", "tier": "T2", "trigger": "T1 API 失效(NATIVE_BRIDGE_UNAVAILABLE)或超时", "path": "docs/skills/ui_fallback_emergency.md"},
+  {"name": "deep_native_debug", "tier": "T3", "trigger": "T1+T2 均失败，需直调虚表槽/内存探测排错", "path": "docs/skills/deep_native_debug.md"},
+  {"name": "version_rebase_offline", "tier": "T3-offline", "trigger": "游戏版本更新后重算绑定/槽位/密码", "path": "docs/skills/version_rebase_offline.md"}
+]
