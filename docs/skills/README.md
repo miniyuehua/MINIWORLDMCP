@@ -66,6 +66,20 @@
 
 **三铁律**（继承 D0）：①API 事实在 `plans.OP_SPECS` 注册表（version_rebase 跟随），不进权重 ②数值由代码填槽，网络只产骨架 ③封闭词表强制（未知 op/id loudly 拒绝），不靠权重记忆。
 
+## D2 修订版：级联路由 + 反馈 schema v2（2027-01-02，方法论 arXiv:2612.45373）
+
+**来源**：Hua & Artzi (Cornell) *Trading Off Autonomy and Learning with Adaptive LLM Cascades*——LinUCB 路由器 + 单一 τ 旋钮 + 探索加权修正 + 教师调用即蒸馏示范。四条移植映射见会话记录；此处只记落地语义。
+
+**级联路由（route_learner.cascade_*）**：决策层 intent `student_first vs teacher_direct`，LinUCB（7 维任务特征 [1, 任务类型 one-hot×5, log1p(规模)]，纯 python Gauss-Jordan 逆，状态持久化 `runtime/cascade_router.json`）。**探索加权修正**：探索红利只给 teacher_direct 臂（其奖励可观察——教师被调用即产出 plan，agr 可精确计算）；student_first 红利恒 0。冷启动教师臂 bonus=α 天然先探索教师。`mw_plan_student(propose)` 响应带 `router` 建议；`mw_brief.routing.cascade` 报告臂计数。
+
+**反馈 schema v2（plan_student.record_feedback）**：两阶段（①决策 accepted(+teacher_plan) ②验证 verified 二次调用，自动从 `runtime/student_proposals.jsonl` 登记合并）。奖励表：
+- student_first：verified=True→+1.0 / False→-1.0 / None→0.0（真值增强：论文此臂恒 0，我们有 verify_blocks 回读）
+- teacher_direct：agr=True（教师产出与学生哈希一致=多余调用）→-1.0；agr=False & verified=False（教师产出回读失败）→-1.0；否则→+(1-τ)/τ（τ 默认 0.5，语义=跳过教师出错概率上界）
+- agr = plan 规范化哈希精确比对（封闭词表 IR 免费精确 comparator，优于论文 NL 比对）
+奖励实时喂 cascade LinUCB；路由器故障绝不阻塞业务回流。
+
+**真机闭环**：propose（router 冷启动 teacher_direct）→ platform 3×3 execute → 回读 9/9 → 两阶段反馈 0→+1.0 → cascade 收回流 → 清理 0 失配。
+
 ## 配方索引
 
 机器可读版：`index.json`（`mw_brief` 的 skills 节直接读取此文件）。

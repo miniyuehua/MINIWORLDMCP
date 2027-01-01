@@ -119,3 +119,79 @@ def test_record_call_maps_tools_to_intents(ledger):
     assert recs[0]["intent"] == "block_write" and recs[0]["n_items"] == 1000
     assert recs[1]["intent"] == "mw_totally_unknown_tool"
 
+
+
+# ------------------------------------------------- cascade LinUCB（D2 修订版）
+
+@pytest.fixture()
+def cascade(monkeypatch, tmp_path):
+    monkeypatch.setattr(rl, "CASCADE_STATE_PATH", tmp_path / "cascade_router.json")
+    rl._CASCADE = None
+    yield
+    rl._CASCADE = None
+
+
+_WALL = {"task": "wall", "params": {"origin": [0, 20, 0], "axis": "x", "length": 8,
+                                    "height": 3, "thickness": 1, "blockid": 410}}
+
+
+def test_cascade_features_deterministic_and_7dim():
+    x1 = rl.cascade_features(_WALL)
+    x2 = rl.cascade_features(_WALL)
+    assert len(x1) == 7 and x1 == x2 and x1[0] == 1.0
+    assert x1[1] == 1.0  # wall one-hot
+    z = rl.cascade_features({"task": "unknown_type", "params": {}})
+    assert z[1:6] == [0.0] * 5 and len(z) == 7
+
+
+def test_cascade_cold_start_explores_teacher(cascade):
+    s = rl.cascade_select(_WALL)
+    assert s["method"] == "linucb_cascade"
+    assert s["arm"] == "teacher_direct"  # 无数据 → 教师臂不确定性红利驱动先探索
+    assert s["bonus"]["student_first"] == 0.0  # 探索加权修正：学生臂红利恒 0
+
+
+def test_cascade_exploration_bonus_only_teacher_and_alpha_monotonic(cascade):
+    rl.cascade_update("teacher_direct", 1.0, _WALL)
+    lo = rl.cascade_select(_WALL, alpha=0.05)
+    hi = rl.cascade_select(_WALL, alpha=0.5)
+    assert lo["bonus"]["student_first"] == 0.0 and hi["bonus"]["student_first"] == 0.0
+    assert hi["bonus"]["teacher_direct"] > lo["bonus"]["teacher_direct"] > 0.0
+
+
+def test_cascade_student_wins_after_verified_successes(cascade):
+    for _ in range(20):
+        rl.cascade_update("student_first", 1.0, _WALL)
+    s = rl.cascade_select(_WALL)
+    assert s["arm"] == "student_first"
+    assert s["p_mean"]["student_first"] > s["scores"]["teacher_direct"]
+
+
+def test_cascade_unobservable_student_reward_zero_leaves_mean(cascade):
+    before = rl.cascade_select(_WALL)["p_mean"]["student_first"]
+    rl.cascade_update("student_first", 0.0, _WALL)  # verified=None → reward 0
+    after = rl.cascade_select(_WALL)["p_mean"]["student_first"]
+    assert after == before == 0.0  # b 不动
+    assert rl.cascade_stats()["arms"]["student_first"] == 1  # 但 A 已收缩
+
+
+def test_cascade_persistence_roundtrip(cascade):
+    for _ in range(5):
+        rl.cascade_update("teacher_direct", 1.0, _WALL)
+    s1 = rl.cascade_select(_WALL)
+    rl._CASCADE = None  # 模拟进程重启
+    s2 = rl.cascade_select(_WALL)
+    assert s1["scores"] == s2["scores"] and s2["samples"]["teacher_direct"] == 5
+
+
+def test_cascade_corrupt_state_falls_back_to_cold_start(cascade, tmp_path):
+    rl.CASCADE_STATE_PATH.write_text("{broken json", encoding="utf-8")
+    rl._CASCADE = None
+    s = rl.cascade_select(_WALL)
+    assert s["method"] == "linucb_cascade" and s["arm"] == "teacher_direct"
+
+
+def test_cascade_update_rejects_unknown_arm(cascade):
+    r = rl.cascade_update("bogus_arm", 1.0, _WALL)
+    assert r["ok"] is True and r["samples"]["student_first"] == 0
+    assert "bogus_arm" not in r["samples"]

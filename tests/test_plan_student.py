@@ -136,3 +136,91 @@ def test_stats_tolerates_malformed_lines(tmp_path, monkeypatch):
     monkeypatch.setattr(ps, "FEEDBACK_PATH", f)
     st = ps.stats()
     assert st["feedback_records"] == 2 and st["acceptance_rate"] == 0.5
+
+
+# --------------------------------------------- 反馈 schema v2 + 级联路由（D2）
+
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from minworld_mcp import route_learner as rl
+
+
+@pytest.fixture()
+def v2(monkeypatch, tmp_path):
+    monkeypatch.setattr(ps, "FEEDBACK_PATH", tmp_path / "student_feedback.jsonl")
+    monkeypatch.setattr(ps, "PROPOSALS_PATH", tmp_path / "student_proposals.jsonl")
+    monkeypatch.setattr(rl, "CASCADE_STATE_PATH", tmp_path / "cascade_router.json")
+    rl._CASCADE = None
+    yield tmp_path
+    rl._CASCADE = None
+
+
+def test_propose_registers_proposal_for_feedback_lookup(v2):
+    s = _pick(_load_samples(), "wall")
+    r = ps.propose(s["task"])
+    prop = ps._load_proposal(r["proposal_id"])
+    assert prop["task"] == s["task"]
+    assert "router" in r  # 级联路由建议随提案返回
+
+
+def test_reward_table_student_first(v2):
+    pid = "p1"
+    assert ps.record_feedback(pid, accepted=True)["reward"] == 0.0  # verified=None 不可观察
+    assert ps.record_feedback("p2", accepted=True, verified=True)["reward"] == 1.0
+    assert ps.record_feedback("p3", accepted=True, verified=False)["reward"] == -1.0
+
+
+def test_reward_table_teacher_direct(v2):
+    # 有用教师调用：agr=False, verified=True → +(1-τ)/τ = +1.0（τ=0.5）
+    r1 = ps.record_feedback("p1", accepted=False, teacher_plan=[{"op": "lua", "code": "x"}],
+                            verified=True)
+    assert r1["reward"] == pytest.approx(1.0) and r1["arm"] == "teacher_direct"
+    # 多余调用：教师产出与学生提案一致 → agr=True → -1.0
+    s = _pick(_load_samples(), "platform")
+    r = ps.propose(s["task"])
+    r2 = ps.record_feedback(r["proposal_id"], accepted=False, teacher_plan=r["plan"])
+    assert r2["agr"] is True and r2["reward"] == -1.0
+    # 教师产出回读失败 → -1.0
+    r3 = ps.record_feedback("p3", accepted=False,
+                            teacher_plan=[{"op": "lua", "code": "y"}], verified=False)
+    assert r3["reward"] == -1.0
+    # 教师被调用但无 plan（乐观默认，同论文）→ +(1-τ)/τ
+    r4 = ps.record_feedback("p4", accepted=False)
+    assert r4["reward"] == pytest.approx(1.0)
+
+
+def test_two_stage_feedback_merges_decision_then_verification(v2):
+    s = _pick(_load_samples(), "wall")
+    r = ps.propose(s["task"])
+    pid = r["proposal_id"]
+    stage1 = ps.record_feedback(pid, accepted=True)  # 决策阶段
+    assert stage1["reward"] == 0.0
+    stage2 = ps.record_feedback(pid, verified=True)  # 验证阶段（accepted 从登记取回）
+    assert stage2["recorded"] and stage2["reward"] == 1.0 and stage2["arm"] == "student_first"
+    st = ps.stats()
+    assert st["by_arm"]["student_first"]["verified_true"] == 1
+
+
+def test_tau_knob_scales_teacher_reward(v2):
+    r = ps.record_feedback("p1", accepted=False, teacher_plan=[{"op": "lua", "code": "z"}],
+                           tau=0.25)
+    assert r["reward"] == pytest.approx((1 - 0.25) / 0.25)  # τ 越小教师调用越被鼓励
+
+
+def test_feedback_v2_feeds_cascade_router(v2):
+    pid = "p9"
+    ps.record_feedback(pid, accepted=True, verified=True)
+    arms = rl.cascade_stats()["arms"]
+    assert arms["student_first"] == 1
+    st = ps.stats()
+    assert st["by_arm"]["student_first"]["mean_reward"] == 1.0
+
+
+def test_stats_v2_backward_compatible_with_v1_lines(v2):
+    f = v2 / "student_feedback.jsonl"
+    f.write_text('{"ts":1,"proposal_id":"old1","accepted":true,"note":"v1 schema"}\n',
+                 encoding="utf-8")
+    st = ps.stats()
+    assert st["feedback_records"] == 1 and st["accepted"] == 1
+    assert st["by_arm"] == {}  # 旧行无 arm 字段，分臂统计安全跳过
+    assert st["mean_reward"] is None

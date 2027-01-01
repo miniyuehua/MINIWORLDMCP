@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 01:43:18 — D2 修订版落地：级联路由 LinUCB（探索加权修正）+ 反馈 schema v2（方法论 arXiv:2612.45373）
+
+按论文 Hua & Artzi (Cornell) adaptive cascade 方法论完成两条改进：①route_learner 新增两臂 LinUCB 决策层（student_first/teacher_direct），7 维任务特征，纯 python 逆矩阵，状态持久化 cascade_router.json；移植探索加权修正——红利只给可观察奖励的 teacher_direct 臂（学生臂恒 0），冷启动教师臂 bonus=α 天然先探索教师；propose 响应带 router 建议，mw_brief.routing.cascade 报告。②plan_student 反馈 schema v2：两阶段（决策 accepted+teacher_plan → 验证 verified 二次调用，提案登记自动合并）；奖励表对齐论文并做真值增强（student_first verified ±1，论文此臂恒 0——我们独有的 verify_blocks 环境终审）；agr=plan 哈希精确比对（优于论文 NL 比对）；τ 旋钮默认 0.5；奖励实时喂 cascade LinUCB，故障不阻塞业务。修复 LinUCB update() 矩阵未写回 self.A 的局部变量陷阱（学生获胜测试抓出）。真机闭环：propose(router 冷启动 teacher_direct) → platform 3x3 execute → 回读 9/9 → 两阶段反馈 0→+1.0 → cascade 收回流 → 清理 0 失配，全程 8.9s。167 passed 1 skipped（新增 15 用例）；capability_index --check True。
+- 新增/更新证据 ID：`EV-CASCADE-D2`
+
+
 ### 2027-01-02 01:15:36 — D1 蒸馏学生 plan 提案者落地（torch 训练 → npz → numpy 服务层 → MCP 接入）
 
 seq2seq 学生（MLP 编码器+GRU 解码器，34.4 万参数，26 token 封闭词表）在 RTX 5060 训练 400ep 约 36s，val 精确匹配 1.000；服务层 minworld_mcp/plan_student.py 纯 numpy 前向（零 torch）+确定性组合引擎（骨架填槽：壳体拓扑/包围盒/pillar 按序偏移），全量 300 样本提案与金标逐字段一致；mw_plan_student 接入（44→45 工具），mode=propose/feedback/stats/info，提案绝不执行（gate=execution_requires_mw_plan_confirm），云端确认结果经 mode=feedback 回流 runtime/student_feedback.jsonl（接受率=真指标，真机首条 1.0）。真机端到端：propose 18.7ms → wall 4x2 执行 → 全量回读 8/8 匹配 → 清理 8/8 空，全程 4.7s。修复三坑：numpy 编码器末层误加 tanh、MAX_LEN=44 截断 pillar_row count=8（假阳性 eval）、greedy_decode 漏输出投影。152 passed 1 skipped；capability_index --check True。

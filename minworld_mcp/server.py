@@ -621,12 +621,14 @@ def mw_plan(ops: list[dict[str, Any]] | None = None, mode: str = "dry_run", conf
 @mcp.tool(annotations=RO)
 def mw_plan_student(task_type: str = "", params: dict[str, Any] | None = None,
                     mode: str = "propose", accepted: bool | None = None,
+                    teacher_plan: list[dict[str, Any]] | None = None,
+                    verified: bool | None = None,
                     proposal_id: str = "", note: str = "") -> Any:
-    """【D1 蒸馏学生·plan 提案者】纯 numpy 小网络（约 34 万参数，微秒级前向）：结构化任务描述符 → op 骨架 → 确定性组合引擎填数值槽 → validate+dry_run。训练侧 torch/CUDA（tools/train_plan_proposer.py），服务侧不 import torch。
+    """【D1 蒸馏学生·plan 提案者 + D2 级联路由】纯 numpy 小网络（约 34 万参数，微秒级前向）：结构化任务描述符 → op 骨架 → 确定性组合引擎填数值槽 → validate+dry_run。训练侧 torch/CUDA（tools/train_plan_proposer.py），服务侧不 import torch。
 
-    mode=propose（默认）：task_type∈{wall,platform,shell_box,pillar_row,cleanup_region}（封闭词表，训练分布外 loudly 拒绝）+ params（结构化数值槽，零自然语言）→ 返回完整 Plan IR 草案 + 成本估算。**提案绝不执行**——确认后把草案喂给 mw_plan(mode=execute, confirm=True)。
-    mode=feedback：云端确认结果回流（accepted=True/False + proposal_id），被接受提案进入 runtime/student_feedback.jsonl 成为下一轮训练数据——提案接受率是真指标。
-    mode=stats：接受率账本统计。mode=info：权重元信息。三铁律（API 事实不进权重/数值由代码填槽/封闭词表强制）见 plan_student.py docstring。"""
+    mode=propose（默认）：task_type∈{wall,platform,shell_box,pillar_row,cleanup_region}（封闭词表，训练分布外 loudly 拒绝）+ params（结构化数值槽，零自然语言）→ 返回完整 Plan IR 草案 + 成本估算 + router 建议（LinUCB 级联：student_first=信任草案直接走 mw_plan(execute)；teacher_direct=先让云端修订再执行，奖励语义见反馈）。**提案绝不执行**。
+    mode=feedback：云端确认结果回流（schema v2，两阶段）——①决策阶段：accepted=True/False（学生原样接受/教师修订）+ teacher_plan（教师最终 plan，用于 agr 精确比对：哈希相等=多余调用 reward-1，不同=有用调用 reward+(1-τ)/τ）②验证阶段：执行回读后 verified=True/False 二次调用（自动合并第一阶段；student_first verified=True→+1/False→-1，真值来自 verify_blocks 回读）。奖励实时喂 cascade LinUCB（探索红利仅 teacher_direct，arXiv:2612.45373 消融）。
+    mode=stats：接受率+奖励+分臂统计。mode=info：权重元信息。三铁律见 plan_student.py docstring。"""
     started = time.monotonic()
     act = (mode or "propose").strip().lower()
     try:
@@ -638,11 +640,13 @@ def mw_plan_student(task_type: str = "", params: dict[str, Any] | None = None,
             if not proposal_id:
                 out = {"ok": False, "error": {"code": "PROPOSAL_ID_REQUIRED",
                                               "message": "feedback 需要提供 propose 返回的 proposal_id"}}
-            elif accepted is None:
-                out = {"ok": False, "error": {"code": "ACCEPTED_REQUIRED",
-                                              "message": "feedback 需要显式 accepted=True/False（云端确认结果）"}}
+            elif accepted is None and verified is None:
+                out = {"ok": False, "error": {"code": "FEEDBACK_REQUIRED",
+                                              "message": "feedback 需要显式 accepted=True/False（决策阶段）或 verified=True/False（验证阶段）"}}
             else:
-                out = {"ok": True, **plan_student.record_feedback(proposal_id, accepted, note)}
+                out = {"ok": True, **plan_student.record_feedback(
+                    proposal_id, accepted=accepted, teacher_plan=teacher_plan,
+                    verified=verified, note=note)}
         elif act == "stats":
             out = {"ok": True, **plan_student.stats()}
         elif act == "info":

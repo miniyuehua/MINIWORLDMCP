@@ -32,6 +32,11 @@ TRAIN_DIR = REPO / "runtime" / "training"
 NPZ_PATH = TRAIN_DIR / "plan_student.npz"
 META_PATH = TRAIN_DIR / "student_vocab.json"
 FEEDBACK_PATH = REPO / "runtime" / "student_feedback.jsonl"
+PROPOSALS_PATH = REPO / "runtime" / "student_proposals.jsonl"
+
+# 学生训练分布的封闭任务类型（与 student_vocab.json / 训练脚本一致；
+# cascade_features 等外部消费者用它做 one-hot——分布外类型 loudly 拒绝在 propose）
+TASK_TYPES = ["wall", "platform", "shell_box", "pillar_row", "cleanup_region"]
 
 
 # ---------------------------------------------------------------- 权重加载
@@ -254,36 +259,182 @@ def propose(task: dict) -> dict[str, Any]:
     validated = plans.validate_ops(plan)      # 结构 loudly 验证
     cost = plans.dry_run(validated)           # 成本估算，绝不执行
     pid = plans.plan_id(validated)
+    _remember_proposal(pid, task)
     return {"proposal_id": pid, "via": "distilled_student", "task": task,
             "plan": validated, "dry_run": cost,
+            "router": _router_hint(task),
             "gate": "execution_requires_mw_plan_confirm"}
 
 
-def record_feedback(proposal_id: str, accepted: bool, note: str = "") -> dict[str, Any]:
-    """云端确认结果回流（被接受的提案 → 下一轮训练数据）。"""
+def _remember_proposal(pid: str, task: dict) -> None:
+    """提案登记（反馈回流时按 proposal_id 取回 task/接受状态）。失败不阻塞提案。"""
+    try:
+        PROPOSALS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with PROPOSALS_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": time.time(), "proposal_id": pid, "task": task},
+                               ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _load_proposal(pid: str) -> dict[str, Any]:
+    """取最后一次匹配的提案登记（含此前 feedback 合并进去的 accepted/teacher_plan）。"""
+    try:
+        if PROPOSALS_PATH.exists():
+            data = PROPOSALS_PATH.read_text(encoding="utf-8")[-512 * 1024:]
+            found: dict[str, Any] = {}
+            for line in data.splitlines():
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if rec.get("proposal_id") == pid:
+                    found = rec
+            return found
+    except Exception:
+        pass
+    return {}
+
+
+def _remember_feedback_state(pid: str, task: dict, accepted: Any,
+                             teacher_plan: Any) -> None:
+    """把接受状态合并进提案登记（两阶段反馈：先决策后验证）。"""
+    try:
+        PROPOSALS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with PROPOSALS_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": time.time(), "proposal_id": pid, "task": task,
+                                "accepted": accepted, "teacher_plan": teacher_plan},
+                               ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _router_hint(task: dict) -> dict[str, Any]:
+    """级联路由建议：student_first vs teacher_direct（LinUCB + 探索加权）。"""
+    try:
+        from . import route_learner
+        return route_learner.cascade_select(task)
+    except Exception as e:
+        return {"arm": "student_first", "method": "fallback", "error": str(e)}
+
+
+# ---------------------------------------------------------------------------
+# 反馈 schema v2（方法论来源：Hua & Artzi, arXiv:2612.45373 adaptive cascade）
+#
+# 奖励表（τ 语义 = 跳过教师时出错概率上界；默认 0.5 → 有用教师调用 = +1.0）：
+#   student_first（学生提案被原样接受）：
+#     verified=True  → +1.0          （真值增强：论文此臂恒 0，我们能回读验证）
+#     verified=False → -1.0          （自主失败，已观察——教师本该被调）
+#     verified=None  →  0.0          （不可观察，不探索不奖励）
+#   teacher_direct（教师被调用修订）：
+#     agr=True  （教师产出与学生一致=多余调用） → -1.0
+#     agr=False & verified=False（教师产出回读失败） → -1.0
+#     agr=False & 否则（有用调用） → +(1-τ)/τ
+# agr 比对：plan 规范化哈希精确相等（封闭词表 IR 的免费 comparator，优于论文 NL 比对）。
+# ---------------------------------------------------------------------------
+
+CASCADE_TAU = 0.5
+
+
+def _agr_of(teacher_plan: Any, proposal_id: str) -> bool | None:
+    if teacher_plan is None:
+        return None
+    try:
+        return plans.plan_id(plans.validate_ops(teacher_plan)) == proposal_id
+    except Exception:
+        return False  # 教师 plan 无法通过封闭词表验证 → 必然不同
+
+
+def _reward_of(accepted: bool, agr: bool | None, verified: bool | None,
+               tau: float) -> tuple[str, float]:
+    arm = "student_first" if accepted else "teacher_direct"
+    if accepted:
+        if verified is True:
+            return arm, 1.0
+        if verified is False:
+            return arm, -1.0
+        return arm, 0.0
+    if agr is True:
+        return arm, -1.0           # 多余教师调用
+    if verified is False:
+        return arm, -1.0           # 教师产出回读失败
+    return arm, (1.0 - tau) / tau  # 有用的教师调用（verified=None 乐观默认，同论文）
+
+
+def record_feedback(proposal_id: str, accepted: bool | None = None,
+                    teacher_plan: Any = None, verified: bool | None = None,
+                    note: str = "", tau: float | None = None) -> dict[str, Any]:
+    """云端确认结果回流（schema v2，两阶段：先决策后验证；向后兼容旧调用）。
+
+    accepted/teacher_plan 在 propose 后的确认阶段提供；verified 在执行回读后
+    可二次调用补充（自动从提案登记取回第一阶段状态合并计算最终奖励）。
+    奖励同步喂给 cascade LinUCB（route_learner.cascade_update）。
+    """
+    if not proposal_id:
+        raise ValueError("proposal_id required")
+    prop = _load_proposal(proposal_id)
+    if accepted is None:
+        accepted = prop.get("accepted")
+    if accepted is None:
+        raise ValueError("accepted required（首次反馈需显式 accepted=True/False）")
+    if teacher_plan is None:
+        teacher_plan = prop.get("teacher_plan")
+    accepted = bool(accepted)
+    task = prop.get("task") or {}
+    agr = _agr_of(teacher_plan, proposal_id)
+    t = CASCADE_TAU if tau is None else float(tau)
+    arm, reward = _reward_of(accepted, agr, verified, t)
+    _remember_feedback_state(proposal_id, task, accepted, teacher_plan)
+    rec = {"ts": round(time.time(), 3), "proposal_id": proposal_id, "arm": arm,
+           "accepted": accepted, "agr": agr, "verified": verified,
+           "reward": round(reward, 4), "tau": t, "note": note}
     FEEDBACK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    rec = {"ts": time.time(), "proposal_id": proposal_id, "accepted": bool(accepted),
-           "note": note}
     with FEEDBACK_PATH.open("a", encoding="utf-8") as f:
         f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    return stats()
+    router = {"ok": False, "error": "route_learner unavailable"}
+    try:
+        from . import route_learner
+        router = route_learner.cascade_update(arm, reward, task)
+    except Exception as e:
+        router = {"ok": False, "error": str(e)}  # 路由器故障绝不阻塞业务回流
+    return {"recorded": True, "reward": rec["reward"], "agr": agr, "arm": arm,
+            "verified": verified, "router": router, **stats()}
 
 
 def stats() -> dict[str, Any]:
-    """提案接受率账本统计（真指标）。"""
+    """接受率 + 奖励账本统计（真指标；坏行容错；向后兼容旧 schema 行）。"""
     if not FEEDBACK_PATH.exists():
         return {"feedback_records": 0, "accepted": 0, "acceptance_rate": None}
     recs = []
-    for line in FEEDBACK_PATH.read_text(encoding="utf-8").splitlines():
+    for line in FEEDBACK_PATH.read_text(encoding="utf-8").splitlines()[-2000:]:
         try:
             recs.append(json.loads(line))
         except json.JSONDecodeError:
             continue  # 坏行容错
     n = len(recs)
     acc = sum(1 for r in recs if r.get("accepted"))
+    rewards = [float(r["reward"]) for r in recs if isinstance(r.get("reward"), (int, float))]
+    by_arm: dict[str, dict[str, Any]] = {}
+    for r in recs:
+        arm = r.get("arm")
+        if not arm:
+            continue  # 旧 schema 行无 arm 字段
+        d = by_arm.setdefault(arm, {"n": 0, "rewards": [], "verified_true": 0,
+                                    "verified_false": 0})
+        d["n"] += 1
+        if isinstance(r.get("reward"), (int, float)):
+            d["rewards"].append(float(r["reward"]))
+        if r.get("verified") is True:
+            d["verified_true"] += 1
+        elif r.get("verified") is False:
+            d["verified_false"] += 1
+    for d in by_arm.values():
+        rs = d.pop("rewards")
+        d["mean_reward"] = round(sum(rs) / len(rs), 4) if rs else None
     return {"feedback_records": n, "accepted": acc,
             "acceptance_rate": round(acc / n, 3) if n else None,
-            "proposals_in_ledger": n}
+            "mean_reward": round(sum(rewards) / len(rewards), 4) if rewards else None,
+            "by_arm": by_arm, "proposals_in_ledger": n}
 
 
 def info() -> dict[str, Any]:

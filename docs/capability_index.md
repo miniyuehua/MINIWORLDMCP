@@ -123,11 +123,11 @@
 |---|---|---|---|---|---|
 | `mw_plan` | T1 | `mw_plan(ops=None, mode='dry_run', confirm=False)` | 【Plan IR 执行引擎】声明式操作计划：mode=validate 封闭词表+参数校验 / dry_run 批量合并+后端调度+成本估算报告 / execute 幂等执行（写操作需 confirm=True，失败即停断点重放）；封闭词表由注册表强制，未知 op loudly 拒绝；API 事实进注册表（version_rebase 跟随更新），蒸馏学生网络只学组合 | 是 | `mw_plan(ops=[{"op": "block_fill", "origin": [10000, 20, 10000], "dims": [32, 1, 32], "blockid": 410}], mode="dry_run")` |
 
-### 蒸馏学生提案者（D1）
+### 蒸馏学生提案者（D1+D2 级联）
 
 | 工具 | 层级 | 精确签名 | 用途与说明 | 需 confirm | 调用示例 |
 |---|---|---|---|---|---|
-| `mw_plan_student` | T1 | `mw_plan_student(task_type='', params=None, mode='propose', accepted=None, proposal_id='', note='')` | 【plan 提案者】纯 numpy 小网络（约 34 万参数，训练侧 torch/CUDA tools/train_plan_proposer.py，服务侧零 torch）：mode=propose 结构化任务描述符（wall/platform/shell_box/pillar_row/cleanup_region 封闭词表 + params 数值槽，零自然语言）→ op 骨架 → 确定性组合引擎填槽 → validate+dry_run；mode=feedback 云端确认结果回流（接受率=真指标，被接受提案成为下一轮训练数据）；mode=stats/info。提案绝不执行——确认后交 mw_plan(execute, confirm=True) | 否 | `mw_plan_student(task_type="wall", params={"origin": [3, 7, 3], "axis": "x", "length": 8, "height": 3, "thickness": 1, "blockid": 410})` |
+| `mw_plan_student` | T1 | `mw_plan_student(task_type='', params=None, mode='propose', accepted=None, teacher_plan=None, verified=None, proposal_id='', note='')` | 【plan 提案者+级联路由】纯 numpy 小网络（约 34 万参数，训练侧 torch/CUDA tools/train_plan_proposer.py，服务侧零 torch）：mode=propose 结构化任务描述符（封闭词表 5 任务类型 + params 数值槽，零自然语言）→ op 骨架 → 确定性组合引擎填槽 → validate+dry_run + router 建议（LinUCB 级联：student_first=信任草案/teacher_direct=先云端修订）；mode=feedback 两阶段回流——①决策：accepted + teacher_plan（agr=plan 哈希精确比对，一致=多余调用 reward-1，不同=有用 +（1-τ)/τ）②验证：执行回读后 verified 二次调用（student_first verified=True→+1/False→-1，真值来自 verify_blocks）；奖励实时喂 cascade LinUCB（探索红利仅 teacher_direct，arXiv:2612.45373）；mode=stats/info。提案绝不执行——确认后交 mw_plan(execute, confirm=True) | 否 | `mw_plan_student(task_type="wall", params={"origin": [3, 7, 3], "axis": "x", "length": 4, "height": 2, "thickness": 1, "blockid": 410})` |
 
 ---
 

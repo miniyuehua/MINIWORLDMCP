@@ -160,8 +160,10 @@ def _routing(window: int = 200) -> dict[str, Any]:
         from . import route_learner
         suggestions = route_learner.suggest_for_recent()
         ledger_stats = route_learner.stats()
+        cascade = route_learner.cascade_stats()
     except Exception:
         suggestions, ledger_stats = [], {"total_samples": 0, "intents": {}}
+        cascade = {"error": "route_learner unavailable"}
     return {
         "metrics": _ROUTE_METRICS,
         "recent_window": len(seq),
@@ -170,6 +172,7 @@ def _routing(window: int = 200) -> dict[str, Any]:
         "collapse_warnings": warnings,
         "suggestions": suggestions,
         "experience": ledger_stats,
+        "cascade": cascade,
         "table": "docs/skills/README.md #路由表",
     }
 

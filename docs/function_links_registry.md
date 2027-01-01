@@ -307,3 +307,14 @@
 | 训练坑 ② | MAX_LEN=44 截断 pillar_row count=8 金标（需 ~54 token），且"截断对截断"eval 假阳性 1.000；MAX_LEN→56 + 截断 loudly 告警 | ✅ 修复 | test_pillar_row_max_count_not_truncated 回归 |
 | 训练坑 ③ | greedy_decode 漏乘输出投影层，argmax 落在 256 维隐状态上触发 CUDA embedding 断言 | ✅ 修复 | CUDA_LAUNCH_BLOCKING 定位 |
 | 真机端到端 | 学生提案 wall 4×2@已加载区块 → mw_plan execute → 全量回读 8/8 匹配 blockid=410 → 清理回读 8/8 空；propose→执行→验证全程 4.7s | ✅ verified | proposal_id=da3f42dd0f91ca6f |
+
+### 6.13 2027-01-02 D2 修订版：级联路由 LinUCB + 反馈 schema v2（EV-CASCADE-D2）
+
+| 联系 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| `route_learner.cascade_select/update/stats` | 两臂 LinUCB（student_first/teacher_direct）：7 维任务特征、纯 python Gauss-Jordan 逆、状态持久化 `runtime/cascade_router.json`（A/b/n/tau/alpha 原子替换）；探索加权修正=红利仅 teacher_direct（论文消融核心）；冷启动教师臂 bonus=α 先探索教师 | ✅ verified | tests/test_route_learner.py cascade 8 用例（冷启动/α 单调/学生获胜/不可观察零均值/持久化/坏状态回落） |
+| `plan_student.record_feedback` schema v2 | 两阶段（决策 accepted(+teacher_plan)→验证 verified），提案登记 `runtime/student_proposals.jsonl` 自动合并；奖励表：student_first ±1（真值增强，论文此臂恒 0）/teacher_direct agr 比对（多余-1/有用+(1-τ)/τ/回读失败-1）；τ 默认 0.5 可调 | ✅ verified | tests/test_plan_student.py v2 7 用例（奖励全表/两阶段合并/τ 旋钮/向后兼容 v1 行） |
+| agr comparator | plan 规范化哈希精确相等（plans.plan_id）；教师 plan 过 validate_ops 失败 → 必然不同 | ✅ verified | test_reward_table_teacher_direct |
+| cascade 接入点 | propose 响应带 router 建议；mw_brief.routing.cascade 报告；奖励回流 route_learner.cascade_update（故障不阻塞） | ✅ verified | brief.py/_routing；真机闭环 |
+| 真机 v2 闭环 | propose（router 冷启动 teacher_direct，scores 0.9149）→ platform 3×3 execute → verify 9/9 匹配 → 两阶段反馈 0→+1.0 → cascade samples student_first=5 → 清理 0 失配；全程 8.9s | ✅ verified | proposal_id=ac893089893a8981 |
+| 修复 | LinUCB update() 新建矩阵未写回 self.A（局部变量陷阱），A 恒空 → 冷启动兜底掩盖了学习失效；测试 test_cascade_student_wins_after_verified_successes 抓出 | ✅ 修复 | 本节 |

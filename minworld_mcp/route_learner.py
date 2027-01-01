@@ -289,3 +289,200 @@ def stats() -> dict[str, Any]:
     return {"total_samples": total, "intents": {k: dict(v) for k, v in per.items()},
             "n_cold": N_COLD, "n_warm": N_WARM,
             "ledger": str(LEDGER_PATH)}
+
+
+# ============================================================================
+# cascade router（D2 修订版）：student_first vs teacher_direct 的 LinUCB 决策臂
+#
+# 方法论来源：Hua & Artzi, "Trading Off Autonomy and Learning with Adaptive
+# LLM Cascades"（Cornell, arXiv:2612.45373）。关键移植点：
+# 1. LinUCB + 单一 τ 旋钮：τ 语义 =「跳过教师时出错概率的上界」。
+# 2. 探索加权修正（论文消融最值钱的发现）：探索红利只给可观察奖励的臂
+#    （teacher_direct——教师被调用即产出 plan，Agr 可精确计算）；
+#    student_first 的红利恒为 0。注意：本项目的增强是 student_first 在
+#    verify_blocks 回读后奖励变为可观察（论文没有环境真值），其不确定性
+#    由奖励历史直接处理，不需要 optimism。
+# 3. 特征只取任务描述符（决策时与回流时同构，无外部状态）：7 维。
+# 与通用 bandit/logistic 分开实现：臂的可观察性不对称，通用代码不支持。
+# 失败绝不阻塞业务（与 record() 同纪律）。
+# ============================================================================
+
+CASCADE_ARMS = ("student_first", "teacher_direct")
+CASCADE_STATE_PATH = RUNTIME_DIR / "cascade_router.json"
+CASCADE_TAU_DEFAULT = 0.5   # reward: 有用教师调用 = (1-tau)/tau；tau 越大越少调教师
+CASCADE_ALPHA_DEFAULT = 0.10
+
+
+def cascade_features(task: dict) -> list[float]:
+    """Context vector，7 维：[1, task_type one-hot(5), log1p(规模)]。
+
+    select（决策时）与 update（回流时）用同一函数，保证特征同构。
+    未知任务类型 one-hot 全零（封闭词表外 → 靠 student 的 loudly 拒绝兜底）。
+    """
+    from .plan_student import TASK_TYPES  # 延迟导入避免环
+    ttype = task.get("task", "")
+    x = [1.0] + [1.0 if ttype == t else 0.0 for t in TASK_TYPES]
+    p = task.get("params", {}) or {}
+    dims = p.get("dims") or [p.get("dx", p.get("length", 1)), p.get("dy", p.get("height", 1)),
+                             p.get("dz", p.get("thickness", 1))]
+    try:
+        scale = 1.0
+        for d in dims[:3]:
+            scale *= max(float(d), 1.0)
+        if p.get("count"):
+            scale *= float(p["count"])
+    except (TypeError, ValueError):
+        scale = 1.0
+    x.append(math.log1p(max(scale - 1.0, 0.0)))
+    return x
+
+
+def _mat_inv(m: list[list[float]]) -> list[list[float]]:
+    """Gauss-Jordan 求逆（带部分主元），纯 python，d=7 足够快。"""
+    n = len(m)
+    a = [row[:] + [1.0 if i == j else 0.0 for j in range(n)] for i, row in enumerate(m)]
+    for col in range(n):
+        piv = max(range(col, n), key=lambda r: abs(a[r][col]))
+        if abs(a[piv][col]) < 1e-12:
+            raise ValueError("singular matrix")
+        a[col], a[piv] = a[piv], a[col]
+        d = a[col][col]
+        a[col] = [v / d for v in a[col]]
+        for r in range(n):
+            if r != col and a[r][col]:
+                f = a[r][col]
+                a[r] = [v - f * w for v, w in zip(a[r], a[col])]
+    return [row[n:] for row in a]
+
+
+class _CascadeLinUCB:
+    """两臂 LinUCB；状态持久化 runtime/cascade_router.json（A/b/计数/tau/alpha）。"""
+
+    def __init__(self) -> None:
+        self.A: dict[str, list[list[float]]] = {}
+        self.b: dict[str, list[float]] = {}
+        self.n: dict[str, int] = {a: 0 for a in CASCADE_ARMS}
+        self.tau = CASCADE_TAU_DEFAULT
+        self.alpha = CASCADE_ALPHA_DEFAULT
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            if CASCADE_STATE_PATH.exists():
+                d = json.loads(CASCADE_STATE_PATH.read_text(encoding="utf-8"))
+                self.A = d.get("A", {})
+                self.b = d.get("b", {})
+                self.n = {a: int(d.get("n", {}).get(a, 0)) for a in CASCADE_ARMS}
+                self.tau = float(d.get("tau", CASCADE_TAU_DEFAULT))
+                self.alpha = float(d.get("alpha", CASCADE_ALPHA_DEFAULT))
+        except Exception:
+            pass  # 状态损坏 → 冷启动重算，绝不阻塞
+
+    def _save(self) -> None:
+        try:
+            CASCADE_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = CASCADE_STATE_PATH.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"A": self.A, "b": self.b, "n": self.n,
+                                       "tau": self.tau, "alpha": self.alpha},
+                                      ensure_ascii=False), encoding="utf-8")
+            tmp.replace(CASCADE_STATE_PATH)
+        except Exception:
+            pass
+
+    def _dims_ok(self, arm: str, d: int) -> bool:
+        m = self.A.get(arm)
+        return isinstance(m, list) and len(m) == d and all(len(r) == d for r in m)
+
+    def select(self, x: list[float], alpha: float | None = None) -> dict[str, Any]:
+        """LinUCB 决策。student_first 红利恒 0（探索加权修正）。"""
+        d = len(x)
+        alpha = self.alpha if alpha is None else float(alpha)
+        out: dict[str, Any] = {"scores": {}, "bonus": {}, "p_mean": {}, "samples": dict(self.n)}
+        best, best_arm = -1e18, CASCADE_ARMS[0]
+        for arm in CASCADE_ARMS:
+            score, bonus, p_mean = 0.0, 0.0, 0.0
+            if self._dims_ok(arm, d) and self.n[arm] > 0:
+                A = self.A[arm]
+                b = self.b[arm]
+                try:
+                    inv = _mat_inv(A)
+                    w = [sum(inv[i][j] * b[j] for j in range(d)) for i in range(d)]
+                    p_mean = sum(w[i] * x[i] for i in range(d))
+                    xA = [sum(x[i] * inv[i][j] for i in range(d)) for j in range(d)]
+                    u = math.sqrt(max(sum(xA[j] * x[j] for j in range(d)), 0.0))
+                    if arm == "teacher_direct":  # 探索加权修正：红利只给教师臂
+                        bonus = alpha * u
+                    score = p_mean + bonus
+                except (ValueError, ZeroDivisionError):
+                    score, p_mean, bonus = 0.0, 0.0, alpha if arm == "teacher_direct" else 0.0
+            elif arm == "teacher_direct":
+                bonus = alpha  # 冷启动：无数据 → 教师臂不确定性最大，天然先探索教师
+                score = bonus
+            out["scores"][arm] = round(score, 4)
+            out["bonus"][arm] = round(bonus, 4)
+            out["p_mean"][arm] = round(p_mean, 4)
+            if score > best:
+                best, best_arm = score, arm
+        out["arm"] = best_arm
+        out["method"] = "linucb_cascade"
+        out["tau"] = self.tau
+        out["alpha"] = alpha
+        return out
+
+    def update(self, arm: str, x: list[float], reward: float) -> None:
+        """A += xxᵀ, b += reward·x。reward=0 的不可观察样本只收缩 A 不动 b。"""
+        if arm not in CASCADE_ARMS:
+            return
+        d = len(x)
+        A = self.A.get(arm)
+        if not self._dims_ok(arm, d):
+            A = [[1.0 if i == j else 0.0 for j in range(d)] for i in range(d)]
+            self.A[arm] = A
+            self.b[arm] = [0.0] * d
+        for i in range(d):
+            for j in range(d):
+                A[i][j] += x[i] * x[j]
+        self.b[arm] = [bi + reward * xi for bi, xi in zip(self.b[arm], x)]
+        self.n[arm] = self.n.get(arm, 0) + 1
+        self._save()
+
+
+_CASCADE: _CascadeLinUCB | None = None
+
+
+def _cascade() -> _CascadeLinUCB:
+    global _CASCADE
+    if _CASCADE is None:
+        _CASCADE = _CascadeLinUCB()
+    return _CASCADE
+
+
+def cascade_select(task: dict, alpha: float | None = None) -> dict[str, Any]:
+    """student_first vs teacher_direct 决策（供 mw_plan_student propose 响应）。"""
+    try:
+        return _cascade().select(cascade_features(task), alpha=alpha)
+    except Exception as e:
+        return {"arm": "student_first", "method": "fallback", "error": str(e),
+                "note": "路由器故障回落 student-first（学生提案本身有 validate+dry_run 门控）"}
+
+
+def cascade_update(arm: str, reward: float, task: dict) -> dict[str, Any]:
+    """奖励回流（来自 plan_student.record_feedback 的真值循环）。"""
+    try:
+        c = _cascade()
+        c.update(arm, cascade_features(task), float(reward))
+        return {"ok": True, "arm": arm, "reward": round(float(reward), 4),
+                "samples": dict(c.n), "tau": c.tau}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def cascade_stats() -> dict[str, Any]:
+    """brief.routing 的 cascade 节：臂计数、τ、最近决策状态摘要。"""
+    try:
+        c = _cascade()
+        return {"arms": dict(c.n), "tau": c.tau, "alpha": c.alpha,
+                "state": str(CASCADE_STATE_PATH),
+                "method": "linucb_cascade（探索红利仅 teacher_direct，论文 arXiv:2612.45373 消融）"}
+    except Exception as e:
+        return {"error": str(e)}
