@@ -447,3 +447,21 @@ Windows `ReadDirectoryChangesW` 事件（20 个目录、零轮询、daemon 线�
 
 **遗留（非本轮范围）**：完整 UI 导入的 profile 步骤 `{"text": "模型"}` 在资源库弹窗里当前匹配不到，
 需后续按实际 FGUI 树重标定 `before_file_dialog`；事件驱动层与该 UI 导航解耦，可独立复用。
+
+### 3.14.2 导入路径 FGUI 树重标定（v3 profile）
+
+实测迷你世界 2.8.1 FGUI 树，原 profile 的「资源库 / 模型 / 新建 / 导入」均为误匹配（点到背包弹窗的
+`libBtn` / `lbl_name` 与列表里的「导入过」文本）。真实路径为：
+
+```
+btn_reslib (groot/0/6/15/1/1, GButton)          → 打开资源库（默认「背包」tab）
+m2_cloudBtn (text='云资源', GButton)             → 切「云资源」tab（此时默认分类即「模型」）
+n2 (text='新增', GText, groot/2/0/1/5/2)        → 新增弹窗
+text='导入本地资源' (groot/4/3/5/0/2)           → 系统 choose file 对话框 (#32770)
+```
+
+- `resource_import.default.json` 升 v3，4 步全部带精确 `fgui_name`/`fgui_cls`/`text` 约束，`after_file_dialog` 清空（避免误点无关弹窗的「确定」）。
+- `fgui_client` 新增 `fgui_path`/`fgui_root`/`fgui_cls` 选择器和「模态文件对话框导致的 ui_act 超时」容错（检测到 `#32770` 文件框即视为点击成功）。
+- `winops.find_file_dialog` 识别游戏 Chromium 层的 `"choose file"` 标题，并支持按 `pid` 优先匹配游戏进程对话框。
+- 真机验证：`run_full_import("box.obj")` 4 步全部 `ok=True`，`click_import_local` 弹出文件框，填包成功，事件驱动等待正常执行。
+  示例包 `box.obj/box.png` 未产生落盘模型（导入工具 `data/ugc/tools/ModelImport` 已解压，待换真实合规模型包验证格式），与 FGUI 标定解耦。120 个测试全过。

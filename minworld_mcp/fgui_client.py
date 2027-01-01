@@ -57,12 +57,24 @@ def click_selector(
     idx = min(max(int(index), 0), len(matches) - 1)
     target = matches[idx]
     act = bridge.call("ui_act", {"target": target, "op": "click", "confirm": confirm}, timeout=15)
+    ok = bool(isinstance(act, dict) and act.get("success"))
+    file_dialog_open = False
+    # 点击「导入本地资源」后游戏主线程会进入模态文件对话框，ui_act 可能等不到 Lua 回包；
+    # 若系统文件框已弹出，则视为点击成功，交由后续 fill_file_dialog 接管。
+    if not ok and isinstance(act, dict) and act.get("stage") == "timeout":
+        try:
+            from . import winops
+            file_dialog_open = winops.find_file_dialog(timeout=1.5) is not None
+        except Exception:
+            pass
+        ok = file_dialog_open
     return {
-        "ok": bool(isinstance(act, dict) and act.get("success")),
+        "ok": ok,
         "method": "fgui_simulateClick",
         "matched_count": len(matches),
         "target": target,
         "act_result": act,
+        "file_dialog_open": file_dialog_open,
         "inside_lua": True,
         "bypass_uipi": True,
     }
@@ -87,7 +99,9 @@ def run_semantic_steps(
                 sel = {
                     "text": step.get("fgui_text") or step.get("text"),
                     "name": step.get("name") if step.get("match_by_name") else step.get("fgui_name"),
-                    "cls": step.get("cls"),
+                    "cls": step.get("fgui_cls") or step.get("cls"),
+                    "path": step.get("fgui_path"),
+                    "root": step.get("fgui_root"),
                 }
                 # 兼容 {"name":"open_btn"} 仅作步骤备注的写法：只有 match_by_name 时才拿 name 匹配
                 sel = {k: v for k, v in sel.items() if v}

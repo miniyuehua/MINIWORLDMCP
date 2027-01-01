@@ -559,28 +559,37 @@ def _walk_children(hwnd: int) -> list[int]:
     return out
 
 
-def find_file_dialog(timeout: float = 15.0) -> int | None:
+def find_file_dialog(timeout: float = 15.0, pid: int | None = None) -> int | None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        candidates = []
         for w in list_windows():
             try:
-                if win32gui.GetClassName(w["hwnd"]) == "#32770":
-                    t = w["title"]
-                    # 常见打开文件对话框标题
-                    if any(k in t for k in ("打开", "Open", "选择", "导入")) or t == "":
-                        return w["hwnd"]
+                cls = w.get("class") or win32gui.GetClassName(w["hwnd"])
+                if cls != "#32770":
+                    continue
+                t = w["title"]
+                tl = t.lower()
+                # 常见打开文件对话框标题（迷你世界 Chromium 层使用 "choose file"）
+                if any(k in tl for k in ("打开", "open", "选择", "导入", "choose file", "browse")) or t == "":
+                    if pid is not None and w.get("pid") != pid:
+                        continue
+                    candidates.append((0 if pid is not None and w.get("pid") == pid else 1, w["hwnd"]))
             except Exception:
                 continue
+        if candidates:
+            candidates.sort()
+            return candidates[0][1]
         time.sleep(0.2)
     return None
 
 
-def fill_file_dialog(file_path: str, timeout: float = 20.0) -> dict[str, Any]:
+def fill_file_dialog(file_path: str, timeout: float = 20.0, pid: int | None = None) -> dict[str, Any]:
     """Locate standard Windows Open dialog, fill filename and press Open (IDOK)."""
     abs_path = str(Path(file_path).resolve())
     if not Path(abs_path).exists():
         raise FileNotFoundError(abs_path)
-    dlg = find_file_dialog(timeout=timeout)
+    dlg = find_file_dialog(timeout=timeout, pid=pid)
     if not dlg:
         raise TimeoutError(f"在 {timeout}s 内未检测到系统文件打开对话框")
 

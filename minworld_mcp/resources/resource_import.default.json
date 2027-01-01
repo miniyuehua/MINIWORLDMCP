@@ -1,16 +1,14 @@
 {
-  "version": 2,
+  "version": 3,
   "calibrated": false,
-  "comment": "v2 坐标体系：优先 FGUI 语义选择器（action=fgui_click + text，按按钮文字在引擎界面树中定位并内部 simulateClick，不怕分辨率/DPI变化、不受 UIPI 限制）；fallback 为 Win32 客户区物理像素归一化坐标（仅 calibrated=true 或显式传入 ui_steps 时启用）。",
+  "comment": "v3 实测标定（迷你世界 2.8.1 FGUI 树）：btn_reslib 进入资源库 -> m2_cloudBtn 切云资源 -> n2(新增) -> 导入本地资源 -> 系统 choose file 对话框。语义选择器支持 text/fgui_name/fgui_cls/fgui_path 精确约束，避免误点同名文本。",
   "before_file_dialog": [
-    {"name": "open_resource_center", "action": "fgui_click", "text": "资源库", "wait_timeout_sec": 8, "wait_sec": 1.5, "fallback": {"x": 0.95, "y": 0.08}},
-    {"name": "select_model_tab", "action": "fgui_click", "text": "模型", "wait_timeout_sec": 6, "wait_sec": 0.8, "fallback": {"x": 0.14, "y": 0.20}},
-    {"name": "click_new_model", "action": "fgui_click", "text": "新建", "wait_timeout_sec": 6, "wait_sec": 0.8, "fallback": {"x": 0.90, "y": 0.88}},
-    {"name": "click_import_external", "action": "fgui_click", "text": "导入", "wait_timeout_sec": 6, "wait_sec": 1.5, "fallback": {"x": 0.86, "y": 0.93}}
+    {"name": "open_resource_center", "action": "fgui_click", "fgui_name": "btn_reslib", "fgui_cls": "miniui.GButton", "wait_timeout_sec": 8, "wait_sec": 0.6},
+    {"name": "switch_cloud_tab", "action": "fgui_click", "text": "云资源", "fgui_cls": "miniui.GButton", "wait_timeout_sec": 6, "wait_sec": 0.6},
+    {"name": "click_add_model", "action": "fgui_click", "fgui_name": "n2", "text": "新增", "wait_timeout_sec": 6, "wait_sec": 0.6},
+    {"name": "click_import_local", "action": "fgui_click", "text": "导入本地资源", "wait_timeout_sec": 6, "wait_sec": 0.6}
   ],
-  "after_file_dialog": [
-    {"name": "confirm_import", "action": "fgui_click", "text": "确定", "wait_timeout_sec": 5, "wait_sec": 3.0, "optional": true, "fallback": {"action": "click", "x": 0.63, "y": 0.78}}
-  ],
+  "after_file_dialog": [],
   "copy_id_steps": [],
   "import_start_timeout_ms": 1500,
   "import_event_timeout_ms": 12000,
