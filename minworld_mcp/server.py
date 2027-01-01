@@ -19,7 +19,7 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 
-from . import asset_registry, input_helper, launcher, native_bridge, native_ops, quick_ops, route_c_local, session_cache, winops
+from . import asset_registry, input_helper, launcher, native_bridge, native_ops, quick_ops, route_c_local, session_cache, ui_fallback, winops
 from .config import RUNTIME_DIR, get_config, update_config
 from .model_tools import candidate_model_strings
 
@@ -95,6 +95,12 @@ _NEXT_HINTS: dict[str, list[str]] = {
     "mw_native_block_write": [
         "坐标回读验证用 mw_block_get；重复写入复用返回结果中的 obj 地址",
         "多模型+地形一次提交可用 mw_scene_commit",
+    ],
+    "mw_ui_tree_probe": [
+        "确认控件存在后，用 mw_ui_fallback(steps=[...], reason='API 失效原因', confirm=True) 执行应急操作",
+    ],
+    "mw_ui_fallback": [
+        "应急完成后尽快回到纯 API 主链；用 mw_native_status 核对 ui_timeouts 是否增长",
     ],
     "mw_model_import": [
         "同一源文件再次导入会自动命中资产登记表并做几何验证挂载",
@@ -458,6 +464,55 @@ def mw_ui_screenshot(hwnd: int = 0, scope: str = "client") -> Any:
         return _respond("mw_ui_screenshot", {"ok": False, "success": False, "error": _err("EXEC_FAILED", str(e))}, started=started)
     out = {"ok": True, "screenshot_path": str(path) if path else None, "window_rect": meta, "coord_space": meta["coord_space"]}
     return _respond("mw_ui_screenshot", out, images=[_img_content(png_bytes)], started=started)
+
+
+# ============================================================================
+# 6.5 应急 UI 备选通道（FGUI 语义优先；仅在纯 API 失效/超时后使用，强制门控）
+# ============================================================================
+@mcp.tool(annotations=RO)
+def mw_ui_tree_probe(name: str = "", text: str = "", cls: str = "", path: str = "",
+                     root: str = "", limit: int = 20, mark: bool = False) -> Any:
+    """【应急 UI 备选·只读诊断】在 FGUI 界面树中按 text/name/cls/path 语义查找控件（不点击、不写入）。
+
+    用途：纯 API 失效或等待超时前，先探测 UI 备选通道是否可行（桥是否存活、目标控件是否在树上）。
+    mark=True 时附带 Set-of-Mark 编号标注截图（client_px 像素空间）。真正执行点击/输入用 mw_ui_fallback（需 confirm+reason）。"""
+    started = time.monotonic()
+    sel = {k: v for k, v in {"name": name, "text": text, "cls": cls, "path": path, "root": root}.items() if v}
+    bridge = native_ops.NativeBridgeAdapter()
+    matches = ui_fallback.find_nodes(bridge, sel, limit=max(1, int(limit)))
+    out: dict[str, Any] = {
+        "ok": True, "via": "ui_tree_probe", "selector": sel,
+        "matched_count": len(matches), "matches": matches[: max(1, int(limit))],
+        "bridge_health": ui_fallback.bridge_health(),
+    }
+    if mark and matches:
+        try:
+            png, meta = ui_fallback.capture_game_screenshot(bridge, mark_targets=matches)
+            out["screenshot_meta"] = {k: meta.get(k) for k in ("source", "image_size", "pixel_space")}
+            out["marks"] = meta.get("marks", [])
+        except Exception as e:
+            out["mark_error"] = str(e)
+            return _respond("mw_ui_tree_probe", out, started=started)
+        return _respond("mw_ui_tree_probe", out, images=[_img_content(png)], started=started)
+    return _respond("mw_ui_tree_probe", out, started=started)
+
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def mw_ui_fallback(steps: list[dict[str, Any]] | None = None, reason: str = "",
+                   confirm: bool = False, hwnd: int = 0) -> Any:
+    """【应急 UI 备选·写操作】仅在纯 API 完全失效或等待超时后使用：执行标定 FGUI 语义步骤。
+
+    步骤 action：fgui_click / fgui_wait / fgui_set / fill_file_dialog / click|key|hotkey（Win32 显式兜底）。
+    强制门控：必须 confirm=True 且给非空 reason（写入返回与审计）；环境变量 MW_UI_FALLBACK=0 可整体停用。
+    升级原则：语义选择器（按钮文字/名称/类名/路径）优先，盲坐标仅作步骤内显式 fallback，绝不静默盲点。"""
+    started = time.monotonic()
+    res = ui_fallback.execute_fallback_steps(
+        native_ops.NativeBridgeAdapter(), list(steps or []), reason=reason,
+        confirm=confirm, hwnd=hwnd or None,
+    )
+    if not res.get("ok") and res.get("error_code") in ui_fallback.GATE_ERROR_CODES:
+        return _respond("mw_ui_fallback", res, is_error=True, started=started)
+    return _respond("mw_ui_fallback", res, started=started)
 
 
 # ============================================================================

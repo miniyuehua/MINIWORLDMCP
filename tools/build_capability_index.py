@@ -4,7 +4,7 @@
 为什么做成生成器：手工维护工具索引表必然随代码修改而失真。本脚本直接从
 `minworld_mcp/server.py` 用 AST 提取所有 `@mcp.tool` 函数的精确参数签名，与内置
 `TOOL_META`（用途/分组/示例元数据）做严格集合比对后同时生成：
-  - `docs/capability_index.md`（人读：进度快照 + 37 工具索引 + Python API + 离线工具 + 资产路径表）
+  - `docs/capability_index.md`（人读：进度快照 + 39 工具索引 + Python API + 离线工具 + 资产路径表）
   - `runtime/capability_index.json`（机器读：供 agent 直接读取工具签名与文件路径）
 单测 `tests/test_capability_index.py` 强制磁盘文件与生成结果一致，防止索引过期。
 
@@ -87,6 +87,11 @@ TOOL_META = {
     "mw_mcp_audit_log": ("观察与配置审计", "查询 MCP 工具调用审计日志（最近 N 条、可按 tool 过滤失败项）", False, 'mw_mcp_audit_log(limit=20, only_failed=True)'),
     "mw_get_config": ("观察与配置审计", "读取当前 MCP 配置（路径、超时、护栏等）", False, 'mw_get_config()'),
     "mw_update_config": ("观察与配置审计", "更新白名单内的配置项（非法键会被拒绝）", False, 'mw_update_config(updates={"poll_interval": 0.3})'),
+    # 7. 应急 UI 备选（FGUI 通道；仅 API 失效/超时后使用，强制门控）
+    "mw_ui_tree_probe": ("应急 UI 备选（FGUI 通道）", "【应急备选·只读诊断】API 失效/超时前探测 FGUI 树：按 text/name/cls/path 语义查找控件（不点击）；mark=True 附 Set-of-Mark 编号标注截图", False,
+                        'mw_ui_tree_probe(text="导入本地资源")'),
+    "mw_ui_fallback": ("应急 UI 备选（FGUI 通道）", "【应急备选·写操作】API 完全失效或超时后执行标定 FGUI 语义步骤（fgui_click/fgui_wait/fgui_set/fill_file_dialog/Win32 显式兜底）；强制 confirm=True + 非空 reason 审计；MW_UI_FALLBACK=0 全局停用", True,
+                      'mw_ui_fallback(steps=[{"action": "fgui_click", "text": "确定"}], reason="纯API导入超时", confirm=True)'),
 }
 
 PYTHON_APIS = [
@@ -126,6 +131,10 @@ PYTHON_APIS = [
      "signature": "check(bridge_policy=None, rtti=None) / load_kb()",
      "interpreter": ".venv", "path": "minworld_mcp/slot_policy.py",
      "summary": "核对在线桥槽位白名单与 slot_semantics.json 知识库一致性，返回自愈建议"},
+    {"module": "minworld_mcp.ui_fallback", "func": "adaptive / execute_fallback_steps",
+     "signature": "adaptive(api_fn, ui_steps=None, reason='', confirm=False, max_wait_s=10.0, hwnd=None, bridge=None) / execute_fallback_steps(bridge, steps, reason, confirm=False, hwnd=None)",
+     "interpreter": ".venv", "path": "minworld_mcp/ui_fallback.py",
+     "summary": "适应性 UI 备选：API 先行+超时/失败兜底 FGUI 语义步骤（confirm+reason 门控，MW_UI_FALLBACK=0 停用；语义选择器优先、盲坐标仅显式 fallback）"},
 ]
 
 OFFLINE_TOOLS = [
@@ -171,7 +180,7 @@ KEY_FILES = [
     {"path": "docs/capability_index.md", "git": True, "kind": "任务进度与工具索引（人读）",
      "purpose": "本文件：由 tools/build_capability_index.py 生成，勿手改工具表"},
     {"path": "runtime/capability_index.json", "git": True, "kind": "工具与资产索引（机器读）",
-     "purpose": "37 个工具精确签名与元数据 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取"},
+     "purpose": "39 个工具精确签名与元数据 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取"},
     {"path": "docs/route_c_progress.md", "git": True, "kind": "任务进度主档",
      "purpose": "当前阶段状态、纯 API 标准序列、方法论与近期进展流水"},
     {"path": "runtime/route_c_progress.json", "git": True, "kind": "REA 机器进度台账",
@@ -195,11 +204,11 @@ KEY_FILES = [
 ]
 
 REMOVED_CAPABILITIES = {
-    "reason": "2027-01-01 架构收敛：删除低能、不抗版本更新（像素/UI/硬编码地址盲调）与重复的通道能力；MCP 工具由 88 精简至 37，全部保留在 git 历史（提交前版本）可追溯，但禁止把旧通道当主链恢复。",
+    "reason": "2027-01-01 架构收敛：删除低能、不抗版本更新（像素/UI/硬编码地址盲调）与重复的通道能力；MCP 工具由 88 精简至 37，随后按用户指令把 FGUI 适应性保留为门控应急备选（模块 ui_fallback.py + mw_ui_tree_probe / mw_ui_fallback），现行共 39。全部保留在 git 历史（提交前版本）可追溯，但禁止把旧通道当主链恢复。",
     "removed_mcp_tools_groups": {
         "Lua 重复入口与 7800 盲发回退": ["mw_lua_run", "mw_native_lua（功能并入 mw_lua_exec 的 session 参数）", "MW_7800_FALLBACK 环境变量默认回退逻辑", "native_bridge.try_lua", "ensure_injected 里的 official_bridge.lua_run 探活兜底"],
         "7800 HTTP 三套重复客户端": ["mw_7800_status/resources/prefabs/node/component/property_set/ui/blueprints/script_set", "mw_official_mcp_status", "mw_official_mcp_call", "对应模块 minworld_mcp/official_bridge.py 与 official_mcp.py（已 git rm）"],
-        "FGUI 与 Win32 UI 点击驱动": ["mw_fgui_probe/snapshot/find/hit/act", "mw_ui_click/hotkey/type_text/fill_file_dialog/coord_convert/list_windows/ui_shot", "mw_world_to_screen/world_coords/axis_marker", "mw_input_helper 工具包装", "模块 fgui_client.py 已 git rm"],
+        "FGUI 与 Win32 UI 点击驱动": ["mw_fgui_probe/snapshot/find/hit/act（独立工具包装删；语义算子经 ui_fallback 模块以门控方式恢复）", "mw_ui_click/hotkey/type_text/fill_file_dialog/coord_convert/list_windows/ui_shot", "mw_world_to_screen/world_coords/axis_marker", "mw_input_helper 工具包装", "模块 fgui_client.py 已重构为门控备选 minworld_mcp/ui_fallback.py（语义优先+confirm/reason 门控，非主链，仅 API 失效/超时兜底）"],
         "FGUI 模型导入与碎零件包装": ["mw_model_prepare_package", "mw_model_import_auto", "mw_model_quick（MCP 包装删除，纯路线 C 逻辑保留在 quick_ops.model_quick）", "mw_model_import_local_api（更名 mw_model_import）", "mw_model_discover_candidates", "mw_save_import_profile", "mw_model_attach/remove_part/play_anim", "mw_item_add_part/del_part", "模块 importer.py 与 import_events.py（已 git rm）"],
         "裸内存/盲虚表探针与日志噪音": ["mw_native_callv", "mw_native_callv_slot", "mw_native_probe", "mw_native_objects（工具包装删；session_cache 内部 Python 调用保留以解析 World 句柄）", "mw_native_api（深扫 _G 触发 __index 风险）", "mw_native_modules/capabilities/logs/clear_logs/log_event/stream/watch"],
     },
@@ -212,7 +221,7 @@ PROGRESS_SNAPSHOT = {
     "closed_obligations": ["RC-O1", "RC-O2", "RC-O3", "RC-O4", "RC-O5", "RC-O6", "BOOT-O1"],
     "route_c_stages": "Stage 1–5 全部 verified（OBJ 通道纯 API 本地导入→加密→零上传注册→真实几何挂载→安全清理全闭环）",
     "login_bootstrap": "桥 v2.7.7 + session_bootstrap.py 冷启动到地图编辑态实测 45.5s，ui_timeouts=0",
-    "mcp_surface": "88 -> 37 个纯 API 高价值工具，pytest 全绿（含 wheel 隔离与 stdio 37 工具契约测试）",
+    "mcp_surface": "88 -> 39 个工具（37 个纯 API + 2 个门控应急 FGUI 备选 mw_ui_tree_probe/mw_ui_fallback），pytest 全绿（含 wheel 隔离与 stdio 工具契约测试）",
     "open_items_non_blocking": [
         "OMOD 通道（assetType=1，根目录 body.omod，ModelImportExe .mesh 产物可能归属此通道）尚未打通 —— 可选扩展",
         ".fbx 直接路线 C 未封装（当前先离线转 .obj 或 .glb，.glb 已内置支持） —— 可选扩展",

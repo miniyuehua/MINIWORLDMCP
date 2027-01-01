@@ -186,3 +186,10 @@ for needle in [b"body.omod"]:
 2. **`docs/high_value_knowledge.md`**：同步更新 §1.3 / §3 地址表与密码值（如果密码真变了，必须写清验证样本）。注意删掉旧 `runtime/exact_bindings.json` 的过时假设：它是运行时观测产物，版本更新后如运行时发现键/绑定不一致需重新导出校准。
 3. **`runtime/route_c_progress.json` / `docs/route_c_progress.md`**：用 `minworld_mcp.progress_ledger.record_progress(...)`（或 `PYTHONPATH=.` 调 Python 脚本写入）更新 `subject_identities` 的 DLL SHA256、`key_mappings` 里所有记了 RVA 的映射项，并把本次重算遇到的坑追加到进展流水。**写含 Markdown 反引号的文本时一律落盘 `.py` 脚本执行，绝不放进 bash 双引号 `python -c "..."`（bash 会吞反引号内容）**。
 4. `pytest tests/ -q`（`.venv` Python）全绿后 `git commit` 并推送（若推送报 schannel 吊销检查失败，用 `git -c http.sslBackend=openssl -c http.sslCAInfo="$USERPROFILE/.workbuddy/system-ca-bundle.pem" push` 一次性参数）。
+
+## 10. 应急 UI 备选通道的版本更新重校准
+
+FGUI 应急备选（`minworld_mcp/ui_fallback.py`，工具 `mw_ui_tree_probe` / `mw_ui_fallback`）在版本更新后可能因界面改版而语义选择器失配，重校准路线：
+1. 只读探测：`mw_ui_tree_probe(text="导入本地资源")` 等关键按钮文字，确认控件仍在 FGUI 树上（新版可能改文案/类名/路径）。
+2. 失配处理：更新 `minworld_mcp/resources/resource_import.default.json`（v4 档案 `before_file_dialog` / `after_file_dialog` 步骤）的 `text/fgui_name/fgui_cls/fgui_path`；路径可用 `mw_ui_tree_probe` 实时返回的 `path` 刷新。
+3. 门控不变：无论怎么改步骤，`mw_ui_fallback` 仍强制 `confirm=True` + 非空 `reason`；`MW_UI_FALLBACK=0` 仍可整体停用。备选通道永远不进主链，版本重算主路线仍是第 3 节的 `version_rebase.py`。

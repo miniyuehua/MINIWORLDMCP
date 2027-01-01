@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "generator": "tools/build_capability_index.py（请勿手改本 JSON 与对应 md 的工具表；改 TOOL_META 后重跑生成器）",
-  "mcp_tool_count": 37,
+  "mcp_tool_count": 39,
   "mcp_tools": [
     {
       "name": "mw_ping",
@@ -298,6 +298,22 @@
       "summary": "更新白名单内的配置项（非法键会被拒绝）",
       "confirm_required": false,
       "example": "mw_update_config(updates={\"poll_interval\": 0.3})"
+    },
+    {
+      "name": "mw_ui_tree_probe",
+      "group": "应急 UI 备选（FGUI 通道）",
+      "signature": "mw_ui_tree_probe(name='', text='', cls='', path='', root='', limit=20, mark=False)",
+      "summary": "【应急备选·只读诊断】API 失效/超时前探测 FGUI 树：按 text/name/cls/path 语义查找控件（不点击）；mark=True 附 Set-of-Mark 编号标注截图",
+      "confirm_required": false,
+      "example": "mw_ui_tree_probe(text=\"导入本地资源\")"
+    },
+    {
+      "name": "mw_ui_fallback",
+      "group": "应急 UI 备选（FGUI 通道）",
+      "signature": "mw_ui_fallback(steps=None, reason='', confirm=False, hwnd=0)",
+      "summary": "【应急备选·写操作】API 完全失效或超时后执行标定 FGUI 语义步骤（fgui_click/fgui_wait/fgui_set/fill_file_dialog/Win32 显式兜底）；强制 confirm=True + 非空 reason 审计；MW_UI_FALLBACK=0 全局停用",
+      "confirm_required": true,
+      "example": "mw_ui_fallback(steps=[{\"action\": \"fgui_click\", \"text\": \"确定\"}], reason=\"纯API导入超时\", confirm=True)"
     }
   ],
   "python_apis": [
@@ -372,6 +388,14 @@
       "interpreter": ".venv",
       "path": "minworld_mcp/slot_policy.py",
       "summary": "核对在线桥槽位白名单与 slot_semantics.json 知识库一致性，返回自愈建议"
+    },
+    {
+      "module": "minworld_mcp.ui_fallback",
+      "func": "adaptive / execute_fallback_steps",
+      "signature": "adaptive(api_fn, ui_steps=None, reason='', confirm=False, max_wait_s=10.0, hwnd=None, bridge=None) / execute_fallback_steps(bridge, steps, reason, confirm=False, hwnd=None)",
+      "interpreter": ".venv",
+      "path": "minworld_mcp/ui_fallback.py",
+      "summary": "适应性 UI 备选：API 先行+超时/失败兜底 FGUI 语义步骤（confirm+reason 门控，MW_UI_FALLBACK=0 停用；语义选择器优先、盲坐标仅显式 fallback）"
     }
   ],
   "offline_tools": [
@@ -465,7 +489,7 @@
       "path": "runtime/capability_index.json",
       "git": true,
       "kind": "工具与资产索引（机器读）",
-      "purpose": "37 个工具精确签名与元数据 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取"
+      "purpose": "39 个工具精确签名与元数据 + Python API + 离线工具 + 核心文件路径，供 agent 直接程序读取"
     },
     {
       "path": "docs/route_c_progress.md",
@@ -545,7 +569,7 @@
     ],
     "route_c_stages": "Stage 1–5 全部 verified（OBJ 通道纯 API 本地导入→加密→零上传注册→真实几何挂载→安全清理全闭环）",
     "login_bootstrap": "桥 v2.7.7 + session_bootstrap.py 冷启动到地图编辑态实测 45.5s，ui_timeouts=0",
-    "mcp_surface": "88 -> 37 个纯 API 高价值工具，pytest 全绿（含 wheel 隔离与 stdio 37 工具契约测试）",
+    "mcp_surface": "88 -> 39 个工具（37 个纯 API + 2 个门控应急 FGUI 备选 mw_ui_tree_probe/mw_ui_fallback），pytest 全绿（含 wheel 隔离与 stdio 工具契约测试）",
     "open_items_non_blocking": [
       "OMOD 通道（assetType=1，根目录 body.omod，ModelImportExe .mesh 产物可能归属此通道）尚未打通 —— 可选扩展",
       ".fbx 直接路线 C 未封装（当前先离线转 .obj 或 .glb，.glb 已内置支持） —— 可选扩展",
@@ -555,7 +579,7 @@
     ]
   },
   "removed_capabilities": {
-    "reason": "2027-01-01 架构收敛：删除低能、不抗版本更新（像素/UI/硬编码地址盲调）与重复的通道能力；MCP 工具由 88 精简至 37，全部保留在 git 历史（提交前版本）可追溯，但禁止把旧通道当主链恢复。",
+    "reason": "2027-01-01 架构收敛：删除低能、不抗版本更新（像素/UI/硬编码地址盲调）与重复的通道能力；MCP 工具由 88 精简至 37，随后按用户指令把 FGUI 适应性保留为门控应急备选（模块 ui_fallback.py + mw_ui_tree_probe / mw_ui_fallback），现行共 39。全部保留在 git 历史（提交前版本）可追溯，但禁止把旧通道当主链恢复。",
     "removed_mcp_tools_groups": {
       "Lua 重复入口与 7800 盲发回退": [
         "mw_lua_run",
@@ -571,11 +595,11 @@
         "对应模块 minworld_mcp/official_bridge.py 与 official_mcp.py（已 git rm）"
       ],
       "FGUI 与 Win32 UI 点击驱动": [
-        "mw_fgui_probe/snapshot/find/hit/act",
+        "mw_fgui_probe/snapshot/find/hit/act（独立工具包装删；语义算子经 ui_fallback 模块以门控方式恢复）",
         "mw_ui_click/hotkey/type_text/fill_file_dialog/coord_convert/list_windows/ui_shot",
         "mw_world_to_screen/world_coords/axis_marker",
         "mw_input_helper 工具包装",
-        "模块 fgui_client.py 已 git rm"
+        "模块 fgui_client.py 已重构为门控备选 minworld_mcp/ui_fallback.py（语义优先+confirm/reason 门控，非主链，仅 API 失效/超时兜底）"
       ],
       "FGUI 模型导入与碎零件包装": [
         "mw_model_prepare_package",

@@ -48,6 +48,8 @@ EXPECTED_TOOLS = {
     "mw_scene_commit",
     "mw_spawn_prefab",
     "mw_ui_screenshot",
+    "mw_ui_fallback",
+    "mw_ui_tree_probe",
     "mw_update_config",
 }
 
@@ -74,7 +76,7 @@ async def _run_client_test(tmp_dir: Path):
 
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
-            assert len(names) == 37
+            assert len(names) == 39
             assert "mw_model_import" in names and "mw_model_local_remove" in names
             assert names == EXPECTED_TOOLS, f"tool set mismatch: extra={names - EXPECTED_TOOLS}, missing={EXPECTED_TOOLS - names}"
             assert not (names & REMOVED_FILE_BRIDGE_TOOLS)

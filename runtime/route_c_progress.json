@@ -3,8 +3,8 @@
   "project": "MINIWORLDMCP Route C (offline model import -> local .uasset -> local registration -> local mesh load, zero UI / zero cloud upload)",
   "rea_reference": "https://github.com/morluto/rea (evidence_format:2 concepts, residual unknowns, reconstruction obligation ledgers, guided workflow check-first)",
   "created_at": "2027-01-01 19:16:06",
-  "updated_at": "2027-01-01 22:06:27",
-  "current_focus": "Architecture converged to 37 pure-API MCP tools (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
+  "updated_at": "2027-01-01 22:25:25",
+  "current_focus": "Architecture converged to 37 pure-API MCP tools + 2 gated emergency FGUI fallback tools (39 total) (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
   "subject_identities": {
     "libSandboxGame.dll": {
       "path": "D:/花生搬家/miniworldLauncher/libSandboxGame.dll",
@@ -204,6 +204,18 @@
         "D:/Project/MIINIWORLD/MINIWORLDMCP/runtime/version_rebase_report.json"
       ],
       "recorded_at": "2027-01-01 22:06:27"
+    },
+    {
+      "evidence_id": "EV-UI-FALLBACK-ADAPTIVE",
+      "kind": "code_and_live_probe",
+      "status": "verified",
+      "summary": "ui_fallback 门控/自适应单测 11 项通过；真实游戏只读 ui_find 语义探测成功；stdio 契约 39 工具一致",
+      "paths": [
+        "D:/Project/MIINIWORLD/MINIWORLDMCP/minworld_mcp/ui_fallback.py",
+        "D:/Project/MIINIWORLD/MINIWORLDMCP/tests/test_ui_fallback.py",
+        "D:/Project/MIINIWORLD/MINIWORLDMCP/minworld_mcp/resources/resource_import.default.json"
+      ],
+      "recorded_at": "2027-01-01 22:25:25"
     }
   ],
   "obligations": [
@@ -382,7 +394,7 @@
     ],
     "host_model_restore_reverse_order": "cmp:SetCustomModel(true); cmp:SetModel(origModel); sleep(1.2); cmp:SetCustomModel(origCustom)",
     "methodology_and_compaction_recovery_protocol": "docs/route_c_progress.md 末尾「方法论与上下文压缩恢复/定期回看协议」（含 A 突破/工具落盘规则、B 定期回看节奏、C 路线 C 方法论速查、D 压缩恢复步骤）",
-    "mcp_tool_count": 37,
+    "mcp_tool_count": 39,
     "mcp_tool_surface_policy": "pure_api_only_37_tools_no_7800_no_fgui_no_unverified_slot",
     "mcp_tool_renames_current": {
       "mw_model_import_local_api": "mw_model_import",
@@ -405,6 +417,16 @@
       "system_python": "有 capstone，无 pytest/pywin32：跑 tools/version_rebase.py、extract_lua_bindings.py（--auto-range）、vtable_disasm.py",
       "repo_venv_python": ".venv/Scripts/python.exe 有 pywin32，无 capstone：跑 pytest（PYTHONPATH=.）与桥调用",
       "git_push_via_sandbox_proxy": "git -c http.sslBackend=openssl -c http.sslCAInfo=\"C:/Users/www/.workbuddy/system-ca-bundle.pem\" push origin main"
+    },
+    "ui_fallback_policy": {
+      "trigger": "仅纯 API 完全失效（NATIVE_BRIDGE_UNAVAILABLE/异常/ok=False）或超过 max_wait_s 后",
+      "gate_codes": [
+        "UI_FALLBACK_DISABLED",
+        "UI_FALLBACK_NOT_CONFIRMED",
+        "REASON_REQUIRED"
+      ],
+      "kill_switch_env": "MW_UI_FALLBACK=0",
+      "selector_priority": "语义(text/name/cls/path)优先；盲坐标仅步骤内显式 fallback"
     }
   },
   "reusable_assets_and_mappings_index": [
@@ -569,6 +591,11 @@
       "time": "2027-01-01 22:06:27",
       "title": "架构收敛：MCP 88→37 纯 API 工具、删除 5 个 UI/云/7800 模块、建成高价值资产册/索引/版本重算工具链",
       "summary": "按用户 2027-01-01 指令完成四项交付：① 高价值未公开资产独立成册 docs/high_value_knowledge.md（ZipCrypto 密码 M1N1w;,UGC_aSS5t 及 15 字符 mov dl + lea 't' 构造、官方 OBJ body.obj+body.png 格式、Lua↔C 2007 绑定与自动注册区间定位、FR2 opcode、World:85 等槽位、mrm:EncryptFile/AddNewResource 精确参数）；② 易调用索引 docs/capability_index.md + runtime/capability_index.json，由 tools/build_capability_index.py 从 server.py AST 生成并单测防漂移；③ 物理删除 official_bridge.py / official_mcp.py / importer.py / import_events.py / fgui_client.py 及 4 个专属测试、mw_lua_exec（原 mw_lua_run）默认 MW_7800_FALLBACK 盲发回退、51 个低能/重复/UI/未确认槽位 MCP 工具；模型导入统一为 mw_model_import；④ 版本重算工具 tools/version_rebase.py + 基线 runtime/version_manifest.json + 手册 docs/version_rebase_playbook.md，实测 11 锚点全部 unchanged_at_rva、密码真解密 verified=True、绑定 2007 对 0 增减。验证：pytest 89 passed, 1 skipped；系统 Python capstone 模式测试通过；build_capability_index --check=True；原生桥只读状态 v2.7.7 / lua_state=true / lua_tid==hwnd_tid=28548 / ui_timeouts=0。"
+    },
+    {
+      "time": "2027-01-01 22:25:25",
+      "title": "FGUI 适应性保留为门控应急备选通道（API 失效/超时兜底）",
+      "summary": "按用户指令把此前删除的 FGUI 自动化能力升级并保留：新模块 minworld_mcp/ui_fallback.py （语义 FGUI 选择器优先 + fill_file_dialog 步骤 + Win32 显式 fallback + Set-of-Mark 截图标注），新增 MCP 工具 mw_ui_tree_probe（只读诊断）与 mw_ui_fallback（写操作，强制 confirm=True + 非空 reason，环境变量 MW_UI_FALLBACK=0 全局停用），以及 adaptive(api_fn, ui_steps, reason, confirm, max_wait_s, bridge) API 先行/超时兜底运行器（API 失败=异常/None/ok=False/超 max_wait_s）。MCP 工具 37→39。验证：pytest 100 passed, 1 skipped；真实游戏只读探测 ui_find text=地图 返回 2 个匹配（含 rect/center/ref/interactive），桥 v2.7.7 lua_tid==hwnd_tid=28548 ui_timeouts=0。"
     }
   ],
   "safety_red_lines": [
