@@ -222,6 +222,18 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 03:53:06 — EV-BRIDGE-278 桥 v2.7.8：窗口枚举取消面积硬否决——最小化状态下首次建 hook/重选窗成功，冷启动 bootstrap 全程最小化 11s 零 nowindow
+
+v2.7.8 改动：enum_windows_cb 取消 area>200x200 硬过滤（IsWindowVisible 保留，面积仅作排序键，Lua 线程归属 +1e12 仍主导 score_of）；BRIDGE_VERSION 2.7.8；clang++ 重编译（sha256 020a8dd1fc01c2f1）。根因修正（对 EV-RECOVER-1 归因的收紧）：最小化本身不影响已建立 hook 的编组（受控实验实证：hook 存活时最小化态 lua+player op 全通）——失效条件仅为「首次建 hook/重选窗恰逢窗口最小化」（03:25:06-03:32:50 8 分钟编组全死的真因）。终极验证：重启游戏→注入前最小化窗口→bootstrap 冷启动全程最小化完成 （hook 直接建于最小化窗口 hwnd=0x740978，登录点击 0.2s/进图 11.0s，logs nowindow=0，ui_timeouts=0）。附带收益：nowindow 自愈（native_ops.dispatch）降级为纯保险层，正常路径不再触发。v2.7.7→2.7.8 引用同步：brief/server/README/capability_index/native_bridge.md。210 passed/1 skipped，46 工具。
+- 新增/更新证据 ID：
+
+
+### 2027-01-02 03:41:52 — EV-RECOVER-1 崩溃恢复链路闭环：nowindow 根因（最小化窗口面积<200x200 被桥枚举拒绝）+ 自愈重试 + mw_session_bootstrap 工具化（44→46 计数真实 46）+ 超时收紧
+
+实验 B 闭环：slot85 写未加载区块=静默丢弃（逐格 ret=0、done=尝试数/failed=失败数、传输 ok=True 不代表成功），传送加载后回读仍 0 证明不排队不物化；已加载后重写 done=2,failed=0 回读精确。实践规则固化注册表。事故崩溃 #3：盲调 World.BindWorldPtr(0xe5bff760)（未确认签名+裸数字）致游戏崩溃——注册表如实记录，教训=T3 级探测也必须先静态/内省取证。本次「进游戏按钮卡死」排查结论：①游戏未崩（进程/桥全活）②根因=窗口最小化（iconic，GetWindowRect 面积 160x27<200x200）→ 桥 enum_windows_cb 拒绝 → UI 线程编组 nowindow → player 等 op 全部失败，看起来像死机；③注入助手启动≠会话恢复——登录/进图自动化（session_bootstrap）需单独驱动，游戏停在登录屏是正常等待而非卡死。三项修复：①native_ops.dispatch nowindow 自愈（restore_game_window 一次+重试一次，实证最小化态 player_pos 自动恢复成功）②新工具 mw_session_bootstrap（T0，45→46）：单命令恢复链 launch→inject→login→enter_map，硬超时 150/60/60s，五类结构化错误（LAUNCH_TIMEOUT/BRIDGE_NOT_READY/LOGIN_TIMEOUT/MAP_ENTER_TIMEOUT/UI_THREAD_BLOCKED）+phases 返回决策层——「等待过长无法返回决策层」的诉求由此闭环（机制本就存在，缺的是 MCP 工具化入口）③bootstrap 超时 240/90/90→150/60/60。恢复实测：注入→登录 4.6s→进图 3.5s 全自动 ~10s。210 passed/1 skipped。
+- 新增/更新证据 ID：
+
+
 ### 2027-01-02 03:13:08 — EV-CACHE-3 教师 few-shot 范例库（exemplars.py 双源合并）+ 四项热路径性能修复（缓存命中 propose 4ms→0.98ms）
 
 教师读缓存落地：minworld_mcp/exemplars.py 合并双源——replay 真值对（完整金标 plan，信任加权 +1.0，runtime/training/replay_buffer.jsonl 实测 9 条 6 student_verified+3 teacher_revision）+ plan_cache 骨架（put_skeleton 现存 example_task）；plan_cache.task_similarity 确定性相似度（类型 2.0 + 键 Jaccard + blockid 0.5 + 数值接近度，零 embedding）。消费入口：①propose 响应在 router=teacher_direct 时自动附 teacher_exemplars(k=2) ②mw_plan_student mode=exemplars 显式查询（45 工具数不变）。性能修复（全部 cProfile 实证）：①route_learner._parse_ledger 账本解析指纹缓存（原每次 suggest 全量重解析 ~1.7ms，stats/suggest_for_recent 同步收敛）②plan_student._load_proposal 倒序早退（原全量正向扫描 512KB）③_remember_proposal 持久追加句柄（原每次 propose 重开文件 1.7ms）④replay._load_buffer 指纹缓存（原教师范例查询每次全量重读）。缓存命中 propose 均值 4ms→0.98ms（相对最初 19-27ms 累计 ~20-27×）。210 passed / 1 skipped（+13）。

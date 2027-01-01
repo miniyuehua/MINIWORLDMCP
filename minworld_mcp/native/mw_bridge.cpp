@@ -151,7 +151,7 @@ static fn_lua_rawset p_lua_rawset = nullptr;
 static fn_lua_settable p_lua_settable = nullptr;
 static fn_lua_rawgeti p_lua_rawgeti = nullptr;
 
-static const char* BRIDGE_VERSION = "2.7.7";
+static const char* BRIDGE_VERSION = "2.7.8";
 
 static HMODULE g_self = nullptr;
 static std::atomic<lua_State*> g_L{nullptr};
@@ -1215,7 +1215,10 @@ static BOOL CALLBACK enum_windows_cb(HWND h, LPARAM lp) {
     RECT r;
     GetWindowRect(h, &r);
     long long area = (long long)(r.right - r.left) * (long long)(r.bottom - r.top);
-    if (area > 200 * 200) g_win_infos.push_back({h, area, tid});
+    if (area < 0) area = 0;
+    // v2.7.8: no hard area rejection — minimized windows (area ~160x27) stay candidates;
+    // area is a sort key only, Lua-thread ownership (setup_window_hook score_of) dominates.
+    g_win_infos.push_back({h, area, tid});
     return TRUE;
 }
 
@@ -1244,6 +1247,8 @@ static void setup_window_hook() {
     if (g_win_infos.empty()) { logf("no suitable window found for main-thread marshalling"); return; }
     DWORD ltid = g_lua_tid.load();
     // v2.7.7: prefer windows owned by the thread that actually executes Lua, then largest area.
+    // v2.7.8: minimized windows remain candidates (no area cutoff) so the first hook / rehook
+    // succeeds while minimized — PostMessage to a minimized window still pumps fine.
     auto score_of = [ltid](const WinInfo& w) -> long long {
         return w.area + (ltid && w.tid == ltid ? 100000000000LL : 0LL);
     };

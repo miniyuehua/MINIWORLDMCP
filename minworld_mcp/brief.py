@@ -6,7 +6,7 @@
   返回体 < ~400 tokens（超出部分截断，只留关键字段）。
 
 聚合源（每节独立容错，缺失标记 unavailable）：
-  bridge   : 原生桥 v2.7.7 健康（lua_state / tid 绑定 / ui_timeouts）
+  bridge   : 原生桥 v2.7.8 健康（lua_state / tid 绑定 / ui_timeouts）
   game     : 游戏进程 / 窗口 / IL 权限 / Lua 桥在线
   route_c  : 进度台账（current_focus、未决义务、证据计数、最近证据）
   assets   : 资产登记表条目数（模型导入缓存）

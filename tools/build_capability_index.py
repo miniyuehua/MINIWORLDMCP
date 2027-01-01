@@ -242,7 +242,7 @@ KEY_FILES = [
      "purpose": "已验证槽签名/参数编码/实测记录/黑名单（World:85 等）；镜像桥内 kVettedSlots"},
     {"path": "runtime/asset_registry.json", "git": False, "kind": "内容哈希模型登记表",
      "purpose": "源模型文件 sha256+打包变体 → 已验证 model_str/asset_id（本机运行状态，可用 MW_ASSET_REGISTRY 覆盖路径）"},
-    {"path": "minworld_mcp/native/mw_bridge.dll", "git": True, "kind": "原生桥二进制（v2.7.7）",
+    {"path": "minworld_mcp/native/mw_bridge.dll", "git": True, "kind": "原生桥二进制（v2.7.8）",
      "purpose": "源码同目录 mw_bridge.cpp，clang++ 重编命令见 high_value_knowledge.md §5"},
 ]
 
@@ -263,7 +263,7 @@ PROGRESS_SNAPSHOT = {
     "authoritative_progress_files": ["docs/route_c_progress.md", "runtime/route_c_progress.json"],
     "closed_obligations": ["RC-O1", "RC-O2", "RC-O3", "RC-O4", "RC-O5", "RC-O6", "BOOT-O1"],
     "route_c_stages": "Stage 1–5 全部 verified（OBJ 通道纯 API 本地导入→加密→零上传注册→真实几何挂载→安全清理全闭环）",
-    "login_bootstrap": "桥 v2.7.7 + session_bootstrap.py 冷启动到地图编辑态实测 45.5s，ui_timeouts=0",
+    "login_bootstrap": "桥 v2.7.8 + session_bootstrap.py 冷启动到地图编辑态实测 45.5s，ui_timeouts=0",
     "mcp_surface": "88 -> 45 个工具（37 纯 API + 2 门控应急 UI 备选 + mw_brief 决策证据包 + 2 个 T3 门控深层原生逃生舱 + mw_toolset 运行时工具面管理 + mw_plan_student D1 蒸馏学生提案者），分层模型 docs/skills/README.md；轻任务 compact 档实测省 83% 描述 token；pytest 全绿",
     "open_items_non_blocking": [
         "OMOD 通道（assetType=1，根目录 body.omod，ModelImportExe .mesh 产物可能归属此通道）尚未打通 —— 可选扩展",

@@ -41,7 +41,7 @@ mcp = FastMCP(
         "迷你世界 UGC 纯 API 自动化 MCP（UGC3.0，43 个工具，分层暴露：T0 观测 / T1 主链 API / T2 应急 UI / T3 深层原生）。"
         "【证据先行】任何决策（尤其层级升级）前先调 mw_brief 取实际证据快照，禁止凭推测跳层；升级必须逐级 T0→T1→T2→T3 并在 reason 中引用证据。技能配方见 docs/skills/（索引 docs/skills/index.json）。"
         "【工具面】轻任务用 mw_toolset(action=apply, profile=compact) 裁剪暴露省 token（compact/build/debug/full 四档，描述同步压缩），完成后切回 full；mw_toolset 与 mw_brief 任何档位常驻。"
-        "【唯一主通道】注入式原生桥 127.0.0.1:7801（mw_bridge.dll v2.7.7），由提权助手常驻自动注入与重注入；"
+        "【唯一主通道】注入式原生桥 127.0.0.1:7801（mw_bridge.dll v2.7.8），由提权助手常驻自动注入与重注入；"
         "Lua 同步执行唯一入口 mw_lua_exec(confirm=true，支持 session 持久会话)，批量用 mw_native_batch、持久 REPL 用 mw_native_session。"
         "【模型导入】只用 mw_model_import（路线 C 纯 API：.obj/.glb → body.obj+body.png 加密包 → 本地零上传注册 → 真实几何验证挂载，"
         "内容哈希命中自动跳过打包）；移除本地资源用 mw_model_local_remove，查登记表用 mw_asset_registry，恢复模型用 mw_model_recover。"

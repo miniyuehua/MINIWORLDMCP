@@ -716,7 +716,7 @@
     {
       "path": "minworld_mcp/native/mw_bridge.dll",
       "git": true,
-      "kind": "原生桥二进制（v2.7.7）",
+      "kind": "原生桥二进制（v2.7.8）",
       "purpose": "源码同目录 mw_bridge.cpp，clang++ 重编命令见 high_value_knowledge.md §5"
     }
   ],
@@ -736,7 +736,7 @@
       "BOOT-O1"
     ],
     "route_c_stages": "Stage 1–5 全部 verified（OBJ 通道纯 API 本地导入→加密→零上传注册→真实几何挂载→安全清理全闭环）",
-    "login_bootstrap": "桥 v2.7.7 + session_bootstrap.py 冷启动到地图编辑态实测 45.5s，ui_timeouts=0",
+    "login_bootstrap": "桥 v2.7.8 + session_bootstrap.py 冷启动到地图编辑态实测 45.5s，ui_timeouts=0",
     "mcp_surface": "88 -> 45 个工具（37 纯 API + 2 门控应急 UI 备选 + mw_brief 决策证据包 + 2 个 T3 门控深层原生逃生舱 + mw_toolset 运行时工具面管理 + mw_plan_student D1 蒸馏学生提案者），分层模型 docs/skills/README.md；轻任务 compact 档实测省 83% 描述 token；pytest 全绿",
     "open_items_non_blocking": [
       "OMOD 通道（assetType=1，根目录 body.omod，ModelImportExe .mesh 产物可能归属此通道）尚未打通 —— 可选扩展",

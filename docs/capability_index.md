@@ -11,7 +11,7 @@
 - **权威进度文件**：`docs/route_c_progress.md` 与机器台账 `runtime/route_c_progress.json`（REA Evidence/Obligation/Residual-unknown）。
 - **已关闭义务**：`RC-O1`、`RC-O2`、`RC-O3`、`RC-O4`、`RC-O5`、`RC-O6`、`BOOT-O1`（全部 `closed`）。
 - **路线 C 阶段**：Stage 1–5 全部 verified（OBJ 通道纯 API 本地导入→加密→零上传注册→真实几何挂载→安全清理全闭环）。
-- **登录引导**：桥 v2.7.7 + session_bootstrap.py 冷启动到地图编辑态实测 45.5s，ui_timeouts=0。
+- **登录引导**：桥 v2.7.8 + session_bootstrap.py 冷启动到地图编辑态实测 45.5s，ui_timeouts=0。
 - **MCP 工具面**：88 -> 45 个工具（37 纯 API + 2 门控应急 UI 备选 + mw_brief 决策证据包 + 2 个 T3 门控深层原生逃生舱 + mw_toolset 运行时工具面管理 + mw_plan_student D1 蒸馏学生提案者），分层模型 docs/skills/README.md；轻任务 compact 档实测省 83% 描述 token；pytest 全绿。
 - **当前未决项（全部非阻塞主链）**：
   - OMOD 通道（assetType=1，根目录 body.omod，ModelImportExe .mesh 产物可能归属此通道）尚未打通 —— 可选扩展
@@ -208,7 +208,7 @@
 | `runtime/lua_opmap_full.json` | 是 | 自定义 LuaJIT opcode 映射 | 游戏 FR2 双槽帧自定义 opcode 号 → 指令名（CALL=66 等校准成果） |
 | `minworld_mcp/resources/slot_semantics.json` | 是 | 虚表槽位知识库 | 已验证槽签名/参数编码/实测记录/黑名单（World:85 等）；镜像桥内 kVettedSlots |
 | `runtime/asset_registry.json` | 否（本地状态） | 内容哈希模型登记表 | 源模型文件 sha256+打包变体 → 已验证 model_str/asset_id（本机运行状态，可用 MW_ASSET_REGISTRY 覆盖路径） |
-| `minworld_mcp/native/mw_bridge.dll` | 是 | 原生桥二进制（v2.7.7） | 源码同目录 mw_bridge.cpp，clang++ 重编命令见 high_value_knowledge.md §5 |
+| `minworld_mcp/native/mw_bridge.dll` | 是 | 原生桥二进制（v2.7.8） | 源码同目录 mw_bridge.cpp，clang++ 重编命令见 high_value_knowledge.md §5 |
 
 ---
 
