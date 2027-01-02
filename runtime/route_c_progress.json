@@ -3,7 +3,7 @@
   "project": "MINIWORLDMCP Route C (offline model import -> local .uasset -> local registration -> local mesh load, zero UI / zero cloud upload)",
   "rea_reference": "https://github.com/morluto/rea (evidence_format:2 concepts, residual unknowns, reconstruction obligation ledgers, guided workflow check-first)",
   "created_at": "2027-01-01 19:16:06",
-  "updated_at": "2027-01-02 15:51:28",
+  "updated_at": "2027-01-02 16:31:40",
   "current_focus": "Architecture converged to 37 pure-API MCP tools + 2 gated emergency FGUI fallback tools (39 total) (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
   "subject_identities": {
     "libSandboxGame.dll": {
@@ -580,6 +580,47 @@
       "path": "tests/test_coordinates_fgui.py",
       "what": "dispatch 层 official_tool 白名单测试（原样通过，wrapper 补齐后端到端打通）",
       "recorded_at": "2027-01-02 15:51:28"
+    },
+    {
+      "evidence_id": "EV-STAIR-VALIDATE",
+      "subject": "minworld_mcp/plan_student.py + plan_cache.py",
+      "verifier": "pass",
+      "artifacts": [
+        "tests/test_stair_validate.py",
+        "minworld_mcp/plan_student.py",
+        "minworld_mcp/plan_cache.py",
+        "docs/function_links_registry.md §6.19"
+      ],
+      "note": "249 passed, 1 skipped",
+      "recorded_at": "2027-01-02 16:26:46"
+    },
+    {
+      "evidence_id": "EV-TAB-2",
+      "subject": "teacher A/B labeled expansion over full 88 tasks + repeat2 variance",
+      "verifier": "pass",
+      "artifacts": [
+        "tools/eval_teacher_ab_full.py",
+        "tools/score_teacher_ab_full.py",
+        "runtime/eval/teacher_ab_full/report.json",
+        "runtime/eval/teacher_ab_full/variance.json",
+        "runtime/eval/teacher_ab_repeat2/outputs/",
+        "docs/function_links_registry.md §6.19"
+      ],
+      "note": "A exact 38.6% vs B 85.2%; all mismatches style_or_verify; repeat agreement A 78.6%/B 71.4% exact",
+      "recorded_at": "2027-01-02 16:26:46"
+    },
+    {
+      "evidence_id": "EV-TAB2-FINDINGS",
+      "subject": "minworld_mcp/plan_student.py + tools/gen_plan_dataset.py + tests/test_stair_validate.py",
+      "verifier": "pass",
+      "artifacts": [
+        "docs/function_links_registry.md §6.19",
+        "tests/test_stair_validate.py",
+        "runtime/eval/teacher_ab_full/report.json",
+        "runtime/eval/teacher_ab_full/outputs/B8.json"
+      ],
+      "note": "pillar_row verify dims gap*count -> (count-1)*gap+1; dataset 60/480 changed only pillar_row",
+      "recorded_at": "2027-01-02 16:31:40"
     }
   ],
   "obligations": [
@@ -688,6 +729,24 @@
       "topic": "未加载区块的 slot85 写语义：done=1,failed=1、last_ret=0x0、回读 blockid=4095；历史基准的清理验证未严格回读",
       "status": "open",
       "next_evidence_needed": "区块加载机制确认（chunk 距离/加载 API）或 slot85 返回值反汇编确认 failed 语义"
+    },
+    {
+      "unknown_id": "U-TAB2-01",
+      "title": "shell_box 类型未纳入 88 任务扩样（_plot 生成 7 类型 shell_box=0）",
+      "status": "open",
+      "next_evidence_needed": "在 _plot/扩样任务源加入 shell_box 任务并重跑教师标注，或确认 shell_box 并入 box_fill 语义"
+    },
+    {
+      "unknown_id": "U-TAB2-02",
+      "title": "跨模型 LLM 教师多样性未做（当前教师=同模型子智能体实例；方差 n=14 缺口 2 条 missing）",
+      "status": "open",
+      "next_evidence_needed": "接入第二教师模型（云服务 wbapp_7knRVZ1Xn8XGGwdJEjVzA0 保留未用）复核 88 任务一致性；定位 2 条 missing 的 id 匹配问题"
+    },
+    {
+      "unknown_id": "U-TAB2-03",
+      "title": "非 shaped 类型小体积 verify sample_rate 过低（tower vol=4×0.02→只查 1 格），是否统一体积感知规则 vol≤512→1.0",
+      "status": "open",
+      "next_evidence_needed": "用户决策：统一则改 plan_student.compose_plan + gen_plan_dataset 全部模板并重评 A/B；保持则文档说明现状"
     }
   ],
   "key_mappings": {
@@ -831,7 +890,40 @@
     "exam_curve": "EXAM-1 2/3 发现率0% → EXAM-2 2/3 效率5.6x → EXAM-3 3/3 强门控 → 终考 3/3 语义层8次 审计干净",
     "brief_hang_root_cause": "FastMCP structuredContent pydantic 严格序列化失败被任务吞掉 → 响应不写出客户端挂死；防御=_sanitize_json",
     "audit_fix_root_causes": "kernel32/user32 混用；in-process inject vs helper_rpc 权限边界；累计耗时 vs per-op；dict/str schema 分裂；wrapper 实现重构丢失；sleep-then-free 竞态；内存幂等账本",
-    "xmm_abi_note": "MS x64 ABI：XMM6-15 callee-saved（被调方保护），XMM0-5 volatile 无保护——线程劫持 stub 必须全存 16 个 XMM"
+    "xmm_abi_note": "MS x64 ABI：XMM6-15 callee-saved（被调方保护），XMM0-5 volatile 无保护——线程劫持 stub 必须全存 16 个 XMM",
+    "teacher_ab_full_88": {
+      "tasks": 88,
+      "flavors": {
+        "agree": 44,
+        "perturb": 44
+      },
+      "A_exact_agr": 0.3864,
+      "A_decision_ok": 0.8068,
+      "B_exact_agr": 0.8523,
+      "B_decision_ok": 0.9318,
+      "struct_match": 1.0,
+      "valid_plan": 1.0,
+      "mismatch_kinds": {
+        "style_or_verify": "A:54 B:13"
+      },
+      "repeat_exact_agreement": {
+        "A": 0.7857,
+        "B": 0.7143,
+        "n": 14
+      },
+      "artifacts": "runtime/eval/teacher_ab_full/report.json;runtime/eval/teacher_ab_full/variance.json"
+    },
+    "plan_student_validation": {
+      "validate_task": "minworld_mcp/plan_student.py::_validate_task",
+      "skeleton_guards": "compose_plan 前置类型-骨架护栏 + 尾部 step_n/pillar_n 计数护栏",
+      "cache_self_heal": "minworld_mcp/plan_cache.py::drop_skeleton"
+    },
+    "pillar_row_verify_bbox": {
+      "formula": "(count-1)*gap+1",
+      "old": "gap*count",
+      "code": "minworld_mcp/plan_student.py::compose_plan; tools/gen_plan_dataset.py::tpl_pillar_row",
+      "found_by": "EV-TAB-2 teacher B17/B38 dims=[5,3,1] vs gold [6,3,1]"
+    }
   },
   "reusable_assets_and_mappings_index": [
     {
@@ -1110,6 +1202,16 @@
       "time": "2027-01-02 15:51:28",
       "title": "EV-AUDIT-FIX：外部审查 20 条清单验证与 P0-P3 修复（session_bootstrap 必炸×2 / 账本污染 / 空壳 wrapper / stub 现场保全 / 幂等落盘）",
       "summary": "外部审查提出约 20 条问题（高/中/低分级），逐条读码验证：18 条属实无冤枉，1 条（stub XMM6-15）方向对但真正缺口是 ABI 不保护的 volatile XMM0-5，其余为优化建议。P0：session_bootstrap window_pump_alive 误用 kernel32 调 user32 导出（诊断分支必 AttributeError 且无 try）改 _USER+try 防御；ensure_bridge_on_pid 直接 nh.inject（NOT_ADMIN 必败）改走 nb.ensure_injected 提权助手路径。P1：plans.execute 学习账本改 per-op 独立计时（原累计值污染成本模型）；OP_SPECS model_import target dict→str（与 model_quick 签名对齐，消除双门死锁）；mw_official_tool 空壳补回实现（native_ops.dispatch official_tool，真机冒烟 ok 返回真实资源列表）。P2：线程劫持 stub 补 XMM0-15 全现场保存/恢复（movdqu disp32 编码）+ 释放改 RIP 轮询就绪（连续 4 次不在页内，15s 超时不释放）；_DONE 幂等账本落盘 plan_done.json（24h TTL+500 上限，重启可断点续跑）；_safe_call 错误分类（领域异常透传/参数类 INVALID_PARAMS/其余 INTERNAL_ERROR retryable）。P3：world_id 硬编码移除改 config（缺省 loudly 拒绝）；_quarantine 走 game_data_dir；删 _inject_via_window_hook 死代码；审计 >5MB 轮转；登录间隔注释对齐 30s；_parse_hwnd 多形态兼容。242 passed 1 skipped（+10 用例）；capability index --check True。"
+    },
+    {
+      "time": "2027-01-02 16:26:46",
+      "title": "EV-STAIR-VALIDATE + EV-TAB-2：学生提案校验三件套 + 教师 A/B 扩样（88 任务 + 重复采样方差）",
+      "summary": "1) EV-STAIR-VALIDATE（终考 stair_row 单柱根因）：考生传自然语言键 steps/step_gap 被静默忽略，网络缺 count/gap 特征且 height 恰是 tower 合法键 → 退化输出 tower 单柱。修复三件套：(a) `_validate_task(task)`（8 类型 allowed/required 表 + `_KEY_ALIAS_HINTS` 迁移提示 + cleanup_region 容忍 blockid）；(b) `compose_plan` 骨架护栏：类型-骨架混入前置护栏 + stair_row `step_n != count` / pillar_n 非 0 loudly raise（count=8 贪心解码 9 个 step 实锤），pillar_row 对称；(c) `plan_cache.drop_skeleton(task)` 单条删除 + propose 缓存命中但组合失败时自愈清除，缓存写移到组合成功后。新增 tests/test_stair_validate.py 7 用例；全套 249 passed 1 skipped；capability_index --check True。2) EV-TAB-2 教师 A/B 扩样（全 88 任务）：8 地块 `_plot(i, Random(20270102))`，类型分布 tower 32 / wall 16 / cleanup 8 / platform 8 / pillar_row 8 / stair_row 8 / box_fill 8；类型内交替 flavor（agree 44 / perturb 44）；A 组=仅题面（~7-8KB），B 组=题面+范例（~22-24KB）；BATCH=11 → 16 个盲测教师实例（A1..A8/B1..B8）。金标=学生 propose 输出；失配分类 style_or_verify / geometry / invalid_plan。结果：A 决策 80.7% / exact 38.6%（agree 61.4, perturb 15.9）；B 决策 93.2% / exact 85.2%（agree 86.4, perturb 84.1）；两组 struct 100% / valid 100%；失配 100% 为 style_or_verify（A 54 / B 13），零几何失配、零非法 plan；B 失配集中 tower（6.6/32）与 pillar_row（0.75）。3) 重复采样方差（轮1 vs 轮2，旧 16 任务 8 实例重跑，输出 runtime/eval/teacher_ab_repeat2/outputs/）：A exact 一致 78.6% / 决策 85.7%（r1 7%→r2 29%，flips 3）；B exact 一致 71.4% / 决策 92.9%（r1 93%→r2 64%，both_exact 64.3%，flips 4 含 tower agree accept→revise）。结论：子智能体教师判定存在非确定性，方差估计不可省；B 决策更稳但精确输出波动更大。已知缺口：_plot 任务 shell_box 0 条（教师金标未覆盖该类型）；方差 n=14（2 条 missing/id 不匹配）；跨模型多样性未做。"
+    },
+    {
+      "time": "2027-01-02 16:31:40",
+      "title": "EV-TAB2-FINDINGS：教师 A/B 失配深挖审出学生金标 pillar_row verify 跨距几何 bug 并修正",
+      "summary": "对 EV-TAB-2 的 13 条 B 组 style_or_verify 失配做字段级 diff（教师 plan vs 学生金标 gold）后得到三类真实差异：(1) **pillar_row verify bbox 跨距 bug（已修）**：B17/B38（count=3 gap=2 h=3）教师 dims=[5,3,1]、学生金标 [6,3,1]——compose_plan 曾硬编码 `gap*count` 多出 1 列空列（正确 = (count-1)*gap+1，与 fills 几何及 stair_row 的 _bbox 一致）；gen_plan_dataset.py pillar 模板同病。已同步修两处并用固定 seed 重生成 datasets（480 行仅 60 条 pillar_row verify dims 变化，任务采样与骨架 tokens 全同 → npz 无需重训），新增回归 test_pillar_row_verify_bbox_span_is_count_minus_1_gap_plus_1（8 passed）；(2) **小体积非 shaped 类型 verify sample_rate 过低（未修，待决策 U-TAB2-03）**：tower(vol=4) rate=0.02 → _exec_verify samples=max(1,int(0.08))=1、step=4 → 只查底部 1 格；B 组教师给 1.0。shaped 类型已有「vol≤512→1.0」体积感知但未推广，统一会改变行为与验证成本（上限 64 回读），交用户决策；(3) 教师 plan 偶省 block_fill 的 id 字段 → plan_id 必不同，归 style_or_verify 合理。"
     }
   ],
   "safety_red_lines": [

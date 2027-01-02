@@ -150,6 +150,59 @@ class _StudentRuntime:
 
 _RUNTIME: _StudentRuntime | None = None
 
+# 封闭词表的参数键校验（EV-STAIR-VALIDATE）：冷 agent 终考实证——考生用自然语言
+# 参数名 steps/step_gap 调 stair_row，未知键被静默忽略 → 网络在缺 count/gap 特征下
+# 退化输出单根 tower 柱（fills=1），考生误以为"学生错误"。未知键/缺必填必须 loudly 拒绝。
+# 值为 (合法键, 必填键)；必填 = 组合引擎确定性填槽实际引用的键（blockid 可缺省默认 0）。
+_TASK_PARAM_KEYS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    "wall": (frozenset({"origin", "axis", "length", "height", "thickness", "blockid"}),
+             frozenset({"origin", "axis", "length", "height", "thickness"})),
+    "platform": (frozenset({"origin", "dx", "dz", "blockid"}),
+                 frozenset({"origin", "dx", "dz"})),
+    "shell_box": (frozenset({"origin", "dx", "dy", "dz", "blockid"}),
+                  frozenset({"origin", "dx", "dy", "dz"})),
+    "pillar_row": (frozenset({"origin", "count", "gap", "height", "blockid"}),
+                   frozenset({"origin", "count", "gap", "height"})),
+    "cleanup_region": (frozenset({"origin", "dx", "dy", "dz", "blockid"}),
+                       frozenset({"origin", "dx", "dy", "dz"})),
+    "box_fill": (frozenset({"origin", "dx", "dy", "dz", "blockid"}),
+                 frozenset({"origin", "dx", "dy", "dz"})),
+    "tower": (frozenset({"origin", "height", "blockid"}),
+              frozenset({"origin", "height"})),
+    "stair_row": (frozenset({"origin", "count", "gap", "blockid"}),
+                  frozenset({"origin", "count", "gap"})),
+}
+# 跨类型常见误用键 → 正确键的指引（错误消息里主动给出）
+_KEY_ALIAS_HINTS = {"steps": "count", "step_gap": "gap", "step": "count",
+                    "level": "count", "levels": "count", "spacing": "gap",
+                    "tall": "height", "long": "length", "block": "blockid",
+                    "size": "count"}
+
+
+def _validate_task(task: dict) -> None:
+    """封闭词表参数校验：未知键/缺必填 loudly 拒绝并给出正确键（含常见自然语言别名提示）。"""
+    ttype = task.get("task")
+    p = task.get("params") or {}
+    spec = _TASK_PARAM_KEYS.get(ttype)
+    if spec is None:
+        raise ValueError(f"未知 task_type {ttype!r}；封闭词表 = {sorted(_TASK_PARAM_KEYS)}"
+                         "（键名语义见 mw_brief.build_semantics）")
+    allowed, required = spec
+    unknown = sorted(set(p) - allowed)
+    if unknown:
+        hints = []
+        for k in unknown:
+            if k in _KEY_ALIAS_HINTS:
+                hints.append(f"{k}→{_KEY_ALIAS_HINTS[k]}")
+        hint_s = f"（疑似别名: {', '.join(hints)}）" if hints else ""
+        raise ValueError(f"{ttype} 不接受参数 {unknown}{hint_s}；合法参数: {sorted(allowed)}；"
+                         f"键名语义见 mw_brief.build_semantics")
+    missing = sorted(required - set(p))
+    if missing:
+        raise ValueError(f"{ttype} 缺必填参数 {missing}；合法参数: {sorted(allowed)}；"
+                         f"键名语义见 mw_brief.build_semantics")
+
+
 
 def get_runtime() -> _StudentRuntime:
     global _RUNTIME
@@ -210,9 +263,20 @@ def _bbox(fills: list[dict]) -> tuple[list[int], list[int]]:
 def compose_plan(task: dict, skeleton: list[dict]) -> list[dict]:
     """骨架 → 完整 Plan IR。任何无法填的槽位 loudly 报错（封闭词表强制）。"""
     ttype, p = task["task"], dict(task.get("params", {}))
+    # 类型-骨架前置护栏（先于填槽，防先撞 p["gap"]/p["height"] KeyError 而非类型不匹配消息）
+    if ttype == "stair_row":
+        if any(n.get("id") == "pillar" for n in skeleton):
+            raise ValueError("骨架一致性护栏：stair_row 骨架混入 pillar 节点，类型不匹配")
+    elif ttype == "pillar_row":
+        if any(n.get("id") == "step" for n in skeleton):
+            raise ValueError("骨架一致性护栏：pillar_row 骨架混入 step 节点，类型不匹配")
+    elif any(n.get("id") in ("step", "pillar") for n in skeleton):
+        raise ValueError(f"骨架一致性护栏：{ttype} 的骨架含 step/pillar 节点，类型不匹配")
     out: list[dict] = []
     fills: list[dict] = []
     pillar_i = 0
+    step_n = 0
+    pillar_n = 0
     for node in skeleton:
         op, oid = node["op"], node["id"]
         spec: dict[str, Any] = {"op": op}
@@ -223,12 +287,14 @@ def compose_plan(task: dict, skeleton: list[dict]) -> list[dict]:
                 origin = [p["origin"][0] + pillar_i * p["gap"], p["origin"][1], p["origin"][2]]
                 pillar_i += 1
                 if oid == "step":
+                    step_n += 1
                     dims = [1, pillar_i, 1]  # 第 i 级（1-based）：高度 i
                     spec.update(origin=origin, dims=dims, id=f"step{pillar_i - 1}",
                                 blockid=int(p.get("blockid", 0)))
                     fills.append(spec)
                     out.append(spec)
                     continue
+                pillar_n += 1
                 final_id = f"pillar{pillar_i - 1}"
             else:
                 ax, ay, az = _origin_adj(oid, p)
@@ -252,7 +318,9 @@ def compose_plan(task: dict, skeleton: list[dict]) -> list[dict]:
                 raise ValueError("组合引擎：verify_blocks 前无 block_fill，无法计算包围盒")
             lo, dims = _bbox(fills)
             if ttype == "pillar_row":
-                dims = [p["gap"] * p["count"], p["height"], 1]  # 数据集金标语义
+                # bbox 跨距 = (count-1)*gap + 1（与 fills 几何及 stair_row 的 _bbox 一致）；
+                # 曾硬编码 gap*count 多出 1 列空列（教师 A/B 扩样审出：count=3 gap=2 应为 [5,3,1] 而非 [6,3,1]）
+                dims = [(p["count"] - 1) * p["gap"] + 1, p["height"], 1]
             vol = dims[0] * dims[1] * dims[2]
             if ttype in _SHAPED_TYPES:  # 形状化验证：bbox 有合法空格（EV-SEM-V2）
                 spec.update(origin=lo, dims=dims,
@@ -274,6 +342,18 @@ def compose_plan(task: dict, skeleton: list[dict]) -> list[dict]:
         else:  # 封闭词表之外——不可能从解码产生，防御性 loudly
             raise ValueError(f"未知 op {op!r}（封闭词表拒绝）")
         out.append(spec)
+    # 骨架-参数一致性护栏（EV-STAIR-VALIDATE）：step/pillar 节点数必须等于 count——
+    # 网络长序列退化会多/少产节点（count=8 解码出 9 个 step 实锤），静默接受=错误的阶梯/柱阵。
+    if ttype == "stair_row":
+        if step_n != p["count"] or pillar_n:
+            raise ValueError(f"骨架一致性护栏：stair_row 解码出 {step_n} 个 step（应为 count={p['count']}）"
+                             f"、{pillar_n} 个 pillar（应为 0）——模型输出不稳定，loudly 拒绝；可重试或改走 mw_plan 任意几何通道")
+    elif ttype == "pillar_row":
+        if pillar_n != p["count"] or step_n:
+            raise ValueError(f"骨架一致性护栏：pillar_row 解码出 {pillar_n} 个 pillar（应为 count={p['count']}）"
+                             f"、{step_n} 个 step（应为 0）——模型输出不稳定，loudly 拒绝")
+    elif step_n or pillar_n:
+        raise ValueError(f"骨架一致性护栏：{ttype} 的骨架混入 step/pillar 节点（step={step_n}, pillar={pillar_n}），类型不匹配")
     return out
 
 
@@ -283,6 +363,7 @@ def propose(task: dict) -> dict[str, Any]:
     形状键快路径（EV-CACHE-1）：形状命中缓存 → 复用骨架重组（实测骨架一致
     1.0 + 平移等价 1.0，语义精确），跳过网络前向；未命中走正常前向并回填缓存。
     via 区分两种来源；缓存命中在级联路由中独立记账（record_feedback）。"""
+    _validate_task(task)
     rt = get_runtime()
     hit = plan_cache.get_skeleton(task)
     if hit is not None:
@@ -290,12 +371,23 @@ def propose(task: dict) -> dict[str, Any]:
         via = "cache_skeleton"
     else:
         skeleton = rt.tokens_to_skeleton(rt.greedy_decode(task))
-        plan_cache.put_skeleton(task, skeleton)
         cache_info = None
         via = "distilled_student"
     if not skeleton:
         raise ValueError("学生解码为空骨架（任务描述符超出训练分布？）")
-    plan = compose_plan(task, skeleton)
+    try:
+        plan = compose_plan(task, skeleton)
+    except ValueError:
+        if hit is not None:
+            # 缓存骨架未过护栏 → 清除该条自愈（下次重走网络前向），异常照旧上抛
+            try:
+                plan_cache.drop_skeleton(task)
+            except Exception:
+                pass
+        raise
+    if hit is None:
+        # 仅组合通过护栏的骨架入缓存（EV-STAIR-VALIDATE：坏骨架不得污染缓存）
+        plan_cache.put_skeleton(task, skeleton)
     validated = plans.validate_ops(plan)      # 结构 loudly 验证
     cost = plans.dry_run(validated)           # 成本估算，绝不执行
     pid = plans.plan_id(validated)

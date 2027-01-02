@@ -180,6 +180,22 @@ def put_skeleton(task: dict, skeleton: list, source: str = "student_forward") ->
         pass
 
 
+def drop_skeleton(task: dict) -> bool:
+    """删除单个形状键条目（EV-STAIR-VALIDATE 自愈：缓存骨架未通过组合护栏时清除）。失败静默。"""
+    try:
+        st = _state()
+        st._sync()
+        ent = st.doc.get("entries", {})
+        k = shape_key(task)
+        if k in ent:
+            del ent[k]
+            st._save()
+            return True
+    except Exception:
+        pass
+    return False
+
+
 # ------------------------------------------------------- 教师 few-shot 范例库
 
 def task_similarity(a: dict, b: dict) -> float:

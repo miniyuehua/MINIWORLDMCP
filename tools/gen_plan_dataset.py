@@ -96,8 +96,9 @@ def tpl_pillar_row(rng):
              "dims": [1, h, 1], "blockid": bid, "id": f"pillar{i}"} for i in range(n)]
     # 形状化验证（EV-SEM-V2）：柱阵 bbox 有合法空格 → allow_empty + expect_count；
     # rate 体积感知（与组合引擎同一规则：≤512 全量精确校验占格数）
-    vol = gap * n * h
-    plan.append({**_verify_op(origin, [gap * n, h, 1], bid, rate=1.0 if vol <= 512 else 0.05),
+    # bbox 跨距 = (count-1)*gap + 1（与 fills 几何一致；曾 gap*n 多 1 列空列，教师 A/B 审出）
+    vol = ((n - 1) * gap + 1) * h
+    plan.append({**_verify_op(origin, [(n - 1) * gap + 1, h, 1], bid, rate=1.0 if vol <= 512 else 0.05),
                  "allow_empty": True, "expect_count": n * h})
     return {"task": "pillar_row", "params": {"origin": origin, "count": n, "height": h,
                                              "gap": gap, "blockid": bid}}, plan
