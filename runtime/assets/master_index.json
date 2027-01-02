@@ -1,0 +1,209 @@
+{
+ "version": 1,
+ "schema_rev": 1,
+ "updated_at": "2027-01-03T00:04:45+08:00",
+ "description": "Single source of truth for verified high-value knowledge assets. Write here (or via tools/asset_router.register), compile views via build scripts. Each entry carries pointer fields (recipe_path/evidence_ids/superseded_by) that the router traverses programmatically.",
+ "domains": {
+  "lua_api": "shards/lua_api.json",
+  "official_tools": "shards/official_tools.json",
+  "native_slots": "shards/native_slots.json",
+  "re_anchors": "shards/re_anchors.json",
+  "secrets": "shards/secrets_shard.json"
+ },
+ "entries": {
+  "lua_api.WorldArchiveMgr.requestCreateWorldNotEnter": {
+   "domain": "lua_api",
+   "status": "verified",
+   "intent_tags": [
+    "map_create"
+   ],
+   "summary": "Create a new world without entering. arg2=worldtype(arg1=self). Returns new worldid. Verified t0/t1 (list 27->29).",
+   "signature": "WAM:requestCreateWorldNotEnter(worldtype, name, 0, 0, 0) -> new_worldid",
+   "boundary": "Creates gameplay-state worlds only. Editor canvas creation has NO verified API (see lua_api.WorldArchiveMgr.ChangeWorldToEditorSceneWorld).",
+   "recipe_path": null,
+   "evidence_ids": [
+    "EV-MAP-CREATE-1"
+   ],
+   "superseded_by": null,
+   "probe_hint": "pcall WAM:requestCreateWorldNotEnter() expect tolua arg error, not nil global"
+  },
+  "lua_api.WorldArchiveMgr.requestEnterWorld": {
+   "domain": "lua_api",
+   "status": "verified",
+   "intent_tags": [
+    "enter_map_gameplay"
+   ],
+   "summary": "Enter an existing world by id (~14s load). Gameplay state entry only.",
+   "signature": "WAM:requestEnterWorld(worldid) -> bool",
+   "boundary": "Resulting state is ALWAYS gameplay/survival. NOT editor canvas. If intent is enter_map_editor_canvas -> escalate, no verified API path.",
+   "recipe_path": "tools/recipes/map_create_insert.py",
+   "evidence_ids": [
+    "EV-MAP-CREATE-1",
+    "EV-T1-CANVAS-1"
+   ],
+   "superseded_by": null,
+   "probe_hint": "type(WorldArchiveMgr)=='userdata' and mt has requestEnterWorld",
+   "drifted_at": "2027-01-03T00:03:41+08:00",
+   "re_verified_at": "2027-01-03T00:04:45+08:00"
+  },
+  "lua_api.WorldArchiveMgr.ChangeWorldToEditorSceneWorld": {
+   "domain": "lua_api",
+   "status": "dead_end",
+   "intent_tags": [
+    "enter_map_editor_canvas"
+   ],
+   "summary": "Attempted editor-scene switch. Returns false for num=0 and worldid inputs.",
+   "signature": "WAM:ChangeWorldToEditorSceneWorld(num) -> bool(false)",
+   "boundary": "Verified dead end on 2027-01-02. Editor canvas creation requires FGUI gated fallback.",
+   "recipe_path": null,
+   "evidence_ids": [
+    "EV-MAP-CREATE-1"
+   ],
+   "superseded_by": null,
+   "probe_hint": null
+  },
+  "lua_api.ToolRegistry.direct_call": {
+   "domain": "official_tools",
+   "status": "verified",
+   "intent_tags": [
+    "ugc3_scene_tree",
+    "official_tool_call"
+   ],
+   "summary": "Official UGC3 editor MCP tool surface: 118 tools, direct Lua invocation bypassing 7800 HTTP.",
+   "signature": "ToolRegistry:GetInst().tools[name].run(args)",
+   "boundary": "Requires init_session{owid,uin} first (prefab_logged_on). SkillConfigBridge subsystem may error - harmless for scene-tree tools.",
+   "recipe_path": "tools/recipes/scene_tree_ops.py",
+   "evidence_ids": [
+    "EV-MAP-CREATE-1"
+   ],
+   "superseded_by": null,
+   "probe_hint": "tools['ping'].run({}) expect pong ok",
+   "drifted_at": "2027-01-03T00:03:41+08:00",
+   "re_verified_at": "2027-01-03T00:04:45+08:00"
+  },
+  "lua_api.ugc3_scene_tree.prefab_layer": {
+   "domain": "official_tools",
+   "status": "verified",
+   "intent_tags": [
+    "scene_tree_add",
+    "scene_tree_remove",
+    "scene_tree_transform"
+   ],
+   "summary": "Scene tree = prefab data layer at data/w<uin>/scenetree/prefab. remove_node(confirm=true) deletes and persists reliably - root fix for GO:Destroy ghost problem.",
+   "signature": "create_prefab/list_nodes/add_node/set_transform/remove_node{confirm=true}",
+   "boundary": "Data-layer operations. Runtime GO instance layer (GO:CreatePrefabInstObject) is separate; GO:Destroy there does NOT clean saved chunks.",
+   "recipe_path": "tools/recipes/scene_tree_ops.py",
+   "evidence_ids": [
+    "EV-MAP-CREATE-1",
+    "EV-CRASH-DIAG"
+   ],
+   "superseded_by": null,
+   "probe_hint": "list_prefabs{owid} expect libdir data/w<uin>/scenetree/prefab",
+   "drifted_at": "2027-01-03T00:03:41+08:00",
+   "re_verified_at": "2027-01-03T00:04:45+08:00"
+  },
+  "lua_api.worldtype.mount_semantics": {
+   "domain": "lua_api",
+   "status": "verified",
+   "intent_tags": [
+    "model_insert"
+   ],
+   "summary": "t0 survival map: cmp:SetModel falls back to cube (sub=3). t1 map: mount succeeds (sub=1) BUT gameplay state does not render free GO objects. Visible verification requires UGC editor canvas + player_pos proximity.",
+   "signature": "CreatePrefabInstObject + Model:SetCustomModel/SetModel -> submesh check",
+   "boundary": "Data-layer mount success (sub=1) != visible rendering in gameplay state.",
+   "recipe_path": "tools/recipes/map_create_insert.py",
+   "evidence_ids": [
+    "EV-T1-CANVAS-1"
+   ],
+   "superseded_by": null,
+   "probe_hint": null,
+   "drifted_at": "2027-01-03T00:03:41+08:00",
+   "re_verified_at": "2027-01-03T00:04:45+08:00"
+  },
+  "lua_api.gameplay_state.worldid_source": {
+   "domain": "lua_api",
+   "status": "verified",
+   "intent_tags": [
+    "world_context"
+   ],
+   "summary": "In gameplay state Service.World:GetWorldId() returns 0. Correct source: WorldArchiveMgr:getCurWorldId(). Player pos: Actor service GetPosition(uin); facing: GetFaceDirection(uin).",
+   "signature": "WAM:getCurWorldId() -> int; package.loaded['luascript.ugc.framework.services.Actor']:GetPosition(uin)",
+   "boundary": "Player pos probe fails silently when host uin unavailable (death screen edge cases); callers must handle nil pos.",
+   "recipe_path": null,
+   "evidence_ids": [
+    "EV-T1-CANVAS-1"
+   ],
+   "superseded_by": null,
+   "probe_hint": null
+  },
+  "route_c.import_obj_local": {
+   "domain": "lua_api",
+   "status": "verified",
+   "intent_tags": [
+    "route_c_import",
+    "model_import"
+   ],
+   "summary": "Route C pure-API import: .obj/.glb -> normalize -> EncryptFile -> AddNewResource(needUpload=false). ~3.6-4.6s per model, zero UI, zero cloud audit.",
+   "signature": "import_obj_local(input_path, name, desc, file_type=0, apply=False, target_height=2.0) -> {registration:{id,filePath}}",
+   "boundary": "apply=True requires target with Model component (host_player lacks one in gameplay state -> mount_and_verify fails). Use apply=False then coordinate-insert.",
+   "recipe_path": "tools/recipes/map_create_insert.py",
+   "evidence_ids": [
+    "EV-T1-CANVAS-1"
+   ],
+   "superseded_by": null,
+   "probe_hint": "module import + registry_path exists",
+   "drifted_at": "2027-01-03T00:03:41+08:00",
+   "re_verified_at": "2027-01-03T00:04:45+08:00"
+  },
+  "lua_api.uasset.preheat_absolute_path": {
+   "domain": "lua_api",
+   "status": "verified",
+   "intent_tags": [
+    "model_insert"
+   ],
+   "summary": "GetModelZipFileResType requires ABSOLUTE posix path (game_data_dir prefix). Relative data/w... path returns -1. zipType=2 means local uasset ready.",
+   "signature": "UgcAssetMgr:GetModelZipFileResType(abs_uasset_posix_path, true) -> '2'",
+   "boundary": null,
+   "recipe_path": "tools/recipes/map_create_insert.py",
+   "evidence_ids": [
+    "EV-T1-CANVAS-1"
+   ],
+   "superseded_by": null,
+   "probe_hint": null,
+   "drifted_at": "2027-01-03T00:03:41+08:00",
+   "re_verified_at": "2027-01-03T00:04:45+08:00"
+  },
+  "lua_api.GameObjectService.destroy_delay": {
+   "domain": "lua_api",
+   "status": "verified",
+   "intent_tags": [
+    "model_insert"
+   ],
+   "summary": "GO:Destroy is async: GetGameObject may still hit right after destroy; objects verified gone after ~2s. Delayed-destroy is NOT the chunk-ghost problem (that is save-layer pollution, EV-CRASH-DIAG).",
+   "signature": "GO:Destroy(objid) or obj:Destroy()",
+   "boundary": null,
+   "recipe_path": null,
+   "evidence_ids": [
+    "EV-T1-CANVAS-1"
+   ],
+   "superseded_by": null,
+   "probe_hint": null
+  },
+  "secrets.zipcrypto_password": {
+   "domain": "secrets",
+   "status": "verified",
+   "intent_tags": [
+    "route_c_decrypt"
+   ],
+   "summary": "ZipCrypto password for .assetpacket offline decryption. Payload lives in shards/secrets_shard.json (git-ignored). docs/high_value_knowledge.md is the historical record.",
+   "signature": "route_c_local.ZIPCRYPTO_PASSWORD",
+   "boundary": null,
+   "recipe_path": null,
+   "evidence_ids": [
+    "§3 registry"
+   ],
+   "superseded_by": null,
+   "probe_hint": "import minworld_mcp.route_c_local; check ZIPCRYPTO_PASSWORD non-empty"
+  }
+ }
+}

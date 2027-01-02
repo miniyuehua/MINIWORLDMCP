@@ -1,0 +1,75 @@
+{
+ "checked_at": "2027-01-03T00:04:45+08:00",
+ "recipes": [
+  {
+   "entry_id": "lua_api.WorldArchiveMgr.requestEnterWorld",
+   "recipe_path": "tools/recipes/map_create_insert.py",
+   "tags": [
+    "enter_map_gameplay"
+   ],
+   "probe_ok": true,
+   "probe_status": "verified",
+   "action": "re-verified (probe recovered)"
+  },
+  {
+   "entry_id": "lua_api.ToolRegistry.direct_call",
+   "recipe_path": "tools/recipes/scene_tree_ops.py",
+   "tags": [
+    "ugc3_scene_tree",
+    "official_tool_call"
+   ],
+   "probe_ok": true,
+   "probe_status": "verified",
+   "action": "re-verified (probe recovered)"
+  },
+  {
+   "entry_id": "lua_api.ugc3_scene_tree.prefab_layer",
+   "recipe_path": "tools/recipes/scene_tree_ops.py",
+   "tags": [
+    "scene_tree_add",
+    "scene_tree_remove",
+    "scene_tree_transform"
+   ],
+   "probe_ok": true,
+   "probe_status": "verified",
+   "action": "re-verified (probe recovered)"
+  },
+  {
+   "entry_id": "lua_api.worldtype.mount_semantics",
+   "recipe_path": "tools/recipes/map_create_insert.py",
+   "tags": [
+    "model_insert"
+   ],
+   "probe_ok": true,
+   "probe_status": "verified",
+   "action": "re-verified (probe recovered)"
+  },
+  {
+   "entry_id": "route_c.import_obj_local",
+   "recipe_path": "tools/recipes/map_create_insert.py",
+   "tags": [
+    "route_c_import",
+    "model_import"
+   ],
+   "probe_ok": true,
+   "probe_status": "verified",
+   "action": "re-verified (probe recovered)"
+  },
+  {
+   "entry_id": "lua_api.uasset.preheat_absolute_path",
+   "recipe_path": "tools/recipes/map_create_insert.py",
+   "tags": [
+    "model_insert"
+   ],
+   "probe_ok": true,
+   "probe_status": "verified",
+   "action": "re-verified (probe recovered)"
+  }
+ ],
+ "entries_summary": {
+  "verified": 4,
+  "drifted": 6,
+  "dead_end": 1
+ },
+ "verdict": "all_green"
+}
