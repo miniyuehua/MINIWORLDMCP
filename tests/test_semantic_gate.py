@@ -79,3 +79,50 @@ def test_engine_bulk_write_not_gated(monkeypatch):
     dry = plans.dry_run(ops)  # 干跑路径绝不触发门控
     assert dry["ok"] is True
     assert called["n"] == 0
+
+
+# ------------------------------------- EV-EXAM-3 跟进：门控消息精确词表 + propose ok 标志修复
+
+@pytest.fixture()
+def exam_fx(monkeypatch, tmp_path):
+    from minworld_mcp import plan_student as ps
+    from minworld_mcp import replay
+    from minworld_mcp import plan_cache as pc
+    from minworld_mcp import route_learner as rl
+    monkeypatch.setattr(ps, "FEEDBACK_PATH", tmp_path / "fb.jsonl")
+    monkeypatch.setattr(ps, "PROPOSALS_PATH", tmp_path / "prop.jsonl")
+    monkeypatch.setattr(rl, "CASCADE_STATE_PATH", tmp_path / "cascade.json")
+    monkeypatch.setattr(replay, "REPLAY_PATH", tmp_path / "replay.jsonl")
+    monkeypatch.setattr(pc, "CACHE_PATH", tmp_path / "cache.json")
+    pc._reset()
+    rl._CASCADE = None
+    yield tmp_path
+    pc._reset()
+    rl._CASCADE = None
+
+
+def test_gate_message_uses_exact_vocab_names():
+    blocks = [{"x": x, "y": 7, "z": 30} for x in range(30, 38)]
+    out = _tool_json(server.mw_block_place_blocks(blocks=blocks))
+    msg = out["error"]["message"]
+    for name in ("wall", "stair_row", "cleanup_region", "pillar_row"):
+        assert name in msg, name  # 考生曾盲试 stairs/stair 全失败——必须给精确词表名
+
+
+def test_propose_success_not_flagged_as_error(exam_fx):
+    """EV-EXAM-3 发现：propose 返回体无 ok 键 → 成功提案被 is_error 逻辑误标失败。"""
+    s = {"task": "wall", "params": {"origin": [30, 7, 30], "axis": "x", "length": 8,
+                                    "height": 3, "thickness": 1, "blockid": 605}}
+    res = server.mw_plan_student(task_type="wall", params=s["params"])
+    assert res.isError is not True  # 客户端不再看到假错误标志
+    out = _tool_json(res)
+    assert out["ok"] is True and out["via"] == "distilled_student"
+
+
+def test_wall_missing_axis_loudly_rejected(exam_fx):
+    """缺 axis 曾静默按 z 处理（朝向完全不同且无告警）→ 现在 loudly 拒绝。"""
+    res = server.mw_plan_student(task_type="wall", params={
+        "origin": [30, 7, 30], "length": 8, "height": 3, "thickness": 1, "blockid": 605})
+    out = _tool_json(res)
+    assert out["ok"] is False and out["error"]["code"] == "STUDENT_COMPOSE_ERROR"
+    assert "axis" in out["error"]["message"]

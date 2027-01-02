@@ -191,9 +191,14 @@ _SHAPED_TYPES = {"pillar_row", "stair_row"}
 
 
 def _wall_dims(p: dict) -> list[int]:
-    if p.get("axis") == "x":
+    axis = p.get("axis")
+    if axis == "x":
         return [p["length"], p["height"], p["thickness"]]
-    return [p["thickness"], p["height"], p["length"]]
+    if axis == "z":
+        return [p["thickness"], p["height"], p["length"]]
+    # loudly 拒绝（EV-EXAM-3 教训）：缺 axis 曾静默按 z 处理——冷 agent 不传 axis
+    # 得到朝向完全不同的墙且无任何告警，违反封闭词表 loudly 铁律。
+    raise ValueError(f"wall 任务缺必填参数 axis（x|z）：params keys={sorted(p)}")
 
 
 def _bbox(fills: list[dict]) -> tuple[list[int], list[int]]:

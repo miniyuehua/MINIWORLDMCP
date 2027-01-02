@@ -359,9 +359,11 @@ def _gate_semantic(tool: str, n: int, kind: str) -> dict[str, Any] | None:
         "error": _err(
             "SEMANTIC_LAYER_REQUIRED",
             f"批量{kind} {n} 格达到语义层门槛（{_SEMANTIC_GATE_MIN}）：规范化形状语义（阶梯=每级渐高实心柱、"
-            "柱阵、空心盒等）只有描述符通道才能保证正确。两条正规路径：①规范形状（墙/平台/盒/柱阵/清理/"
-            "塔/阶梯）用 mw_plan_student(task_type=..., params=...) 提案 → mw_plan(execute, confirm=True)，"
-            "自然语言→描述符映射表调 mw_brief 看 build_semantics 节；②任意几何用 mw_plan 的 block_fill/"
+            "柱阵、空心盒等）只有描述符通道才能保证正确。两条正规路径：①规范形状用 "
+            "mw_plan_student(task_type=..., params=...) 提案 → mw_plan(execute, confirm=True)，"
+            "task_type 精确取值（封闭词表）=wall/platform/shell_box/pillar_row/cleanup_region/"
+            "box_fill/tower/stair_row（自然语言→描述符映射表调 mw_brief 看 build_semantics 节）；"
+            "②任意几何用 mw_plan 的 block_fill/"
             "block_write ops（同样享受批量合并+回读验证+幂等重放）。零散单点修补（<" + str(_SEMANTIC_GATE_MIN)
             + " 格）不受此限。" + extra,
             retryable=False),
@@ -736,7 +738,9 @@ def mw_plan_student(task_type: str = "", params: dict[str, Any] | None = None,
         if act == "propose":
             task = {"task": (task_type or "").strip(),
                     "params": dict(params or {})}
-            out = plan_student.propose(task)
+            # ok=True 显式带上：propose 返回体无 ok 键，曾致成功提案被 is_error 逻辑
+            # 误标为失败（审计/经验账本/客户端 isError 三处污染，EV-EXAM-3 发现）。
+            out = {"ok": True, **plan_student.propose(task)}
         elif act == "feedback":
             if not proposal_id:
                 out = {"ok": False, "error": {"code": "PROPOSAL_ID_REQUIRED",
