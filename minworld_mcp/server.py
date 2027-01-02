@@ -341,6 +341,37 @@ def mw_spawn_prefab(
     }, timeout_ms=8000)
 
 
+# EV-EXAM-2 强门控（用户拍板）：批量原语放置/删除必须走语义层。阈值为「零散修补」与
+# 「结构化建造」的分界——低于阈值保持原语自由，达到阈值拒绝并返回描述符映射指引。
+# 引擎内部批量写走 plans/native_ops 内部 dispatch，不经工具包装层，不受门控影响。
+_SEMANTIC_GATE_MIN = 8
+
+
+def _gate_semantic(tool: str, n: int, kind: str) -> dict[str, Any] | None:
+    """批量原语操作的语义层强门控：n>=阈值 → 拒绝并返回描述符映射指引。"""
+    if n < _SEMANTIC_GATE_MIN:
+        return None
+    extra = ("区域性清理请直接用 mw_plan_student(task_type='cleanup_region', params={origin, dx,dy,dz})"
+             if kind == "删除" else
+             "阶梯/柱阵等形状语义以描述符通道为准（如阶梯=每级渐高实心柱，非对角踏步块）")
+    return {
+        "ok": False, "success": False,
+        "error": _err(
+            "SEMANTIC_LAYER_REQUIRED",
+            f"批量{kind} {n} 格达到语义层门槛（{_SEMANTIC_GATE_MIN}）：规范化形状语义（阶梯=每级渐高实心柱、"
+            "柱阵、空心盒等）只有描述符通道才能保证正确。两条正规路径：①规范形状（墙/平台/盒/柱阵/清理/"
+            "塔/阶梯）用 mw_plan_student(task_type=..., params=...) 提案 → mw_plan(execute, confirm=True)，"
+            "自然语言→描述符映射表调 mw_brief 看 build_semantics 节；②任意几何用 mw_plan 的 block_fill/"
+            "block_write ops（同样享受批量合并+回读验证+幂等重放）。零散单点修补（<" + str(_SEMANTIC_GATE_MIN)
+            + " 格）不受此限。" + extra,
+            retryable=False),
+        "semantic_redirect": {
+            "canonical_shapes": "mw_plan_student（8 类封闭词表，语义见 mw_brief.build_semantics）",
+            "arbitrary_geometry": "mw_plan(ops=[block_fill/...], mode='execute', confirm=True)",
+        },
+    }
+
+
 @mcp.tool(annotations=IDEM)
 def mw_block_place_blocks(
     blocks: list[dict[str, Any]] | None = None, box: dict[str, int] | None = None,
@@ -354,9 +385,22 @@ def mw_block_place_blocks(
     mode="place"(默认) 调用官方 Block:PlaceBlock，mode="replace" 调用 Block:ReplaceBlock；
     verify=true（默认）逐格用 Block:GetBlockID 回读比对，返回 verified/mismatch/recolored 计数（闭环校验）。
     注意：带 color 的颜色方块（605）会被引擎量化成预染色方块 id（红→610、黑→602、黄→613…），
-    因此带色写入以“该格非空且与放置前不同”判定成功并计入 recolored，实际 id 可用 mw_block_get 读回。"""
+    因此带色写入以“该格非空且与放置前不同”判定成功并计入 recolored，实际 id 可用 mw_block_get 读回。
+    强门控：批量放置 ≥8 格（EV-EXAM-2 用户拍板）拒绝执行并返回 SEMANTIC_LAYER_REQUIRED——
+    规范形状走 mw_plan_student，任意几何走 mw_plan；零散单点修补（<8 格）不受限。"""
     started = time.monotonic()
     try:
+        if blocks:
+            n = len(blocks)
+        elif box:
+            n = (abs(box.get("x2", 0) - box.get("x1", 0)) + 1) * \
+                (abs(box.get("y2", 0) - box.get("y1", 0)) + 1) * \
+                (abs(box.get("z2", 0) - box.get("z1", 0)) + 1)
+        else:
+            n = 0
+        gated = _gate_semantic("mw_block_place_blocks", n, "放置")
+        if gated:
+            return _respond("mw_block_place_blocks", gated, started=started)
         res = native_ops.place_blocks(blocks=blocks, box=box, blockid=blockid, color=color, face=face,
                                       batch_per_tick=batch_per_tick, mode=mode, verify=verify)
         res.setdefault("via", "native_bridge")
@@ -381,7 +425,9 @@ def mw_block_remove_blocks(
     blocks: list[dict[str, Any]] | None = None, box: dict[str, int] | None = None,
     drop: bool = False, verify: bool = True, confirm: bool = False,
 ) -> Any:
-    """删除方块（官方 Block:DestroyBlock）：blocks=[{x,y,z}] 或 box；drop=是否掉落物品；verify=true 回读确认变为空气。破坏性操作，需 confirm=true。"""
+    """删除方块（官方 Block:DestroyBlock）：blocks=[{x,y,z}] 或 box；drop=是否掉落物品；verify=true 回读确认变为空气。破坏性操作，需 confirm=true。
+    强门控：批量删除 ≥8 格（EV-EXAM-2 用户拍板）拒绝执行并返回 SEMANTIC_LAYER_REQUIRED——
+    区域性清理走 mw_plan_student(task_type='cleanup_region') → mw_plan(execute)；零散修补（<8 格）不受限。"""
     if not confirm:
         return _respond("mw_block_remove_blocks", {
             "ok": False, "success": False,
@@ -389,6 +435,17 @@ def mw_block_remove_blocks(
         })
     started = time.monotonic()
     try:
+        if blocks:
+            n = len(blocks)
+        elif box:
+            n = (abs(box.get("x2", 0) - box.get("x1", 0)) + 1) * \
+                (abs(box.get("y2", 0) - box.get("y1", 0)) + 1) * \
+                (abs(box.get("z2", 0) - box.get("z1", 0)) + 1)
+        else:
+            n = 0
+        gated = _gate_semantic("mw_block_remove_blocks", n, "删除")
+        if gated:
+            return _respond("mw_block_remove_blocks", gated, started=started)
         res = native_ops.block_remove(blocks=blocks, box=box, drop=drop, verify=verify)
         res.setdefault("via", "native_bridge")
         return _respond("mw_block_remove_blocks", res, started=started)
