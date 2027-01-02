@@ -543,7 +543,31 @@
       "signature": "build_brief() -> dict",
       "interpreter": ".venv",
       "path": "minworld_mcp/brief.py",
-      "summary": "mw_brief 实现：一次调用聚合桥/游戏/路线C台账/资产/审计/技能证据（全节容错，证据先行入口）"
+      "summary": "mw_brief 实现：一次调用聚合桥/游戏/路线C台账/资产/审计/技能证据（全节容错，证据先行入口）；map_state 节含 cur_world/world_type/player_pos 与玩法态挂载警示（信息获取第一通道，决策前必读）"
+    },
+    {
+      "module": "LuaAPI[WorldArchiveMgr]（经 native_bridge.lua 执行）",
+      "func": "requestCreateWorldNotEnter / requestEnterWorld",
+      "signature": "WAM:requestCreateWorldNotEnter(worldtype, name, 0, 0, 0) -> new_worldid / WAM:requestEnterWorld(worldid) -> bool（进图~14s）",
+      "interpreter": ".venv",
+      "path": "docs/function_links_registry.md §6.26",
+      "summary": "纯 API 地图创建（t0/t1 实测 27→29）与进图；编辑器画布纯 API 路径穷尽（ChangeWorldToEditorSceneWorld=false / saveWorldForNewMap=保存复制），画布创建走 FGUI 门控应急"
+    },
+    {
+      "module": "LuaAPI[ToolRegistry]（官方 UGC3 工具面 118 工具）",
+      "func": "GetInst().tools[name].run(args)",
+      "signature": "ping → init_session{owid,uin} → create_prefab/list_prefabs → list_nodes/add_node/set_transform/remove_node{confirm=true}",
+      "interpreter": ".venv",
+      "path": "docs/function_links_registry.md §6.26",
+      "summary": "官方场景树=prefab 数据层（data/w<uin>/scenetree/prefab），remove_node 落盘可靠=GO:Destroy 幽灵根源解法；全链 6/6 实测"
+    },
+    {
+      "module": "LuaAPI[玩法态挂载语义]",
+      "func": "insert-verify rule",
+      "signature": "t0 生存图 sub=3 回退；t1 图 sub=1 可挂载但玩法态不渲染自由 GO",
+      "interpreter": ".venv",
+      "path": "docs/function_links_registry.md §6.26",
+      "summary": "插入验证纪律：以 brief.map_state.player_pos 为基准（面前 2.5 格/脚下），可见性验证必须在 UGC 编辑器画布，禁用编辑态高空坐标"
     },
     {
       "module": "minworld_mcp.deep_ops",

@@ -80,10 +80,18 @@ def _game() -> dict[str, Any]:
 
 _MAP_PROBE_LUA = (
     "return (function() local e=(IsUGCEditMode and IsUGCEditMode()) or false; "
-    "local m=false; local w='0'; "
+    "local m=false; local w='0'; local cw='0'; local wt=nil; local px,py,pz=nil,nil,nil; "
     "pcall(function() m=(UGCGetInst('UGCMapResourceMgr'):GetCurMap()~=nil) end); "
     "pcall(function() w=tostring(Service.World:GetWorldId(nil)) end); "
-    "return JSON:encode({edit=e, map=m, world_id=w}) end)()"
+    "pcall(function() cw=tostring(WorldArchiveMgr and WorldArchiveMgr:getCurWorldId() or '0') end); "
+    "pcall(function() local n=tonumber(cw); if n and n>0 then local d=WorldArchiveMgr:getMyWorldList():findWorldDesc(n); if d then wt=tostring(d.worldtype) end end end); "
+    "pcall(function() local A=package.loaded['luascript.ugc.framework.services.Actor']; "
+    "local uin=(WorldArchiveMgr and WorldArchiveMgr.getMyWorldList and nil); "
+    "local P=package.loaded['luascript.ugc.framework.services.trigger.Player']; "
+    "local u=(P and P.GetHostUin and P:GetHostUin()) or nil; "
+    "if A and u then local _,x,y,z=nil,A:GetPosition(u); px,py,pz=tonumber(x),tonumber(y),tonumber(z) end end); "
+    "return JSON:encode({edit=e, map=m, world_id=w, cur_world=cw, world_type=wt, "
+    "player_pos=(px and {px,py,pz} or nil)}) end)()"
 )
 
 
@@ -115,10 +123,24 @@ def _map_state() -> dict[str, Any]:
             val = json.loads(val)
         if isinstance(val, dict):
             in_map = bool(val.get("edit")) and bool(val.get("map"))
-            return {"bridge_online": True, "in_map": in_map,
-                    "world_id": str(val.get("world_id") or "0"),
-                    "edit_mode": bool(val.get("edit")), "cur_map": bool(val.get("map")),
-                    "warn": None if in_map else "Lua 可执行但不在地图内：世界/对象/模型 API 拿到的是空上下文，先 session_bootstrap.ensure_logged_in_map 进图"}
+            wt = val.get("world_type")
+            ppos = val.get("player_pos")
+            cur_w = str(val.get("cur_world") or val.get("world_id") or "0")
+            warn = None if in_map else (
+                "Lua 可执行但不在地图内：世界/对象/模型 API 拿到的是空上下文，先 session_bootstrap.ensure_logged_in_map 进图"
+                if not bool(val.get("map")) else
+                "玩法态（IsUGCEditMode=false）：GO:CreatePrefabInstObject 挂载可成功（sub=1）但玩法态不渲染自由对象，可见性验证须在 UGC 编辑器画布进行")
+            out = {"bridge_online": True, "in_map": in_map,
+                   "world_id": str(val.get("world_id") or "0"),
+                   "cur_world": cur_w,
+                   "edit_mode": bool(val.get("edit")), "cur_map": bool(val.get("map"))}
+            if wt is not None:
+                out["world_type"] = wt
+            if ppos:
+                out["player_pos"] = ppos
+                out["insert_verify_rule"] = "模型插入验证必须落在 player_pos 周边（面前 2.5 格或脚下），禁止沿用编辑态高空坐标"
+            out["warn"] = warn
+            return out
         return {"bridge_online": True, "in_map": None, "note": f"probe failed: {last_err}"}
     except Exception as e:  # noqa: BLE001
         return {"bridge_online": True, "in_map": None, "note": f"probe error: {e}"}
