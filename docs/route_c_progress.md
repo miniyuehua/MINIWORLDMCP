@@ -222,6 +222,13 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 17:05:46 — EV-TAB2-RERUN（U-TAB2-04 复跑）+ EV-TAB2-DET（scene_commit name 跨进程确定性修复）
+
+1) U-TAB2-04 复跑（新规范 TEACHER_SPEC/_schema_doc + 修正金标：pillar dims、shell_box shaped 不影响 88 任务集）重建 88 任务/16 提示词并重标（A1..A8/B1..B8，全部 done，176/176 行无缺失重复）：**A 决策 75.0% / exact 34.1%（agree 50%/50%，perturb 100%/18%）；B 决策 100% / exact 100%（agree、perturb 全 100%）；双组 struct 100% / valid 100%**。对照旧结果（归档 runtime/eval/teacher_ab_full_oldgold/）：A 81%/39%，B 93%/85%。解读：spec 澄清 + 金标修正没有让无范例 A 更一致（75/34 vs 81/39，波动属教师判定非确定性/风格偏好，上轮方差已证）；B 100% exact 的关键原因是 exemplars 含同任务 plan_cache 骨架（source=plan_cache 命中自身 task，源 `exemplars.for_task`）——本质是强提示下复现，而非独立泛化；production 形态（propose 附 exemplars）下稳定满分。2) EV-TAB2-DET（新 bug）：`scene_commit` name 用了内置 `hash((ttype, params))`——Python 每进程随机盐（PYTHONHASHSEED）→ 同一 task 跨进程 propose 出不同 name → **plan_id 漂移** → plan_done 幂等账本跨进程失效、教师金标/评测不可复现。修复：改 sha1(json.dumps([ttype, p], sort_keys=True))[:8] 取 16 进制模 1000 命名；新增 test_scene_commit_name_deterministic_across_processes（subprocess 不同 PYTHONHASHSEED 断言同 name）。全套 252 passed 1 skipped；capability_index --check True。
+- 新增/更新证据 ID：`EV-TAB2-RERUN`, `EV-TAB2-DET`
+- 解决未知项：`U-TAB2-04`
+
+
 ### 2027-01-02 16:55:51 — EV-TAB2-SHELLBOX + EV-TAB2-FINDINGS-2 + EV-TAB-SPEC：shell_box 补样挖出空心盒 verify 实心语义 bug，教师规范 schema 动态对齐
 
 1) EV-TAB-SPEC：教师可见 `TEACHER_SPEC` 静态文案曾与真实 params 漂移（写 size_x/dims/axis/dir/thickness 等实际不存在的键）→ 改为由 `plan_student._TASK_PARAM_KEYS` 动态生成（`_schema_doc` + `_TYPE_SEMANTICS`），杜绝再漂移；注意：EV-TAB-2 的 88 任务主结果采集于旧 spec（caveat，列 U-TAB2-04 待复跑确认）。2) U-TAB2-01 shell_box 补样（EV-TAB2-SHELLBOX）：8 地块 8 条 shell_box（dx/dy/dz/blockid 逐块变化），4 agree/4 perturb，BATCH=4 → A1,A2,B1,B2 四实例。旧金标下：A 决策 50% / exact 0%（8/8 revise），B 决策 100% / exact 75%；归档 runtime/eval/teacher_ab_shellbox_oldgold/。3) EV-TAB2-FINDINGS-2（教师审出的真 bug）：`_SHAPED_TYPES` 只含 pillar_row/stair_row，shell_box 不在 → 空心盒 bbox 内部空腔被实心语义判为失配（与 EV-SEM-V2 stair_row 同病）；且 shell_box 的 6 个壳面在棱角重叠，expect_count 不能用 sum(dims 乘积)（高估）→ 新增 `_union_voxels(fills)` 算并集体素。修复：`_SHAPED_TYPES` 加 shell_box + expect_count=_union_voxels + rate 体积感知（vol≤512→1.0）；`gen_plan_dataset.py::tpl_shell_box` 同步（allow_empty+expect_count=vol-(dx-2)(dy-2)(dz-2)，rate 体积感知）；固定 seed 重生成 datasets（480 行中 60 条 shell_box verify 字段变化；任务/骨架 tokens 不变 → npz 不重训）；新增测试 test_shell_box_verify_uses_shaped_semantics_with_union_count；全套 251 passed 1 skipped。4) 用修正金标重建 prompts 重标（4 实例）：A 决策 100% / exact 75%（2 条失配仅风格：fill 缺 id + 缺 scene_commit）；B 决策 100% / exact 100%（8/8）。结论：金标修对后无范例教师也能 100% 判对（exact 75%），范例增益（B exact 100%）还在。5) 用户迁移决策（2027-01-02）：迁移到 llama.cpp 核心改造 + Vulkan 通用加速（面向多环境分发）；微调定位=用户机可训练；LLM 首层=自然语言→任务描述符（而非先替换骨架生成器）。

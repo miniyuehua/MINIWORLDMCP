@@ -287,3 +287,29 @@ def test_shell_box_verify_uses_shaped_semantics_with_union_count():
     assert v["expect_count"] == 4 * 3 * 4 - 2 * 1 * 2 == 44   # 并集 44（sum 会算成 72）
     assert v["sample_rate"] == 1.0                              # vol 48 ≤ 512 → 全量
     assert r[-1]["op"] == "scene_commit"
+
+
+def test_scene_commit_name_deterministic_across_processes():
+    """EV-TAB2-DET：scene_commit.name 曾用内置 hash()（每进程随机盐）→ plan_id 跨进程漂移，
+    幂等账本/评测金标不可复现。同 task 不同 PYTHONHASHSEED 必须生成同一 name。"""
+    import os
+    import subprocess
+    import sys
+
+    code = (
+        "import json\n"
+        "from minworld_mcp import plan_student as ps\n"
+        "skel = [{'op': 'block_fill', 'id': 'tower', 'args': ['origin', 'dims', 'blockid', 'id']},"
+        " {'op': 'scene_commit', 'id': None, 'args': ['name']}]\n"
+        "r = ps.compose_plan({'task': 'tower', 'params': {'origin': [0, 0, 0], 'height': 3, 'blockid': 410}}, skel)\n"
+        "print(json.dumps(r[-1]['name']))"
+    )
+    repo = Path(__file__).resolve().parents[1]
+    outs = set()
+    for seed in ("1", "2"):
+        env = dict(os.environ, PYTHONHASHSEED=seed, PYTHONPATH=str(repo))
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                             cwd=str(repo), env=env, timeout=60)
+        assert res.returncode == 0, res.stderr
+        outs.add(res.stdout.strip())
+    assert len(outs) == 1

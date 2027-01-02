@@ -348,7 +348,11 @@ def compose_plan(task: dict, skeleton: list[dict]) -> list[dict]:
                             expect_blockid=int(fills[0].get("blockid", 0)),
                             sample_rate=VERIFY_RATE.get(ttype, 0.02))
         elif op == "scene_commit":
-            spec["name"] = f"{ttype}_{hash((ttype, json.dumps(p, sort_keys=True))) % 1000:03d}"
+            # 确定性 name（EV-TAB2-DET）：曾用内置 hash()——Python 每进程随机盐（PYTHONHASHSEED），
+            # 同一 task 跨进程 propose 出不同 name → plan_id 漂移 → plan_done 幂等账本跨进程失效、
+            # 教师金标/评测不可复现。改 sha1（稳定、与进程无关）。
+            h = int(hashlib.sha1(json.dumps([ttype, p], sort_keys=True).encode("utf-8")).hexdigest()[:8], 16)
+            spec["name"] = f"{ttype}_{h % 1000:03d}"
         elif op == "model_import":
             spec["path"] = p.get("path", "<待填>")
         elif op == "lua":
