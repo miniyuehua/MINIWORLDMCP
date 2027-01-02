@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 14:10:26 — EV-EXAM-1 冷 agent 考试基线：任务得分 2/3（墙建清完美/阶梯语义走样），语义层发现率 0%——冷 agent 完全绕过 mw_plan_student/mw_brief
+
+设计：全新上下文子智能体，仅给中性 MCP stdio 客户端（tools/mcp_client.py，新增）+ 自然语言目标（建墙+3级阶梯+只清墙留阶梯+确认），红线=禁读仓库文档/禁求助。评分=设备真值（tools/grade_cold_exam.py）+审计日志取证。耗时 10m14s。结果：①墙 24 格建+清+回读全对，零周边损伤（no_stray）——操作性任务冷 agent 完全能干；②阶梯 3/6 格：把「3 级阶梯级间隔 1 格」解读为对角单块（40,7,40)/(41,8,40)/(42,9,40)——语义上可辩护的自然语言歧义，金标 stair_row 实心柱语义藏在 mw_plan_student 的封闭词表里，考生从未发现；③语义层发现率 0%：56 次调用中 mw_plan_student/mw_plan/mw_brief 均为 0 次——直接用原语 mw_block_place_blocks手摆，整个学生/级联/验证栈对冷 agent 不可见；④效率：77% 调用（43 次）是串行单格 mw_block_get 回读（批量验证通道未被发现）；⑤confirm 门控有效：4 次报错全是 CONFIRM_REQUIRED/INVALID_PARAMS，agent 自行恢复。修复排序（对应缺口②）：①mw_ping/mw_game_state 类 T0 高频入口响应加 hint 字段指向 mw_brief 与mw_plan_student（建造任务优先走语义层）；②mw_block_get docstring/next 指向批量回读；③任务描述符映射（自然语言→8 类封闭词表）应通过工具表面暴露而非藏在 docstring。
+- 新增/更新证据 ID：
+
+
 ### 2027-01-02 13:52:13 — EV-FBAUTO-1 反馈自动化：mw_plan(execute) 服务端自动捕获 accepted/verified，agent 零手动反馈闭环（+9 用例，219 passed）
 
 缺口①（反馈闭环靠 agent 自觉）修复：plan_student.auto_capture(plan_id, exec_results) 在 mw_plan execute 成功后由服务端调用——执行 plan_id 命中学生提案→accepted=True；命中已登记 teacher_plan→教师修订被执行只补 verified（决策归 agent）；verified 从执行结果的 verify_blocks op 回读推导（全 ok→True/失败→False/无 verify op→None 不虚构）。幂等去重：提案状态 auto_complete 标记（exec_plan_id+verified），重复捕获与携带无新信息的手动反馈均 dedup 跳过——绝不双计奖励污染 LinUCB；verified 有新值时允许覆盖（agent 手动补充真值仍兼容）。响应附 auto_feedback 字段；非提案计划响应保持干净。生产语义澄清：propose 只登记学生草案，教师修订版要么经阶段1 teacher_plan 登记要么不匹配——匹配到提案即草案原样执行是正确语义。测试 9 用例（草稿/去重/手动去重/手动补充/教师修订路径/无 verify None/no-match/server 接线×2）。工具数不变 46。
