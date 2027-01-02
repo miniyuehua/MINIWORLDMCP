@@ -1,0 +1,26 @@
+{
+  "name": "nl_bench10",
+  "note": "EV-NL-BENCH：10 条自然语言建房指令（面向 agent 的原生说法；含未见参数组合/多种表述）。expected=封闭词表任务描述符真值（closed-vocab task descriptor）",
+  "items": [
+    {"id": 1, "text": "在 (40,7,40) 建 3 级阶梯，每级间隔 2，方块用 410",
+     "expected": {"task": "stair_row", "params": {"origin": [40, 7, 40], "count": 3, "gap": 2, "blockid": 410}}},
+    {"id": 2, "text": "从 (10,7,20) 起沿 x 轴建一堵长 7 高 4 厚 1 的墙，材料 605",
+     "expected": {"task": "wall", "params": {"origin": [10, 7, 20], "axis": "x", "length": 7, "height": 4, "thickness": 1, "blockid": 605}}},
+    {"id": 3, "text": "在 (10,7,20) 沿 z 方向造墙：长 6、高 3、厚 1，方块 605",
+     "expected": {"task": "wall", "params": {"origin": [10, 7, 20], "axis": "z", "length": 6, "height": 3, "thickness": 1, "blockid": 605}}},
+    {"id": 4, "text": "在 (-60,7,-80) 沿 x 轴排 5 根柱子，每根高 4，间隔 3，方块 605",
+     "expected": {"task": "pillar_row", "params": {"origin": [-60, 7, -80], "count": 5, "gap": 3, "height": 4, "blockid": 605}}},
+    {"id": 5, "text": "在 (12,7,34) 立一根高 6 的塔，方块 410",
+     "expected": {"task": "tower", "params": {"origin": [12, 7, 34], "height": 6, "blockid": 410}}},
+    {"id": 6, "text": "在 (-20,7,30) 铺一个 5x4 的平台，方块 605",
+     "expected": {"task": "platform", "params": {"origin": [-20, 7, 30], "dx": 5, "dz": 4, "blockid": 605}}},
+    {"id": 7, "text": "在 (5,7,5) 建一个 6x3x5 的空心盒子，方块 605",
+     "expected": {"task": "shell_box", "params": {"origin": [5, 7, 5], "dx": 6, "dy": 3, "dz": 5, "blockid": 605}}},
+    {"id": 8, "text": "在 (0,7,0) 填一个 4x2x3 的实心方块，方块 410",
+     "expected": {"task": "box_fill", "params": {"origin": [0, 7, 0], "dx": 4, "dy": 2, "dz": 3, "blockid": 410}}},
+    {"id": 9, "text": "把 (0,7,0) 起 8x3x8 的区域清理掉",
+     "expected": {"task": "cleanup_region", "params": {"origin": [0, 7, 0], "dx": 8, "dy": 3, "dz": 8}}},
+    {"id": 10, "text": "从 (30,7,-40) 出发，向 x 方向摆 2 级台阶，级间距 1，方块 112",
+     "expected": {"task": "stair_row", "params": {"origin": [30, 7, -40], "count": 2, "gap": 1, "blockid": 112}}}
+  ]
+}

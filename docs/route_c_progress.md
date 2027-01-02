@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 17:34:24 — EV-NL-BENCH + EV-ABLATE：10 条中文建房基准全绿 + 模板骨架≡学生骨架 490/490（学生=查表器实证）
+
+① NL 基准（tools/nl_bench10.json，10 条中文指令覆盖 8 类型）+ tools/eval_nl_bench10.py：parse_request 10/10 精确等于期望描述符、propose 10/10 通过 validate_ops+dry_run，mean_parse 0.70ms / mean_propose 34.1ms。② 消融：plan_student 新增零权重 template_skeleton(task)（与 tokens_to_skeleton(greedy_decode(task)) 逐节点同构，8 类型，count/类型非法 loudly raise）；tools/eval_ablation_template.py 在 plans_dataset.jsonl 480 + nl_bench10 10 = 490 条上：骨架全等 490/490（0 mismatch），模板计划 validate+dry_run 490/490 有效；student_decode mean 1.77ms vs template 0.0088ms（约 200×）。结论：该封闭分布上学生网络可被确定性模板 100% 等价替换，学生角色降级为分布漂移探针/反馈闭环，非主链必需；确定性层才是 agent 性能主导。③ tests/test_ablation_nl_bench.py 新增 15 用例；全套 281 passed 1 skipped；capability_index --check True。
+- 新增/更新证据 ID：
+
+
 ### 2027-01-02 17:27:30 — EV-NL-PARSE：中文意图正规化基线（mw_plan_student mode=parse/ask）——不引外部模型补齐自然语言→描述符层
 
 背景：用户定调不引入外部 LLM/llama.cpp；冷考显示考生天然用中文与口语键（steps/step_gap），此前只能自己翻译成封闭词表 params。交付确定性规则基线（零模型、零外部依赖）：新模块 minworld_mcp/nl_parse.py `parse_request(text, params, task_type)`：8 类型中文关键词识别（阶梯/外壳/清理/实心/平台/塔/柱阵/墙，顺序敏感）、坐标三元组（(x,y,z) 或 x=/y=/z=）、dims 三元组 NxNxN / 平台 NxN、命名参数（长/高/厚/间隔/间距/步长/根数等，含量词前置 N级/N根/N个）、axis（沿 x 轴 / x 方向 / 东西南北）、blockid（方块 410 / 410 方块 / 材料）；别名键归一（steps→count/step_gap→gap/...）；最终必须过 plan_student._validate_task 严格校验，缺参/识别不出一律 loudly ValueError（不补默认值）。接线：mw_plan_student 新增 `text` 参数与 mode=parse（返回 task 描述符）/ mode=ask（parse→propose 一步出 Plan IR）；解析失败错误码 PARSE_FAILED + hint。测试：tests/test_nl_parse.py 14 用例（8 类型、终考原话回归、别名归一、缺参/缺 axis/无法识别 loudly、server parse/ask 端到端）；全套 **266 passed 1 skipped**；capability_index 刷新（46 工具，--check True）。

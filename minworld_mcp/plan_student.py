@@ -211,6 +211,50 @@ def get_runtime() -> _StudentRuntime:
     return _RUNTIME
 
 
+# ---------------------------------------------------------------- 确定性模板骨架（EV-ABLATE）
+# 消融装置：不用权重，按任务类型直接给出与网络解码同构的 op 骨架（args 列表逐字对齐
+# tokens_to_skeleton 产物）。若与网络骨架在所有样本上等价，说明学生目前=模板查表。
+_T_TPL_FILL_ARGS = ["origin", "dims", "blockid", "id"]
+_T_TPL_VERIFY_ARGS = ["origin", "dims", "expect_blockid", "sample_rate"]
+_T_TPL_COMMIT_ARGS = ["name"]
+
+
+def template_skeleton(task: dict) -> list[dict]:
+    """确定性模板骨架（零权重）：返回与 `tokens_to_skeleton(greedy_decode(task))` 同构的节点表。"""
+    ttype = (task or {}).get("task")
+    p = (task or {}).get("params") or {}
+
+    def _fill(oid: str) -> dict:
+        return {"op": "block_fill", "id": oid, "args": list(_T_TPL_FILL_ARGS)}
+
+    verify = {"op": "verify_blocks", "id": None, "args": list(_T_TPL_VERIFY_ARGS)}
+    commit = {"op": "scene_commit", "id": None, "args": list(_T_TPL_COMMIT_ARGS)}
+
+    def _count() -> int:
+        n = p.get("count")
+        if not isinstance(n, int) or n <= 0:
+            raise ValueError(f"template_skeleton: {ttype} 需要正整数 count，实际 {n!r}")
+        return n
+
+    if ttype == "wall":
+        return [_fill("wall"), verify]
+    if ttype == "platform":
+        return [_fill("platform"), verify, commit]
+    if ttype == "shell_box":
+        return [_fill(x) for x in ("floor", "roof", "wall_n", "wall_s", "wall_w", "wall_e")] + [verify]
+    if ttype == "cleanup_region":
+        return [_fill("cleanup"), verify]
+    if ttype == "box_fill":
+        return [_fill("box"), verify, commit]
+    if ttype == "tower":
+        return [_fill("tower"), verify, commit]
+    if ttype == "pillar_row":
+        return [_fill("pillar")] * _count() + [verify]
+    if ttype == "stair_row":
+        return [_fill("step")] * _count() + [verify]
+    raise ValueError(f"template_skeleton: 未知 task_type {ttype!r}（封闭词表 {sorted(TASK_TYPES)}）")
+
+
 # ---------------------------------------------------------------- 组合引擎
 
 # 确定性填槽注册表：网络产骨架，数值在这里由代码填入（三铁律之二）。

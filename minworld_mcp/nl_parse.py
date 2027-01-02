@@ -46,9 +46,9 @@ def _prep(text: str) -> str:
 
 
 def _int_after(text: str, words: tuple[str, ...]) -> int | None:
-    """匹配 `<词> [:=：为]? 数>` 形式（也支持词后直接跟数字）。"""
+    """匹配 `<词> [:=：为/用/是]? 数>` 形式（也支持词后直接跟数字）。"""
     alt = "|".join(re.escape(w) for w in words)
-    m = re.search(rf"(?:{alt})\s*(?:[=:：]|为)?\s*(-?\d+)", text, re.IGNORECASE)
+    m = re.search(rf"(?:{alt})\s*(?:[=:：]|为|用|是)?\s*(-?\d+)", text, re.IGNORECASE)
     return int(m.group(1)) if m else None
 
 
