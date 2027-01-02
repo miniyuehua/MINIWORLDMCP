@@ -6,7 +6,7 @@
    连续 3 次 ui_thread 超时立即诊断窗口线程响应性并触发桥重绑，绝不盲等数分钟；
 3. 严格校验 /health 返回的 pid == 目标 MiniGameApp.exe PID，防止连到旧进程残留的 7801；
 4. 登录判定与点击合并在**同一次 Lua 往返**完成（检查 login_homepageAutoGen.ctrl.Btn_into_loginClick 就绪即点），
-   登录请求限次（默认最多 2 次、间隔 >=15s），避免重复点击；
+   登录请求限次（默认最多 2 次、实际间隔 >=30s，见代码常量），避免重复点击；
 5. 进图前隔离地图 omod/temp 下可疑的微小损坏 .uasset（历史 36B 假包会导致进图进程退出）。
 """
 from __future__ import annotations
@@ -20,9 +20,11 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import launcher, native_bridge as nb, native_helper as nh
+from . import launcher, native_bridge as nb
+from .config import get_config
 
 _k32 = ctypes.windll.kernel32
+_USER = ctypes.windll.user32  # IsWindow / SendMessageTimeoutW 是 user32 导出（EV-AUDIT-FIX-1：原先误挂 kernel32 必抛 AttributeError）
 
 
 class _PROCESSENTRY32(ctypes.Structure):
@@ -55,17 +57,23 @@ def find_process_pids(exe_name: str = "MiniGameApp.exe") -> list[int]:
 
 def window_pump_alive(hwnd: int, timeout_ms: int = 400) -> bool:
     """纯 Python 侧用 SendMessageTimeout(WM_NULL) 检查窗口所属线程是否在泵消息（不执行游戏 Lua）。"""
-    if not hwnd or not _k32.IsWindow(wt.HWND(hwnd)):
+    try:
+        if not hwnd or not _USER.IsWindow(wt.HWND(hwnd)):
+            return False
+        _USER.SendMessageTimeoutW.restype = wt.DWORD_PTR  # LRESULT 8 字节；只用作布尔也先取全宽防截断
+        res = wt.DWORD_PTR(0)
+        ok = _USER.SendMessageTimeoutW(wt.HWND(hwnd), 0x0000, 0, 0, 0x0002 | 0x0000, timeout_ms, ctypes.byref(res))
+        return bool(ok)
+    except Exception:  # noqa: BLE001 —— 诊断探针绝不反噬主流程（EV-AUDIT-FIX-1）
         return False
-    res = wt.DWORD_PTR(0)
-    ok = _k32.SendMessageTimeoutW(wt.HWND(hwnd), 0x0000, 0, 0, 0x0002 | 0x0000, timeout_ms, ctypes.byref(res))
-    return bool(ok)
 
 
 def _quarantine_tiny_uassets(world_id: int, log: Callable[[str], None]) -> list[str]:
     """移走地图 omod/temp 下 <256B 的伪 .uasset，防止进图加载崩溃。"""
     moved: list[str] = []
-    root = Path(os.environ["APPDATA"]) / "miniworddata112" / "data" / f"w{int(world_id)}" / "ugc" / "scene" / "assets"
+    # EV-AUDIT-FIX: 走统一配置（MW_GAME_DATA_DIR / config game_data_dir），
+    # 不再硬编码 %APPDATA%/miniworddata112（与可移植性声明对齐）。
+    root = Path(str(get_config().get("game_data_dir"))) / f"w{int(world_id)}" / "ugc" / "scene" / "assets"
     tmp_dir = root / "omod" / "temp"
     qdir = tmp_dir.parent / "_quarantine"
     if not tmp_dir.is_dir():
@@ -86,7 +94,11 @@ def _quarantine_tiny_uassets(world_id: int, log: Callable[[str], None]) -> list[
 
 def ensure_bridge_on_pid(pid: int, deadline: float, log: Callable[[str], None],
                          inject_attempts: int = 4) -> dict[str, Any]:
-    """确保目标 PID 上运行着新版 mw_bridge 且 lua_state 已捕获。"""
+    """确保目标 PID 上运行着新版 mw_bridge 且 lua_state 已捕获。
+
+    注入一律走 nb.ensure_injected（提权助手 helper_rpc 路径，EV-AUDIT-FIX-2）：
+    MCP server 进程通常不提权，直接调 native_helper.inject() 会因 NOT_ADMIN 必败。
+    """
     last_h: dict[str, Any] = {}
     last_inj: Any = None
     next_inject_at = 0.0
@@ -102,8 +114,12 @@ def ensure_bridge_on_pid(pid: int, deadline: float, log: Callable[[str], None],
             attempts += 1
             next_inject_at = now + 8.0
             try:
-                last_inj = nh.inject(pid=pid)
-                log(f"inject #{attempts} -> ok={last_inj.get('ok', True)}")
+                last_inj = nb.ensure_injected(pid=pid)
+                if not last_inj.get("ok"):
+                    err = last_inj.get("error") or {}
+                    log(f"inject #{attempts} -> {err.get('code', 'UNKNOWN')}: {str(err.get('message'))[:120]}")
+                else:
+                    log(f"inject #{attempts} -> ok (pid={last_inj.get('pid')})")
             except Exception as e:  # noqa: BLE001
                 log(f"inject #{attempts} error: {e}")
         time.sleep(0.5)
@@ -177,8 +193,22 @@ end)()
 """
 
 
+def _parse_hwnd(v: Any) -> int:
+    """EV-AUDIT-FIX: 兼容桥 health 返回的 hwnd 多形态（int / '0x...' 十六进制串 / 十进制串），
+    格式变化不再抛 ValueError。"""
+    if isinstance(v, int):
+        return v
+    s = str(v or "").strip()
+    if not s:
+        return 0
+    try:
+        return int(s, 16) if s.lower().startswith("0x") else int(s, 10)
+    except ValueError:
+        return 0
+
+
 def ensure_logged_in_map(
-    world_id: int = 31024076992189,
+    world_id: int | None = None,
     *,
     launch_if_missing: bool = True,
     overall_timeout_s: float = 150.0,
@@ -187,7 +217,16 @@ def ensure_logged_in_map(
     do_login: bool = True,
     verbose: bool = True,
 ) -> dict[str, Any]:
-    """一键完成游戏拉起、桥注入、API 登录、API 进图。返回含各阶段耗时与状态的结构化字典。"""
+    """一键完成游戏拉起、桥注入、API 登录、API 进图。返回含各阶段耗时与状态的结构化字典。
+
+    world_id 缺省时从 config 的 world_id 读取；两处都没有则 loudly 拒绝
+    （EV-AUDIT-FIX: 不再硬编码作者个人地图 ID）。
+    """
+    if world_id is None:
+        cfg_wid = get_config().get("world_id")
+        if not cfg_wid:
+            raise ValueError("world_id 未指定：请传参或在 config 中设置 world_id（此前硬编码的默认地图已移除）")
+        world_id = int(cfg_wid)
     t0 = time.time()
     phases: list[dict[str, Any]] = []
 
@@ -258,7 +297,7 @@ def ensure_logged_in_map(
         if not r.get("ok") and is_timeout:
             consecutive_stall += 1
             h_now = nb.health(timeout=1.0)
-            hwnd = int(str(h_now.get("hwnd", "0x0")), 16)
+            hwnd = _parse_hwnd(h_now.get("hwnd"))
             pump_ok = window_pump_alive(hwnd, 300)
             log(f"UI marshalling stall #{consecutive_stall} (bridge ui_timeouts={h_now.get('ui_timeouts')}, lua_tid={h_now.get('lua_tid')}, hwnd_tid={h_now.get('hwnd_tid')}, win32_pump_ok={pump_ok})")
             if consecutive_stall >= 3 and not pump_ok:
@@ -323,7 +362,14 @@ def ensure_logged_in_map(
 
 if __name__ == "__main__":
     import sys
-    wid = int(sys.argv[1]) if len(sys.argv) > 1 else 31024076992189
+    if len(sys.argv) > 1:
+        wid = int(sys.argv[1])
+    else:
+        cfg_wid = get_config().get("world_id")
+        if not cfg_wid:
+            print("用法: python -m minworld_mcp.session_bootstrap <world_id>（或在 config 设置 world_id）")
+            raise SystemExit(2)
+        wid = int(cfg_wid)
     out = ensure_logged_in_map(wid)
     print(json.dumps(out, ensure_ascii=False, indent=2), flush=True)
     raise SystemExit(0 if out.get("ok") else 1)

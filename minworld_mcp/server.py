@@ -81,6 +81,12 @@ def _audit(tool_name: str, ok: bool, is_error: bool, elapsed_ms: float, extra: d
             return
         p = RUNTIME_DIR / "logs" / "audit.jsonl"
         p.parent.mkdir(parents=True, exist_ok=True)
+        # EV-AUDIT-FIX: 审计日志轮转——超过 5MB 滚动为 .1（保留一代），防无界增长。
+        try:
+            if p.exists() and p.stat().st_size > 5 * 1024 * 1024:
+                p.replace(p.with_suffix(".jsonl.1"))
+        except Exception:
+            pass
         rec = {
             "ts": round(time.time(), 3), "tool": tool_name, "ok": ok, "isError": is_error,
             "elapsed_ms": round(elapsed_ms, 1), "pid": os.getpid(),
@@ -268,7 +274,15 @@ def _safe_call(tool_name: str, fn, *args, **kwargs) -> CallToolResult:
             return _respond(tool_name, data, is_error=False, started=started)
         return _respond(tool_name, {"ok": True, "data": res}, is_error=False, started=started)
     except Exception as e:
-        data = {"ok": False, "success": False, "error": _err("INVALID_PARAMS", f"{type(e).__name__}: {e}", retryable=False)}
+        # EV-AUDIT-FIX: 此前所有异常统一映射 INVALID_PARAMS——内部错误、桥故障都被标成
+        # 参数错误，误导上层 AI 决策。现在：自带 code 的领域异常（PlanError/HelperError）
+        # 原样透传；参数类异常 → INVALID_PARAMS；其余 → INTERNAL_ERROR（可重试）。
+        code = getattr(e, "code", None)
+        if not code:
+            code = "INVALID_PARAMS" if isinstance(e, (ValueError, TypeError, KeyError, IndexError)) else "INTERNAL_ERROR"
+        data = {"ok": False, "success": False,
+                "error": _err(str(code), f"{type(e).__name__}: {e}",
+                              retryable=(code == "INTERNAL_ERROR"))}
         return _respond(tool_name, data, is_error=False, started=started)
 
 
@@ -579,6 +593,21 @@ def mw_asset_registry(input_path: str = "", key: str = "", package_format: str =
 @mcp.tool(annotations=RO)
 def mw_official_tool(module: str, tool_name: str = "", args: dict[str, Any] | None = None) -> Any:
     """在游戏引擎主状态通过 7801 原生桥调用官方 Lua 工具模块（luascript.ugc.mcp.tools.*，如 ResourceAssetTools / AssetCreationTools），无需 7800 HTTP 服务。"""
+    # EV-AUDIT-FIX: wrapper 实现曾在重构中丢失（函数体只剩 docstring，调用恒返回 None）。
+    # dispatch 层 ops.official_tool（native_stdlib.lua）自带 luascript. 白名单 + run/函数双形态调用。
+    started = time.monotonic()
+    res = native_ops.dispatch("official_tool",
+                              {"module": module, "tool_name": tool_name, "args": args or {}},
+                              timeout_ms=8000)
+    if bool(res.get("success")):
+        return _respond("mw_official_tool",
+                        {"ok": True, "module": res.get("module"), "tool_name": res.get("tool_name"),
+                         "result": res.get("result")}, started=started)
+    return _respond("mw_official_tool",
+                    {"ok": False,
+                     "error": _err(str(res.get("error_code") or "EXEC_FAILED"), str(res.get("error")), retryable=False)},
+                    started=started, is_error=True)
+
 # ============================================================================
 # 6. 视觉截图（含 Set-of-Mark 编号标注）与 Win32 精确像素操作
 # ============================================================================

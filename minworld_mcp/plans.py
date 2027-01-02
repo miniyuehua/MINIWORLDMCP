@@ -66,7 +66,7 @@ OP_SPECS: dict[str, dict[str, Any]] = {
         "default_backend": "cpp_read",
     },
     "model_import": {
-        "params": {"input_path": (str, False), "asset_id": (str, False), "target": (dict, False)},
+        "params": {"input_path": (str, False), "asset_id": (str, False), "target": (str, False)},
         "intent": "model_import",
         "backends": [
             ("route_c_api", "mw_model_import", "路线C 纯 API+缓存", True),
@@ -254,7 +254,51 @@ def plan_id(ops: list[dict[str, Any]]) -> str:
 
 # ---------------------------------------------------------------- 执行
 
-_DONE: dict[str, set[int]] = {}   # plan_id -> 已完成 op 序号（幂等重放，内存态）
+_DONE: dict[str, set[int]] = {}   # plan_id -> 已完成 op 序号（幂等重放）
+_DONE_TS: dict[str, float] = {}   # plan_id -> 最近一次 execute 时间（TTL 裁剪用）
+# EV-AUDIT-FIX: 幂等账本此前是纯内存 dict，进程重启即丢（跨重启"断点续跑"名不副实）、
+# 永不清理无界增长。现在持久化到 runtime/plan_done.json，带 24h TTL 与容量上限。
+_DONE_PATH = Path(__file__).resolve().parent.parent / "runtime" / "plan_done.json"
+_DONE_TTL_S = 24 * 3600.0
+_DONE_MAX_ENTRIES = 500
+
+
+def _load_done() -> None:
+    if _DONE_PATH.exists():
+        try:
+            raw = json.loads(_DONE_PATH.read_text(encoding="utf-8"))
+            now = time.time()
+            for pid, rec in (raw or {}).items():
+                ts = float(rec.get("ts") or 0.0)
+                if now - ts < _DONE_TTL_S:
+                    _DONE[pid] = {int(i) for i in (rec.get("done") or [])}
+                    _DONE_TS[pid] = ts
+        except Exception:
+            pass
+
+
+def _save_done() -> None:
+    try:
+        now = time.time()
+        # prune：过期 + 容量上限（最旧优先淘汰）
+        stale = [p for p, ts in _DONE_TS.items() if now - ts >= _DONE_TTL_S]
+        for p in stale:
+            _DONE.pop(p, None)
+            _DONE_TS.pop(p, None)
+        while len(_DONE) > _DONE_MAX_ENTRIES:
+            oldest = min(_DONE_TS, key=lambda p: _DONE_TS.get(p, 0.0))
+            _DONE.pop(oldest, None)
+            _DONE_TS.pop(oldest, None)
+        _DONE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        payload = {p: {"done": sorted(d), "ts": _DONE_TS.get(p, now)} for p, d in _DONE.items()}
+        tmp = _DONE_PATH.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(_DONE_PATH)
+    except Exception:
+        pass  # 持久化失败绝不阻塞执行（内存态仍在，行为等同旧版）
+
+
+_load_done()
 _EXEC_HISTORY: list[dict[str, Any]] = []
 
 
@@ -356,6 +400,7 @@ def execute(ops: list[dict[str, Any]], confirm: bool = False) -> dict[str, Any]:
     pid = plan_id(ops)
     merged, mstats = expand_and_merge(ops)
     done = _DONE.setdefault(pid, set())
+    _DONE_TS[pid] = time.time()
     results: list[dict[str, Any]] = []
     t0 = time.monotonic()
     for idx, op in enumerate(merged):
@@ -365,6 +410,7 @@ def execute(ops: list[dict[str, Any]], confirm: bool = False) -> dict[str, Any]:
             continue
         sel = _pick_backend(op["op"])
         fn = _EXEC.get((op["op"], sel["backend"]))
+        op_t0 = time.monotonic()
         if fn is None:
             res = {"ok": False, "error": f"后端 {sel['backend']} 无执行体"}
         else:
@@ -374,8 +420,10 @@ def execute(ops: list[dict[str, Any]], confirm: bool = False) -> dict[str, Any]:
                 res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
         try:
             from . import route_learner
+            # EV-AUDIT-FIX: 每个 op 记录自身耗时（此前用计划起点 t0 的累计值，第 N 个 op
+            # 背上前 N 个 op 的总耗时，成本模型持续学歪）。
             route_learner.record(OP_SPECS[op["op"]]["intent"], sel["route"], bool(res.get("ok")),
-                                 (time.monotonic() - t0) * 1000.0,
+                                 (time.monotonic() - op_t0) * 1000.0,
                                  n_items=len(op.get("items", [])))
         except Exception:
             pass
@@ -384,6 +432,7 @@ def execute(ops: list[dict[str, Any]], confirm: bool = False) -> dict[str, Any]:
         results.append(entry)
         if res.get("ok"):
             done.add(idx)
+            _save_done()
         else:
             break  # 失败即停：重放时从断点续跑（幂等）
     elapsed = round((time.monotonic() - t0) * 1000.0, 1)

@@ -379,34 +379,6 @@ def _find_game_window(pid: int) -> tuple[int, int, str]:
     return (titled or found)[0]
 
 
-def _inject_via_window_hook(pid: int, dll: Path) -> dict[str, Any]:
-    """Last-resort loader: WH_GETMESSAGE hook. Windows' own loader maps the DLL into the game.
-
-    Requires mw_bridge.dll to export MwBridgeHookProc: it is loaded here only to obtain an
-    HMODULE (DllMain stays dormant outside MiniGameApp.exe).
-    """
-    hwnd, tid, title = _find_game_window(pid)
-    if not hwnd or not tid:
-        raise HelperError("NO_WINDOW", f"进程 {pid} 没有可见顶层窗口，无法挂 WH_GETMESSAGE 钩子")
-    hmod = kernel32.LoadLibraryW(str(dll.resolve()))
-    if not hmod:
-        raise HelperError("LOAD_LIB_FAILED", f"助手进程内 LoadLibrary({dll.name}) 失败 err={ctypes.get_last_error()}")
-    proc = kernel32.GetProcAddress(wt.HMODULE(hmod), b"MwBridgeHookProc")
-    if not proc:
-        raise HelperError("NO_HOOK_EXPORT", "DLL 未导出 MwBridgeHookProc")
-    hhk = user32.SetWindowsHookExW(WH_GETMESSAGE, ctypes.c_void_p(proc), wt.HMODULE(hmod), int(tid))
-    if not hhk:
-        raise HelperError("SET_HOOK_FAILED", f"SetWindowsHookEx 失败 err={ctypes.get_last_error()}")
-    _ACTIVE_HOOKS.append(int(hhk))
-    posted = 0
-    for _ in range(int(3)):
-        if user32.PostMessageW(hwnd, WM_NULL, 0, 0):
-            posted += 1
-        time.sleep(0.15)
-    return {"method": "SetWindowsHookEx", "hook": hex(int(hhk)), "tid": int(tid),
-            "hwnd": hex(int(hwnd)), "window_title": title, "posted": posted}
-
-
 def list_game_modules(pid: int | None = None) -> dict[str, Any]:
     """Diagnostic: module names loaded in the game process (needs admin)."""
     pids = [int(pid)] if pid else find_game_pids()
@@ -432,6 +404,25 @@ def list_game_modules(pid: int | None = None) -> dict[str, Any]:
                 "has_ucrtbase": "ucrtbase.dll" in names, "has_msvcrt": "msvcrt.dll" in names}
     finally:
         kernel32.CloseHandle(h)
+
+
+_XMM_MODRM = (0x84, 0x8C, 0x94, 0x9C, 0xA4, 0xAC, 0xB4, 0xBC)  # movdqu [rsp+disp32], xmmN 的 ModRM（mod=10, rm=100(SIB rsp)）
+
+
+def _xmm_transfer(save: bool) -> bytes:
+    """EV-AUDIT-FIX: 线程劫持 stub 的 XMM0-15 现场保存/恢复机器码。
+
+    被劫持线程可能停在依赖 volatile XMM0-5 的指令中间（ABI 不保护它们）；
+    XMM6-15 虽由被调方按 MS x64 ABI 保护，一并全存最稳（省去对每个被调方的假设）。
+    save=True: movdqu [rsp+i*16], xmm0..xmm15；False: 反向加载。"""
+    op = 0x7F if save else 0x6F
+    out = bytearray()
+    for i in range(16):
+        out += b"\xF3"
+        if i >= 8:
+            out += b"\x44"  # REX.R for xmm8-15
+        out += b"\x0F" + bytes([op, _XMM_MODRM[i % 8], 0x24]) + struct.pack("<i", i * 16)
+    return bytes(out)
 
 
 def _inject_via_manual_map(target: int, dll: Path) -> dict[str, Any]:
@@ -627,6 +618,8 @@ def _inject_via_manual_map(target: int, dll: Path) -> dict[str, Any]:
                 stub += b"\x41\x50\x41\x51\x41\x52\x41\x53\x41\x54\x41\x55\x41\x56\x41\x57"  # push r8..r15
                 stub += b"\x48\x89\xE3"          # mov rbx, rsp
                 stub += b"\x48\x83\xE4\xF0"      # and rsp, -16
+                stub += b"\x48\x81\xEC\x00\x01\x00\x00"  # sub rsp, 0x100 —— XMM 现场保存区（rsp 已 16 对齐）
+                stub += _xmm_transfer(True)      # movdqu [rsp+i*16], xmm0..xmm15
                 stub += b"\x48\x83\xEC\x20"      # sub rsp, 0x20 (shadow space)
                 cfg_rel = 0x600
                 cfg_blob = b""
@@ -641,6 +634,8 @@ def _inject_via_manual_map(target: int, dll: Path) -> dict[str, Any]:
                     stub += b"\x4D\x31\xC0"                          # xor r8, r8
                     stub += b"\x48\xB8" + struct.pack("<Q", t)       # mov rax, target
                     stub += b"\xFF\xD0"                              # call rax
+                stub += _xmm_transfer(False)     # movdqu xmm0..xmm15, [rsp+i*16] —— 还原现场
+                stub += b"\x48\x81\xC4\x00\x01\x00\x00"  # add rsp, 0x100 —— 释放 XMM 保存区
                 stub += b"\x48\x89\xDC"          # mov rsp, rbx
                 stub += b"\x41\x5F\x41\x5E\x41\x5D\x41\x5C\x41\x5B\x41\x5A\x41\x59\x41\x58"  # pop r15..r8
                 stub += bytes([0x5F, 0x5E, 0x5D, 0x5B, 0x5A, 0x59, 0x58])    # pop rdi rsi rbp rbx rdx rcx rax
@@ -660,13 +655,38 @@ def _inject_via_manual_map(target: int, dll: Path) -> dict[str, Any]:
                     raise HelperError("SET_CONTEXT_FAILED", f"SetThreadContext 失败 err={ctypes.get_last_error()}")
             finally:
                 kernel32.ResumeThread(ht)
-            time.sleep(1.0)  # let the entry point + DllMain return and the UI thread resume
+            # EV-AUDIT-FIX: 此前固定 sleep(1.0) 后无条件 VirtualFreeEx——若 DllMain/TLS 初始化
+            # 超 1 秒（起线程、扫 RTTI），线程仍在已释放页上执行 → 崩溃。改为轮询确认线程
+            # 已离开 stub 页（连续 4 次采样 RIP 不在页内 = 调用链已返回原代码）；15s 超时
+            # 则不释放（泄漏一页远好于踩已释放内存）。
+            stub_leaked = False
+            out_count = 0
+            dl_stub = time.time() + 15.0
+            while time.time() < dl_stub:
+                kernel32.SuspendThread(ht)
+                try:
+                    ctypes.memset(ctx, 0, 0x500)
+                    ctypes.memmove(ctx + CTX_FLAGS_OFF, struct.pack("<I", CONTEXT_FULL_AMD64), 4)
+                    rip_now = 0
+                    if kernel32.GetThreadContext(ht, ctx):
+                        rip_now = struct.unpack("<Q", ctypes.string_at(ctx + CTX_RIP_OFF, 8))[0]
+                finally:
+                    kernel32.ResumeThread(ht)
+                if int(stub_mem) <= rip_now < int(stub_mem) + 0x1000:
+                    out_count = 0
+                else:
+                    out_count += 1
+                    if out_count >= 4:
+                        break
+                time.sleep(0.25)
+            else:
+                stub_leaked = True
         finally:
             if ht:
                 kernel32.CloseHandle(ht)
             if ctx:
                 kernel32.VirtualFree(ctypes.c_void_p(ctx), 0, MEM_RELEASE)
-            if stub_mem:
+            if stub_mem and not stub_leaked:
                 kernel32.VirtualFreeEx(h, ctypes.c_void_p(int(stub_mem)), 0, MEM_RELEASE)
     finally:
         kernel32.CloseHandle(h)

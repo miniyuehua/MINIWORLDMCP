@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 15:51:28 — EV-AUDIT-FIX：外部审查 20 条清单验证与 P0-P3 修复（session_bootstrap 必炸×2 / 账本污染 / 空壳 wrapper / stub 现场保全 / 幂等落盘）
+
+外部审查提出约 20 条问题（高/中/低分级），逐条读码验证：18 条属实无冤枉，1 条（stub XMM6-15）方向对但真正缺口是 ABI 不保护的 volatile XMM0-5，其余为优化建议。P0：session_bootstrap window_pump_alive 误用 kernel32 调 user32 导出（诊断分支必 AttributeError 且无 try）改 _USER+try 防御；ensure_bridge_on_pid 直接 nh.inject（NOT_ADMIN 必败）改走 nb.ensure_injected 提权助手路径。P1：plans.execute 学习账本改 per-op 独立计时（原累计值污染成本模型）；OP_SPECS model_import target dict→str（与 model_quick 签名对齐，消除双门死锁）；mw_official_tool 空壳补回实现（native_ops.dispatch official_tool，真机冒烟 ok 返回真实资源列表）。P2：线程劫持 stub 补 XMM0-15 全现场保存/恢复（movdqu disp32 编码）+ 释放改 RIP 轮询就绪（连续 4 次不在页内，15s 超时不释放）；_DONE 幂等账本落盘 plan_done.json（24h TTL+500 上限，重启可断点续跑）；_safe_call 错误分类（领域异常透传/参数类 INVALID_PARAMS/其余 INTERNAL_ERROR retryable）。P3：world_id 硬编码移除改 config（缺省 loudly 拒绝）；_quarantine 走 game_data_dir；删 _inject_via_window_hook 死代码；审计 >5MB 轮转；登录间隔注释对齐 30s；_parse_hwnd 多形态兼容。242 passed 1 skipped（+10 用例）；capability index --check True。
+- 新增/更新证据 ID：
+
+
 ### 2027-01-02 15:29:54 — EV-EXAM-3 终考满分 + EV-BRIEF-HANG 挂死根因修复（四轮考试闭环）
 
 【终考（第四轮冷 agent 考试）满分 3/3】overall=True：stair_ok/wall_cleaned/no_stray 全 True；16 调用中语义层 8 次（brief 1 + plan_student 3 + plan 4），门控拦截 2 次全部正确转向，错误仅 3 个预期项（2 SEMANTIC_LAYER_REQUIRED + 1 OPS_EMPTY）。【四轮考试曲线】EXAM-1: 2/3、10m14s、56 调用、发现率 0% → EXAM-2(hint 修复): 2/3、2m04s、10 调用、效率 5.6x 但发现率仍 0%（hint 对有能力 agent 无转化力）→ EXAM-3(强门控 SEMANTIC_LAYER_REQUIRED _SEMANTIC_GATE_MIN=8): 3/3、语义层 10 次 → 终考(bug 修复后): 3/3、语义层 8 次、审计干净。结论：建议(hint)无转化力，拒绝+精确指引(强门控)立竿见影；发现率修复三件套=hint+build_semantics+强门控。【EV-BRIEF-HANG 根因修复】考生两轮报 mw_brief 挂 5-8 分钟而审计 207ms ok=True 的矛盾解开：build_semantics 的 params 表放了 21 处裸 type 对象（"blockid": int 类本身），_respond 的 json.dumps(default=str) 只兜底 text 预览，FastMCP 对 structuredContent 走 pydantic 严格序列化 → PydanticSerializationError 被响应任务吞掉 → JSON-RPC 响应从未写出 → 客户端无限挂起（服务端审计却 ok）。修复：①brief.py 21 处 type 对象改字符串 'int'；②server.py _respond 加 _sanitize_json 深度清洗防御层（任何工具返回非 JSON 原生叶子自动转 str/type.__name__，彻底消除该故障面）；③tests/test_brief_serialize.py 4 回归用例。验证：raw stdio 诊断 mw_ping 51ms / mw_brief 270ms 完整 14.5KB 响应（修复前 NO RESP 无限挂）；mcp_client.py 全链 9.5s（含启动）。232 passed 1 skipped。诊断装置 tools/diag_brief_hang.py + diag_size_scan.py（32KB 大响应均秒回，排除 payload 大小假设）。

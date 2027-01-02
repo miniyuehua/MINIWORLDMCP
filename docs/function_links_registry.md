@@ -364,3 +364,18 @@
 | mw_brief 挂死根因 | `brief._build_semantics()` params 表放 21 处裸 `int`（type 对象本身）当参数类型标注 → EV-EXAM-2 引入、EXAM-3 两轮考生各浪费 5-8 分钟。修复：类型标注全部改字符串 `'int'` | ✅ verified | build_brief 严格 json.dumps 修复前 TypeError / 修复后 7002 chars |
 | payload 大小排除 | FastMCP stdio + Windows 管道对 0.1KB→32KB 响应均秒回（50ms），大响应不是挂死因素 | ✅ verified | tools/diag_size_scan.py 12 档扫描 |
 | 考试环境注意 | 系统 python 无 mcp 模块 → server.py 启动即 ModuleNotFoundError；mcp_client.py 用 `sys.executable` 启 server，必须用仓库 `.venv/Scripts/python.exe` 跑客户端（server 启动失败表现为客户端挂起而非报错，同样是"静默挂"陷阱） | ✅ verified | 系统 python 跑 mcp_client 复现 300s TimeoutExpired；换 .venv 后正常 |
+
+### 6.18 2027-01-02 外部审查 20 条清单验证与修复（EV-AUDIT-FIX）
+
+| 修复 | 内容 | 状态 | 证据 |
+|---|---|---|---|
+| **P0 session_bootstrap ×2** | ①`window_pump_alive` 误用 kernel32 句柄调 user32 导出（IsWindow/SendMessageTimeoutW）→ 必抛 AttributeError 且无 try 包裹，UI_THREAD_BLOCKED 结构化诊断路径永远走不到；②`ensure_bridge_on_pid` 直接调 native_helper.inject()（首行 NOT_ADMIN 检查）→ MCP server 非提权必败。修复：①改 `_USER=user32`+restype 全宽+try 防御；②改走 `nb.ensure_injected`（helper_rpc 提权助手路径） | ✅ verified | tests/test_audit_fixes.py（mock helper 路径断言 + user32 属性断言） |
+| **P1 学习账本计时** | plans.execute 用计划起点 t0 的累计值入账 route_learner——第 N 个 op 背上前 N 个 op 总耗时，成本模型持续学歪。修复：per-op `op_t0` 独立计时 | ✅ verified | test_route_learner_record_gets_per_op_latency（关闭合并后双 op 独立计时断言） |
+| **P1 model_import schema** | OP_SPECS target 声明 (dict,False) 但 model_quick(target: str)——按 schema 传 dict 执行期必败、传 str 过不了校验。修复：schema 改 str（与 model_quick 签名一致） | ✅ verified | test_model_import_target_schema_matches_model_quick（get_type_hints 对齐） |
+| **P1 mw_official_tool 空壳** | wrapper 函数体只剩 docstring（重构中丢失），调用恒返回 None；228 测试全绿抓不到（测试只查工具名存在）。修复：按原语义补回 `native_ops.dispatch("official_tool", ...)` 实现（dispatch 层 ops.official_tool 白名单完好）。真机冒烟：ResourceAssetTools.list_map_resources 返回真实资源列表 | ✅ verified | tests + 真机 ok:true 35.7KB 结构化结果 |
+| **P2 stub XMM0-15 现场保存** | 线程劫持 stub 只保存 GPR+flags。关键点修正：XMM6-15 按 MS x64 ABI 由被调方保护，审查说的"破坏 6-15"不完全成立；**真正无保护的是 volatile XMM0-5**（被劫持线程可能停在依赖它们的指令中间）。修复：stub 全存 16 个 XMM（sub rsp,0x100 + movdqu×16 保存/恢复，disp32 编码 152B/侧） | ✅ verified | _xmm_transfer 机器码长度/模式断言；字节序列 F3 0F 7F 84 24 disp32 |
+| **P2 stub 释放竞态** | 固定 sleep(1.0) 后无条件 VirtualFreeEx——DllMain/TLS 超 1s 时线程仍在已释放页上。修复：轮询 GetThreadContext 确认 RIP 连续 4 次（0.25s 间隔）不在 stub 页内才释放；15s 超时不释放（泄漏一页远好于踩已释放内存） | ✅ verified | 代码审查 + 逻辑单测覆盖困难（线程级竞态），运行路径与旧版兼容 |
+| **P2 幂等账本持久化** | _DONE 纯内存 dict：重启即丢（跨重启断点续跑名不副实）、无界增长。修复：runtime/plan_done.json 原子写（tmp+replace），24h TTL + 500 条上限（最旧淘汰），启动加载 | ✅ verified | test_done_persist_and_ttl（roundtrip + TTL 过期不加载） |
+| **P2 _safe_call 错误分类** | 所有异常统一 INVALID_PARAMS 误导上层 AI。修复：自带 code 的领域异常（PlanError/HelperError）透传；ValueError/TypeError/KeyError/IndexError → INVALID_PARAMS；其余 → INTERNAL_ERROR（retryable=True） | ✅ verified | test_safe_call_error_classification 三分支 |
+| **P3 清理 6 项** | world_id 硬编码 31024076992189 移除（config world_id，缺省 loudly 拒绝）；_quarantine 走 config.game_data_dir（MW_GAME_DATA_DIR 生效）；删 _inject_via_window_hook 死代码（全仓库零调用）；审计日志 >5MB 轮转 .1；登录间隔注释 15s→30s 对齐代码；hwnd 解析 _parse_hwnd 兼容 int/0x串/十进制串 | ✅ verified | test_world_id_hardcode_removed / test_quarantine_uses_config_game_data_dir / test_parse_hwnd_compat |
+| 审查清单总评 | 20 条中 18 条代码实锤属实、无冤枉；1 条（XMM6-15 被 ABI 保护）方向对但真正缺口是 XMM0-5；5 条（回读批量化/退避/加密并行/plan缓存/verify_timeout）属优化建议非缺陷 | ✅ | 本节 |
