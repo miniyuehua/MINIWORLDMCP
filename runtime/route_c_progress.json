@@ -3,7 +3,7 @@
   "project": "MINIWORLDMCP Route C (offline model import -> local .uasset -> local registration -> local mesh load, zero UI / zero cloud upload)",
   "rea_reference": "https://github.com/morluto/rea (evidence_format:2 concepts, residual unknowns, reconstruction obligation ledgers, guided workflow check-first)",
   "created_at": "2027-01-01 19:16:06",
-  "updated_at": "2027-01-02 20:28:49",
+  "updated_at": "2027-01-02 21:03:35",
   "current_focus": "Architecture converged to 37 pure-API MCP tools + 2 gated emergency FGUI fallback tools (39 total) (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
   "subject_identities": {
     "libSandboxGame.dll": {
@@ -821,6 +821,13 @@
       "path": "runtime/screenshots/shot_1798892905729.png",
       "claim": "隔离后进干净地图 46408649846461 正常无崩溃",
       "recorded_at": "2027-01-02 20:28:49"
+    },
+    {
+      "evidence_id": "EV-MAP-CREATE-1",
+      "kind": "runtime_probe",
+      "detail": "requestCreateWorldNotEnter 五参创建 + requestEnterWorld 单参进图 + 场景树 6 工具全链输出",
+      "path": "docs/function_links_registry.md §6.26",
+      "recorded_at": "2027-01-02 21:03:35"
     }
   ],
   "obligations": [
@@ -1199,7 +1206,11 @@
     "ghost_model_residual": "GO:Destroy(id) 后 GetGameObject=nil 但渲染 Shino 仍累积；待标定 actor 级销毁接口",
     "crash_root_cause": "幽灵 actor 写入 chunk 存档（a-1_-1.a 含 s_77 引用），进图重建触发 0xC0000005；GO:Destroy 不落盘删除",
     "quarantine_procedure": "备份到 runtime/backup/<world>_<stamp> -> 原目录改名 _quarantine_<stamp>（可逆）；恢复=改回原名",
-    "reinstall_guidance": "重装不清 AppData 地图数据；版本通用性走 version_rebase.py 重算 11 锚点"
+    "reinstall_guidance": "重装不清 AppData 地图数据；版本通用性走 version_rebase.py 重算 11 锚点",
+    "requestCreateWorldNotEnter": "(self, num1_worldtype, str_name, num3, num4, num5) -> new_worldid",
+    "requestEnterWorld": "(self, worldid[, bool]) -> bool 进图",
+    "ugc_mcp_direct_call": "ToolRegistry:GetInst().tools[name].run(args) 118 tools, ping/init_session/list_prefabs/create_prefab/list_nodes/add_node/set_transform/remove_node",
+    "scene_tree_libdir": "data/w1528213181/scenetree/prefab"
   },
   "reusable_assets_and_mappings_index": [
     {
@@ -1533,6 +1544,11 @@
       "time": "2027-01-02 20:28:49",
       "title": "EV-CRASH-DIAG",
       "summary": "用户手动拉起进图崩溃（Launch.log 0xC0000005 ACCESS_VIOLATION ×多次 + 0xC000042C / 0xE24C4A02）根因定位：实验地图 w31024076992189 的 chunk 存档 a-1_-1.a 内嵌 s_7726156605184978621_9323 引用——坐标插模验证对象被写入地图存档，GO:Destroy 只删逻辑对象不落盘删除（渲染幽灵，§6.24 遗留），3 轮验证累积 4 个幽灵 actor；进图重建这些幽灵触发访问违例。处置：完整备份（141 文件/13.96MB 逐字节核对一致）到 runtime/backup/w31024076992189_20270102_202623 后，原目录改名隔离为 w31024076992189_quarantine_20270102_202623（可逆，未删除任何文件）。验证：隔离后 API 登录进干净地图 46408649846461 成功（FPS 224，无崩溃，大厅地图列表 28→27 张）。结论：崩溃源在地图数据而非游戏程序文件——重装游戏不会清理 AppData 地图数据，治不了本因；版本通用性演练应走 tools/version_rebase.py（11 锚点）而非重装。"
+    },
+    {
+      "time": "2027-01-02 21:03:35",
+      "title": "EV-MAP-CREATE/EV-UGC3-TOOLS: 地图创建与进入 API 标定 + 官方 UGC3 编辑器 MCP 工具面直调全链 6/6",
+      "summary": "大厅态 pcall 错误试探标定 WorldArchiveMgr:requestCreateWorldNotEnter(self, num1, str_name, num3, num4, num5)，实测 (0,\"probe\",0,0,0) 创建 31028371959485 成功（列表 27→28，worldtype=0）；requestEnterWorld(self, worldid[, bool]) 单参进图成功（FPS 230.5 生存开局，进图后自动生成 ugc/scene 结构=UGC3 目录层）；官方编辑器 MCP 工具面 118 工具直调通道打通：ToolRegistry:GetInst().tools[name].run(args) 绕过 7800 HTTP；ping→init_session(owid=1528213181)→create_prefab(s_7726193473184247485_9274)→list_nodes→add_node→set_transform→remove_node(confirm 门) 全链 6/6；场景树=prefab 数据层（data/w<uin>/scenetree/prefab），remove_node 落盘可靠 = §6.24 GO:Destroy 幽灵的根源解法；架构区分：prefab 数据层 vs 运行时 GO 实例层，模型挂载应迁移至 prefab 层 + place_blueprint（106 官方蓝图）。"
     }
   ],
   "safety_red_lines": [

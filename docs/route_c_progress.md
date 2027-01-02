@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 21:03:35 — EV-MAP-CREATE/EV-UGC3-TOOLS: 地图创建与进入 API 标定 + 官方 UGC3 编辑器 MCP 工具面直调全链 6/6
+
+大厅态 pcall 错误试探标定 WorldArchiveMgr:requestCreateWorldNotEnter(self, num1, str_name, num3, num4, num5)，实测 (0,"probe",0,0,0) 创建 31028371959485 成功（列表 27→28，worldtype=0）；requestEnterWorld(self, worldid[, bool]) 单参进图成功（FPS 230.5 生存开局，进图后自动生成 ugc/scene 结构=UGC3 目录层）；官方编辑器 MCP 工具面 118 工具直调通道打通：ToolRegistry:GetInst().tools[name].run(args) 绕过 7800 HTTP；ping→init_session(owid=1528213181)→create_prefab(s_7726193473184247485_9274)→list_nodes→add_node→set_transform→remove_node(confirm 门) 全链 6/6；场景树=prefab 数据层（data/w<uin>/scenetree/prefab），remove_node 落盘可靠 = §6.24 GO:Destroy 幽灵的根源解法；架构区分：prefab 数据层 vs 运行时 GO 实例层，模型挂载应迁移至 prefab 层 + place_blueprint（106 官方蓝图）。
+- 新增/更新证据 ID：`EV-MAP-CREATE-1`
+
+
 ### 2027-01-02 20:28:49 — EV-CRASH-DIAG
 
 用户手动拉起进图崩溃（Launch.log 0xC0000005 ACCESS_VIOLATION ×多次 + 0xC000042C / 0xE24C4A02）根因定位：实验地图 w31024076992189 的 chunk 存档 a-1_-1.a 内嵌 s_7726156605184978621_9323 引用——坐标插模验证对象被写入地图存档，GO:Destroy 只删逻辑对象不落盘删除（渲染幽灵，§6.24 遗留），3 轮验证累积 4 个幽灵 actor；进图重建这些幽灵触发访问违例。处置：完整备份（141 文件/13.96MB 逐字节核对一致）到 runtime/backup/w31024076992189_20270102_202623 后，原目录改名隔离为 w31024076992189_quarantine_20270102_202623（可逆，未删除任何文件）。验证：隔离后 API 登录进干净地图 46408649846461 成功（FPS 224，无崩溃，大厅地图列表 28→27 张）。结论：崩溃源在地图数据而非游戏程序文件——重装游戏不会清理 AppData 地图数据，治不了本因；版本通用性演练应走 tools/version_rebase.py（11 锚点）而非重装。
