@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-03 00:20:40 — ROUTE-ENGINE-2: 阶段1补齐（coordinate_probe 16ms / bridge_recover 60.2s 真机实证）+ 阶段3双源终结（capability_index 编译 master_index 视图）+ record_resolution L2 回写钩子
+
+coordinate_probe 配方（玩家坐标+朝向投影计算，16ms completed）；bridge_recover 配方（真实恢复场景 60.2s completed 实证）；master_index 12 条目；build_capability_index 新增 §2.5 资产知识视图（从 master_index 编译生成，手写 LuaAPI 行移除——master_index 为唯一权威）；asset_router.record_resolution（L2 走通链路草稿回写，2 次重复提示固化）；pytest 297 passed + sentinel all_green 11 verified。
+- 新增/更新证据 ID：`EV-ROUTE-ENGINE-2`
+
+
 ### 2027-01-03 00:13:07 — ROUTE-ENGINE: 三层路由引擎落地（L1 程序快路径 167ms 实证 / L2 升级契约 / L3 回写自增长）
 
 master asset table 五域分片（lua_api/official_tools/native_slots/re_anchors/secrets，secrets 不入 git）；asset_router：意图标签→配方→probe TTL 缓存→precondition 校验（brief.map_state 程序断言）→执行→postcondition 断言，escalate 四级（capability_gap/version_drift/precondition_failed/confirm_required），pipeline 组合器（from_step 输出线程化+并发），意图习得 intent_log（2 次重复提示固化），L3 register 回写；drift_sentinel：全配方 L0 probe 健康报告，漂移自动标 drifted，恢复自动 re-verified（自愈闭环实战验证：6 条误标条目自动恢复）；配方契约：RECIPE 声明 intent_tags/capability_boundary/preconditions/postconditions/version_probe/confirm_required；首个配方 map_create_insert（创建→进图→route C 导入→玩家周边插模→sub==1 断言）+ scene_tree_ops（官方工具面全链）；mw_route_exec MCP 工具暴露（T1 执行通道，T0 brief 不变，47 工具一致性与 live server 校验通过）；真机 L1 实证：scene_tree_ops 167ms completed 全链零 LLM 参与（此前手动 6 轮调用）。

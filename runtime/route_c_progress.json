@@ -3,7 +3,7 @@
   "project": "MINIWORLDMCP Route C (offline model import -> local .uasset -> local registration -> local mesh load, zero UI / zero cloud upload)",
   "rea_reference": "https://github.com/morluto/rea (evidence_format:2 concepts, residual unknowns, reconstruction obligation ledgers, guided workflow check-first)",
   "created_at": "2027-01-01 19:16:06",
-  "updated_at": "2027-01-03 00:13:07",
+  "updated_at": "2027-01-03 00:20:40",
   "current_focus": "Architecture converged to 37 pure-API MCP tools + 2 gated emergency FGUI fallback tools (39 total) (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
   "subject_identities": {
     "libSandboxGame.dll": {
@@ -842,6 +842,13 @@
       "detail": "router true-machine run scene_tree_ops completed 167ms; pytest 297 passed; drift sentinel self-heal 6->verified",
       "path": "runtime/assets/drift_report.json",
       "recorded_at": "2027-01-03 00:13:07"
+    },
+    {
+      "evidence_id": "EV-ROUTE-ENGINE-2",
+      "kind": "runtime_validation",
+      "detail": "2 new recipes true-machine verified; capability_index now compiles from master_index (dual-source terminated)",
+      "path": "runtime/assets/master_index.json",
+      "recorded_at": "2027-01-03 00:20:40"
     }
   ],
   "obligations": [
@@ -1229,7 +1236,8 @@
     "route_L1": "asset_router.run(intent_tags, params, confirm, brief_state) -> contract result",
     "route_L2_escalate_levels": "completed/capability_gap/version_drift/precondition_failed/confirm_required",
     "route_L3_writeback": "asset_router.register(entry_id, domain, intent_tags, ..., recipe_path)",
-    "mcp_route_tool": "mw_route_exec(intent, params_json, confirm, brief_first) T1"
+    "mcp_route_tool": "mw_route_exec(intent, params_json, confirm, brief_first) T1",
+    "route_recipes": "map_create_insert/scene_tree_ops/coordinate_probe/bridge_recover (4 of 6 planned; block_write_batch + version_rebase trigger pending)"
   },
   "reusable_assets_and_mappings_index": [
     {
@@ -1578,6 +1586,11 @@
       "time": "2027-01-03 00:13:07",
       "title": "ROUTE-ENGINE: 三层路由引擎落地（L1 程序快路径 167ms 实证 / L2 升级契约 / L3 回写自增长）",
       "summary": "master asset table 五域分片（lua_api/official_tools/native_slots/re_anchors/secrets，secrets 不入 git）；asset_router：意图标签→配方→probe TTL 缓存→precondition 校验（brief.map_state 程序断言）→执行→postcondition 断言，escalate 四级（capability_gap/version_drift/precondition_failed/confirm_required），pipeline 组合器（from_step 输出线程化+并发），意图习得 intent_log（2 次重复提示固化），L3 register 回写；drift_sentinel：全配方 L0 probe 健康报告，漂移自动标 drifted，恢复自动 re-verified（自愈闭环实战验证：6 条误标条目自动恢复）；配方契约：RECIPE 声明 intent_tags/capability_boundary/preconditions/postconditions/version_probe/confirm_required；首个配方 map_create_insert（创建→进图→route C 导入→玩家周边插模→sub==1 断言）+ scene_tree_ops（官方工具面全链）；mw_route_exec MCP 工具暴露（T1 执行通道，T0 brief 不变，47 工具一致性与 live server 校验通过）；真机 L1 实证：scene_tree_ops 167ms completed 全链零 LLM 参与（此前手动 6 轮调用）。"
+    },
+    {
+      "time": "2027-01-03 00:20:40",
+      "title": "ROUTE-ENGINE-2: 阶段1补齐（coordinate_probe 16ms / bridge_recover 60.2s 真机实证）+ 阶段3双源终结（capability_index 编译 master_index 视图）+ record_resolution L2 回写钩子",
+      "summary": "coordinate_probe 配方（玩家坐标+朝向投影计算，16ms completed）；bridge_recover 配方（真实恢复场景 60.2s completed 实证）；master_index 12 条目；build_capability_index 新增 §2.5 资产知识视图（从 master_index 编译生成，手写 LuaAPI 行移除——master_index 为唯一权威）；asset_router.record_resolution（L2 走通链路草稿回写，2 次重复提示固化）；pytest 297 passed + sentinel all_green 11 verified。"
     }
   ],
   "safety_red_lines": [

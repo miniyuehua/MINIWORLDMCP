@@ -173,10 +173,25 @@
 | `minworld_mcp.slot_policy.check / load_kb` | `check(bridge_policy=None, rtti=None) / load_kb()` | .venv | `minworld_mcp/slot_policy.py` | 核对在线桥槽位白名单与 slot_semantics.json 知识库一致性，返回自愈建议 |
 | `minworld_mcp.ui_fallback.adaptive / execute_fallback_steps` | `adaptive(api_fn, ui_steps=None, reason='', confirm=False, max_wait_s=10.0, hwnd=None, bridge=None) / execute_fallback_steps(bridge, steps, reason, confirm=False, hwnd=None)` | .venv | `minworld_mcp/ui_fallback.py` | 适应性 UI 备选：API 先行+超时/失败兜底 FGUI 语义步骤（confirm+reason 门控，MW_UI_FALLBACK=0 停用；语义选择器优先、盲坐标仅显式 fallback） |
 | `minworld_mcp.brief.build_brief` | `build_brief() -> dict` | .venv | `minworld_mcp/brief.py` | mw_brief 实现：一次调用聚合桥/游戏/路线C台账/资产/审计/技能证据（全节容错，证据先行入口）；map_state 节含 cur_world/world_type/player_pos 与玩法态挂载警示（信息获取第一通道，决策前必读） |
-| `LuaAPI[WorldArchiveMgr]（经 native_bridge.lua 执行）.requestCreateWorldNotEnter / requestEnterWorld` | `WAM:requestCreateWorldNotEnter(worldtype, name, 0, 0, 0) -> new_worldid / WAM:requestEnterWorld(worldid) -> bool（进图~14s）` | .venv | `docs/function_links_registry.md §6.26` | 纯 API 地图创建（t0/t1 实测 27→29）与进图；编辑器画布纯 API 路径穷尽（ChangeWorldToEditorSceneWorld=false / saveWorldForNewMap=保存复制），画布创建走 FGUI 门控应急 |
-| `LuaAPI[ToolRegistry]（官方 UGC3 工具面 118 工具）.GetInst().tools[name].run(args)` | `ping → init_session{owid,uin} → create_prefab/list_prefabs → list_nodes/add_node/set_transform/remove_node{confirm=true}` | .venv | `docs/function_links_registry.md §6.26` | 官方场景树=prefab 数据层（data/w<uin>/scenetree/prefab），remove_node 落盘可靠=GO:Destroy 幽灵根源解法；全链 6/6 实测 |
-| `LuaAPI[玩法态挂载语义].insert-verify rule` | `t0 生存图 sub=3 回退；t1 图 sub=1 可挂载但玩法态不渲染自由 GO` | .venv | `docs/function_links_registry.md §6.26` | 插入验证纪律：以 brief.map_state.player_pos 为基准（面前 2.5 格/脚下），可见性验证必须在 UGC 编辑器画布，禁用编辑态高空坐标 |
+| `tools.asset_router（L1 程序快路径）.run / run_pipeline / register / record_resolution` | `run(intent, params, confirm, brief_state) -> contract / run_pipeline(specs, parallel=True) / register(...) / record_resolution(tags, used_tools)` | .venv | `tools/asset_router.py` | 三层路由执行器：意图标签→master_index 配方→probe(TTL 缓存)→precondition 断言→执行→postcondition 断言；escalate 四级带 context_pack；L2 走通链路经 record_resolution/register 回写降级为 L1（MCP 暴露见 mw_route_exec） |
 | `minworld_mcp.deep_ops.check_deep_gate / deep_callv / deep_probe` | `check_deep_gate(confirm, reason) / deep_callv(obj, name='', func='', slot=None, arg1..arg5=0, coord='', timeout=10.0) / deep_probe(kind='probe'|'objects'|'logs', ...)` | .venv | `minworld_mcp/deep_ops.py` | T3 深层原生门控与包装：MW_DEEP_NATIVE=0 停用；slot 形式优先（活虚表+RTTI 校验）；调用前必须持 mw_brief 证据 |
+
+### 2.5 资产知识视图（`runtime/assets/master_index.json` 编译；查询用 `tools/asset_router.py`）
+
+| 条目 | 域 | 状态 | intent 标签 | 边界摘要 | 配方 |
+|---|---|---|---|---|---|
+| `lua_api.WorldArchiveMgr.requestCreateWorldNotEnter` | lua_api | verified | map_create | Creates gameplay-state worlds only. Editor canvas creation has NO verified API (see lua_ap | — |
+| `lua_api.WorldArchiveMgr.requestEnterWorld` | lua_api | verified | enter_map_gameplay | Resulting state is ALWAYS gameplay/survival. NOT editor canvas. If intent is enter_map_edi | `tools/recipes/map_create_insert.py` |
+| `lua_api.WorldArchiveMgr.ChangeWorldToEditorSceneWorld` | lua_api | dead_end | enter_map_editor_canvas | Verified dead end on 2027-01-02. Editor canvas creation requires FGUI gated fallback. | — |
+| `lua_api.ToolRegistry.direct_call` | official_tools | verified | ugc3_scene_tree、official_tool_call | Requires init_session{owid,uin} first (prefab_logged_on). SkillConfigBridge subsystem may  | `tools/recipes/scene_tree_ops.py` |
+| `lua_api.ugc3_scene_tree.prefab_layer` | official_tools | verified | scene_tree_add、scene_tree_remove、scene_tree_transform | Data-layer operations. Runtime GO instance layer (GO:CreatePrefabInstObject) is separate;  | `tools/recipes/scene_tree_ops.py` |
+| `lua_api.worldtype.mount_semantics` | lua_api | verified | model_insert | Data-layer mount success (sub=1) != visible rendering in gameplay state. | `tools/recipes/map_create_insert.py` |
+| `lua_api.gameplay_state.worldid_source` | lua_api | verified | coordinate_probe、player_pos、world_context | Player pos probe fails silently when host uin unavailable (death screen edge cases); calle | `tools/recipes/coordinate_probe.py` |
+| `route_c.import_obj_local` | lua_api | verified | route_c_import、model_import | apply=True requires target with Model component (host_player lacks one in gameplay state - | `tools/recipes/map_create_insert.py` |
+| `lua_api.uasset.preheat_absolute_path` | lua_api | verified | model_insert | GetModelZipFileResType requires ABSOLUTE posix path (game_data_dir prefix). Relative data/ | `tools/recipes/map_create_insert.py` |
+| `lua_api.GameObjectService.destroy_delay` | lua_api | verified | model_insert | GO:Destroy is async: GetGameObject may still hit right after destroy; objects verified gon | — |
+| `secrets.zipcrypto_password` | secrets | verified | route_c_decrypt | ZipCrypto password for .assetpacket offline decryption. Payload lives in shards/secrets_sh | — |
+| `lua_api.session_bootstrap.recover` | lua_api | verified | bridge_recover、game_launch、session_recover | Does NOT create worlds; in-map switching unverified (needs QuitWorld). | `tools/recipes/bridge_recover.py` |
 
 ---
 

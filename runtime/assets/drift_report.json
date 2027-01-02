@@ -1,5 +1,5 @@
 {
- "checked_at": "2027-01-03T00:04:45+08:00",
+ "checked_at": "2027-01-03T00:20:30+08:00",
  "recipes": [
   {
    "entry_id": "lua_api.WorldArchiveMgr.requestEnterWorld",
@@ -8,8 +8,7 @@
     "enter_map_gameplay"
    ],
    "probe_ok": true,
-   "probe_status": "verified",
-   "action": "re-verified (probe recovered)"
+   "probe_status": "verified"
   },
   {
    "entry_id": "lua_api.ToolRegistry.direct_call",
@@ -19,8 +18,7 @@
     "official_tool_call"
    ],
    "probe_ok": true,
-   "probe_status": "verified",
-   "action": "re-verified (probe recovered)"
+   "probe_status": "verified"
   },
   {
    "entry_id": "lua_api.ugc3_scene_tree.prefab_layer",
@@ -31,8 +29,7 @@
     "scene_tree_transform"
    ],
    "probe_ok": true,
-   "probe_status": "verified",
-   "action": "re-verified (probe recovered)"
+   "probe_status": "verified"
   },
   {
    "entry_id": "lua_api.worldtype.mount_semantics",
@@ -41,8 +38,18 @@
     "model_insert"
    ],
    "probe_ok": true,
-   "probe_status": "verified",
-   "action": "re-verified (probe recovered)"
+   "probe_status": "verified"
+  },
+  {
+   "entry_id": "lua_api.gameplay_state.worldid_source",
+   "recipe_path": "tools/recipes/coordinate_probe.py",
+   "tags": [
+    "coordinate_probe",
+    "player_pos",
+    "world_context"
+   ],
+   "probe_ok": true,
+   "probe_status": "verified"
   },
   {
    "entry_id": "route_c.import_obj_local",
@@ -52,8 +59,7 @@
     "model_import"
    ],
    "probe_ok": true,
-   "probe_status": "verified",
-   "action": "re-verified (probe recovered)"
+   "probe_status": "verified"
   },
   {
    "entry_id": "lua_api.uasset.preheat_absolute_path",
@@ -62,13 +68,22 @@
     "model_insert"
    ],
    "probe_ok": true,
-   "probe_status": "verified",
-   "action": "re-verified (probe recovered)"
+   "probe_status": "verified"
+  },
+  {
+   "entry_id": "lua_api.session_bootstrap.recover",
+   "recipe_path": "tools/recipes/bridge_recover.py",
+   "tags": [
+    "bridge_recover",
+    "game_launch",
+    "session_recover"
+   ],
+   "probe_ok": true,
+   "probe_status": "verified"
   }
  ],
  "entries_summary": {
-  "verified": 4,
-  "drifted": 6,
+  "verified": 11,
   "dead_end": 1
  },
  "verdict": "all_green"

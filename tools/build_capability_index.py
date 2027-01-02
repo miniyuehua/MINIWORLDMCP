@@ -171,18 +171,10 @@ PYTHON_APIS = [
      "signature": "build_brief() -> dict",
      "interpreter": ".venv", "path": "minworld_mcp/brief.py",
      "summary": "mw_brief 实现：一次调用聚合桥/游戏/路线C台账/资产/审计/技能证据（全节容错，证据先行入口）；map_state 节含 cur_world/world_type/player_pos 与玩法态挂载警示（信息获取第一通道，决策前必读）"},
-    {"module": "LuaAPI[WorldArchiveMgr]（经 native_bridge.lua 执行）", "func": "requestCreateWorldNotEnter / requestEnterWorld",
-     "signature": 'WAM:requestCreateWorldNotEnter(worldtype, name, 0, 0, 0) -> new_worldid / WAM:requestEnterWorld(worldid) -> bool（进图~14s）',
-     "interpreter": ".venv", "path": "docs/function_links_registry.md §6.26",
-     "summary": "纯 API 地图创建（t0/t1 实测 27→29）与进图；编辑器画布纯 API 路径穷尽（ChangeWorldToEditorSceneWorld=false / saveWorldForNewMap=保存复制），画布创建走 FGUI 门控应急"},
-    {"module": "LuaAPI[ToolRegistry]（官方 UGC3 工具面 118 工具）", "func": "GetInst().tools[name].run(args)",
-     "signature": "ping → init_session{owid,uin} → create_prefab/list_prefabs → list_nodes/add_node/set_transform/remove_node{confirm=true}",
-     "interpreter": ".venv", "path": "docs/function_links_registry.md §6.26",
-     "summary": "官方场景树=prefab 数据层（data/w<uin>/scenetree/prefab），remove_node 落盘可靠=GO:Destroy 幽灵根源解法；全链 6/6 实测"},
-    {"module": "LuaAPI[玩法态挂载语义]", "func": "insert-verify rule",
-     "signature": "t0 生存图 sub=3 回退；t1 图 sub=1 可挂载但玩法态不渲染自由 GO",
-     "interpreter": ".venv", "path": "docs/function_links_registry.md §6.26",
-     "summary": "插入验证纪律：以 brief.map_state.player_pos 为基准（面前 2.5 格/脚下），可见性验证必须在 UGC 编辑器画布，禁用编辑态高空坐标"},
+    {"module": "tools.asset_router（L1 程序快路径）", "func": "run / run_pipeline / register / record_resolution",
+     "signature": "run(intent, params, confirm, brief_state) -> contract / run_pipeline(specs, parallel=True) / register(...) / record_resolution(tags, used_tools)",
+     "interpreter": ".venv", "path": "tools/asset_router.py",
+     "summary": "三层路由执行器：意图标签→master_index 配方→probe(TTL 缓存)→precondition 断言→执行→postcondition 断言；escalate 四级带 context_pack；L2 走通链路经 record_resolution/register 回写降级为 L1（MCP 暴露见 mw_route_exec）"},
     {"module": "minworld_mcp.deep_ops", "func": "check_deep_gate / deep_callv / deep_probe",
      "signature": "check_deep_gate(confirm, reason) / deep_callv(obj, name='', func='', slot=None, arg1..arg5=0, coord='', timeout=10.0) / deep_probe(kind='probe'|'objects'|'logs', ...)",
      "interpreter": ".venv", "path": "minworld_mcp/deep_ops.py",
@@ -401,6 +393,24 @@ def render() -> tuple[str, dict]:
     ]
     for a in PYTHON_APIS:
         L.append(f"| `{a['module']}.{a['func']}` | `{a['signature']}` | {a['interpreter']} | `{a['path']}` | {a['summary']} |")
+
+    # 2.5 资产知识视图（master_index 编译产物：唯一权威在 runtime/assets/master_index.json，此处只读生成）
+    L += [
+        "",
+        "### 2.5 资产知识视图（`runtime/assets/master_index.json` 编译；查询用 `tools/asset_router.py`）",
+        "",
+        "| 条目 | 域 | 状态 | intent 标签 | 边界摘要 | 配方 |",
+        "|---|---|---|---|---|---|",
+    ]
+    try:
+        mi = json.loads((REPO_ROOT / "runtime" / "assets" / "master_index.json").read_text(encoding="utf-8"))
+        for eid, e in mi.get("entries", {}).items():
+            tags = "、".join(e.get("intent_tags") or [])
+            bnd = (e.get("boundary") or e.get("summary") or "")[:90].replace("|", "\\|").replace("\n", " ")
+            rp = f"`{e['recipe_path']}`" if e.get("recipe_path") else "—"
+            L.append(f"| `{eid}` | {e.get('domain','?')} | {e.get('status','?')} | {tags} | {bnd} | {rp} |")
+    except Exception as ex:  # noqa: BLE001
+        L.append(f"| (master_index unreadable: {ex}) | | | | | |")
 
     L += [
         "",

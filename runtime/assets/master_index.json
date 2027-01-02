@@ -124,12 +124,14 @@
    "domain": "lua_api",
    "status": "verified",
    "intent_tags": [
+    "coordinate_probe",
+    "player_pos",
     "world_context"
    ],
    "summary": "In gameplay state Service.World:GetWorldId() returns 0. Correct source: WorldArchiveMgr:getCurWorldId(). Player pos: Actor service GetPosition(uin); facing: GetFaceDirection(uin).",
    "signature": "WAM:getCurWorldId() -> int; package.loaded['luascript.ugc.framework.services.Actor']:GetPosition(uin)",
    "boundary": "Player pos probe fails silently when host uin unavailable (death screen edge cases); callers must handle nil pos.",
-   "recipe_path": null,
+   "recipe_path": "tools/recipes/coordinate_probe.py",
    "evidence_ids": [
     "EV-T1-CANVAS-1"
    ],
@@ -204,6 +206,25 @@
    ],
    "superseded_by": null,
    "probe_hint": "import minworld_mcp.route_c_local; check ZIPCRYPTO_PASSWORD non-empty"
+  },
+  "lua_api.session_bootstrap.recover": {
+   "domain": "lua_api",
+   "status": "verified",
+   "intent_tags": [
+    "bridge_recover",
+    "game_launch",
+    "session_recover"
+   ],
+   "summary": "Dead process -> launch -> inject -> API login -> enter map. Cold ~31.7s / hot ~11.5s.",
+   "signature": "session_bootstrap.ensure_logged_in_map(world_id=None, launch_if_missing=True)",
+   "boundary": "Does NOT create worlds; in-map switching unverified (needs QuitWorld).",
+   "recipe_path": "tools/recipes/bridge_recover.py",
+   "evidence_ids": [
+    "EV-BOOT-FAST",
+    "EV-API-LOGIN-LOOP"
+   ],
+   "superseded_by": null,
+   "probe_hint": null
   }
  }
 }

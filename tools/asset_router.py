@@ -280,6 +280,30 @@ def run_pipeline(specs: list[dict[str, Any]], confirm: bool = False,
 
 # --------------------------------------------------------------------------- L3 writeback
 
+def record_resolution(tags: list[str], used_tools: list[str], recipe_skeleton: dict[str, Any] | None = None,
+                      summary: str = "") -> dict[str, Any]:
+    """L2 writeback hook: after the LLM walks a new chain to completion, record it as a
+    drafted recipe candidate. Skeleton fields: intent_tags/intent/preconditions/steps.
+    Same-tag occurrences >= 2 promote the draft hint to 'solidify now'.
+    """
+    tags = [t.strip() for t in tags if t.strip()]
+    entry_id = f"draft.{tags[0] if tags else 'untagged'}_{int(time.time())}"
+    idx = load_index()
+    idx["entries"][entry_id] = {
+        "domain": "draft", "status": "drafted", "intent_tags": tags,
+        "summary": summary or "L2 resolution draft - solidify into a recipe when pattern repeats",
+        "signature": json.dumps(used_tools, ensure_ascii=False),
+        "boundary": None, "recipe_path": recipe_skeleton.get("recipe_path") if recipe_skeleton else None,
+        "evidence_ids": [], "superseded_by": None, "probe_hint": None,
+    }
+    save_index(idx)
+    occ = _occurrences(tags)
+    return {"draft_id": entry_id, "routable": False,
+            "solidify_hint": occ >= 2,
+            "note": ("pattern repeated - solidify into tools/recipes/*.py now (L1 candidate)"
+                     if occ >= 2 else "logged; auto-hint on next occurrence")}
+
+
 def register(entry_id: str, domain: str, intent_tags: list[str], summary: str,
              signature: str = "", boundary: str | None = None,
              recipe_path: str | None = None, evidence_ids: list[str] | None = None,
