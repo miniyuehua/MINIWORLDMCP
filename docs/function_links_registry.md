@@ -403,3 +403,11 @@
 | **shell_box 修正金标后重标** | 用新金标重建 prompts 重标（4 实例）：**A 决策 100% / exact 75%**（2 条失配仅风格：fill 缺 id + 缺 scene_commit）；**B 决策 100% / exact 100%**（8/8）。金标修对后无范例教师也能全对判决策（exact 75%），范例增益仍在（B 100%） | ✅ verified | runtime/eval/teacher_ab_shellbox/report.json（当前=新金标）|
 | **88 任务复跑（EV-TAB2-RERUN，U-TAB2-04 closed）** | 新 TEACHER_SPEC + 修正金标重建 88 任务/16 提示词重标（A1..A8/B1..B8）：**A 决策 75.0% / exact 34.1%**（agree 50/50，perturb 100/18）；**B 决策 100% / exact 100%**（agree/perturb 全 100%）；双组 struct 100%/valid 100%；176 行无缺失重复。旧结果（oldgold 归档）A 81%/39%、B 93%/85%。解读：spec 澄清+金标修正未让无范例 A 更一致（波动属教师非确定/风格偏好，方差已证）；**B 100% 关键=exemplars 含同任务 plan_cache 骨架（强提示复现）**，production 形态稳定满分 | ✅ verified | runtime/eval/teacher_ab_full/report.json；oldgold 归档 |
 | **scene_commit name 跨进程确定性（EV-TAB2-DET，修 bug）** | `compose_plan` 的 scene_commit name 曾用内置 `hash((ttype, params))`——Python 每进程随机盐（PYTHONHASHSEED）→ 同 task 跨进程 propose 出不同 name → **plan_id 漂移** → plan_done 幂等账本跨进程失效、教师金标/评测不可复现。修为 sha1(json.dumps([ttype,p],sort_keys=True))[:8] 模 1000；新增 test_scene_commit_name_deterministic_across_processes（subprocess 不同 PYTHONHASHSEED 同结果）；**252 passed 1 skipped** | ✅ verified | tests/test_plan_student.py；minworld_mcp/plan_student.py |
+
+### 6.20 2027-01-02 中文意图正规化基线（EV-NL-PARSE）
+
+| 联系 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| **nl_parse.parse_request(text, params, task_type)** | 确定性规则基线（零模型零依赖）：8 类型关键词（阶梯>外壳>清理>实心>平台>塔>柱阵>墙，顺序敏感）、坐标（(x,y,z)/x=/y=/z=）、dims 三元组 NxNxN 与平台 NxN、命名参数（长/高/厚/间隔/间距/步长、量词前置 N级/N根/N个）、axis（沿x轴/x方向/东西南北）、blockid（方块410/410方块/材料）；别名键归一（steps→count/step_gap→gap/width→dx/depth→dz…）；**最终必须过 `_validate_task` 严格校验**，缺参/无法识别 loudly `ValueError`（不补默认值） | ✅ verified | tests/test_nl_parse.py 14 用例（8 类型/终考原话/别名/缺参/缺 axis/无法识别/server 端到端） |
+| **mw_plan_student mode=parse / ask（新 `text` 参数）** | parse：text 中文 → `{ok, task}` 描述符；ask：parse→propose 一步返回 task + Plan IR 草案；解析失败错误码 `PARSE_FAILED` + hint；propose 路径不变。**动机**：冷考实证考生用口语键（steps/step_gap）被 loudly 拒绝后仍需自行翻译；本层给出无外部模型的可见基线 | ✅ verified | tests/test_nl_parse.py；capability_index 刷新（46 工具，--check True） |
+| 全套回归 | **266 passed, 1 skipped** | ✅ | pytest |

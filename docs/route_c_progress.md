@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 17:27:30 — EV-NL-PARSE：中文意图正规化基线（mw_plan_student mode=parse/ask）——不引外部模型补齐自然语言→描述符层
+
+背景：用户定调不引入外部 LLM/llama.cpp；冷考显示考生天然用中文与口语键（steps/step_gap），此前只能自己翻译成封闭词表 params。交付确定性规则基线（零模型、零外部依赖）：新模块 minworld_mcp/nl_parse.py `parse_request(text, params, task_type)`：8 类型中文关键词识别（阶梯/外壳/清理/实心/平台/塔/柱阵/墙，顺序敏感）、坐标三元组（(x,y,z) 或 x=/y=/z=）、dims 三元组 NxNxN / 平台 NxN、命名参数（长/高/厚/间隔/间距/步长/根数等，含量词前置 N级/N根/N个）、axis（沿 x 轴 / x 方向 / 东西南北）、blockid（方块 410 / 410 方块 / 材料）；别名键归一（steps→count/step_gap→gap/...）；最终必须过 plan_student._validate_task 严格校验，缺参/识别不出一律 loudly ValueError（不补默认值）。接线：mw_plan_student 新增 `text` 参数与 mode=parse（返回 task 描述符）/ mode=ask（parse→propose 一步出 Plan IR）；解析失败错误码 PARSE_FAILED + hint。测试：tests/test_nl_parse.py 14 用例（8 类型、终考原话回归、别名归一、缺参/缺 axis/无法识别 loudly、server parse/ask 端到端）；全套 **266 passed 1 skipped**；capability_index 刷新（46 工具，--check True）。
+- 新增/更新证据 ID：`EV-NL-PARSE`
+
+
 ### 2027-01-02 17:18:45 — EV-STUDENT-RETRAIN：现有 numpy plan 学生用最新修正数据集重训交付（val_exact=1.000）
 
 用户定调：不引入外部 LLM/llama.cpp（性能增益有限），尽快把现有专用学生（numpy 前向 plan 学生）训练交付。执行：用最新修正数据集（480 样本 445/35，含 pillar_row bbox 修正、shell_box shaped verify、确定性 scene_commit name）在 ai_pytorch venv 重训 torch seq2seq（345,245 参数，400ep，64.3s，CUDA）→ 产出 runtime/training/plan_student.npz + student_vocab.json，**val_exact_match=1.000**（ep80 起稳定 1.000）。验证：tests/test_plan_student.py + test_stair_validate.py 30 passed；全套 252 passed 1 skipped；plan_cache 以 npz 内容哈希失效（重训后自动重建）。用户澄清：「幽灵模型」= 游戏侧建模任务（与 AI 模型重名，非本议题）；「特异学生模型」= 现有 plan 学生交付。下一步待用户给幽灵模型（建模）需求细节。

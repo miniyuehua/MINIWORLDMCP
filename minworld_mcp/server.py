@@ -768,10 +768,12 @@ def mw_plan_student(task_type: str = "", params: dict[str, Any] | None = None,
                     mode: str = "propose", accepted: bool | None = None,
                     teacher_plan: list[dict[str, Any]] | None = None,
                     verified: bool | None = None,
-                    proposal_id: str = "", note: str = "") -> Any:
+                    proposal_id: str = "", note: str = "",
+                    text: str = "") -> Any:
     """【D1 蒸馏学生·plan 提案者 + D2 级联路由】纯 numpy 小网络（约 34 万参数，微秒级前向）：结构化任务描述符 → op 骨架 → 确定性组合引擎填数值槽 → validate+dry_run。训练侧 torch/CUDA（tools/train_plan_proposer.py），服务侧不 import torch。
 
     mode=propose（默认）：task_type∈{wall,platform,shell_box,pillar_row,cleanup_region,box_fill,tower,stair_row}（封闭词表 8 类，训练分布外 loudly 拒绝）+ params（结构化数值槽，零自然语言）→ 返回完整 Plan IR 草案 + 成本估算 + router 建议（LinUCB 级联：student_first=信任草案直接走 mw_plan(execute)；teacher_direct=先让云端修订再执行，奖励语义见反馈；建议调教师时附 teacher_exemplars 最相似已验证对供标注一致性）。**提案绝不执行**。
+    mode=parse：中文意图正规化基线（规则式确定性，零模型）：text=自然语言表述（如「在 (40,7,40) 建 3 级阶梯，每级间隔 2，方块 410」）→ 返回封闭词表任务描述符 {task, params}（_validate_task 严格校验；steps/step_gap 等别名自动归一）；缺参/不识别 loudly 报错。mode=ask：parse 后直接 propose（一步拿 task + 完整 Plan IR 草案）。
     mode=feedback：云端确认结果回流（schema v2，两阶段）。**通常无需手动调用**：mw_plan(execute)
     命中学生提案/教师修订时服务端已自动捕获（auto_feedback 字段，幂等去重）。手动补充仅用于：
     ①执行前的事前修订登记（accepted=False + teacher_plan，agr 精确比对：哈希相等=多余调用 reward-1，
@@ -783,7 +785,14 @@ def mw_plan_student(task_type: str = "", params: dict[str, Any] | None = None,
     started = time.monotonic()
     act = (mode or "propose").strip().lower()
     try:
-        if act == "propose":
+        if act == "parse":
+            from minworld_mcp import nl_parse
+            out = {"ok": True, "task": nl_parse.parse_request(text, params, task_type)}
+        elif act == "ask":
+            from minworld_mcp import nl_parse
+            _task = nl_parse.parse_request(text, params, task_type)
+            out = {"ok": True, "task": _task, **plan_student.propose(_task)}
+        elif act == "propose":
             task = {"task": (task_type or "").strip(),
                     "params": dict(params or {})}
             # ok=True 显式带上：propose 返回体无 ok 键，曾致成功提案被 is_error 逻辑
@@ -810,12 +819,16 @@ def mw_plan_student(task_type: str = "", params: dict[str, Any] | None = None,
                                 "params": dict(params or {})}, k=3)
         else:
             out = {"ok": False, "error": {"code": "MODE_UNKNOWN",
-                                          "message": f"mode='{act}' 不支持，可选 propose/feedback/exemplars/stats/info"}}
+                                          "message": f"mode='{act}' 不支持，可选 propose/parse/ask/feedback/exemplars/stats/info"}}
     except FileNotFoundError as e:
         out = {"ok": False, "error": {"code": "STUDENT_NOT_TRAINED", "message": str(e)}}
     except ValueError as e:
-        out = {"ok": False, "error": {"code": "STUDENT_COMPOSE_ERROR", "message": str(e)},
-               "hint": "任务描述符可能超出训练分布（封闭词表强制）；扩数据集后重跑 tools/train_plan_proposer.py"}
+        if act in ("parse", "ask"):
+            out = {"ok": False, "error": {"code": "PARSE_FAILED", "message": str(e)},
+                   "hint": "中文意图解析失败：补齐缺失参数或改传结构化 params（键名见 mw_brief.build_semantics）；mode=propose 可跳过解析"}
+        else:
+            out = {"ok": False, "error": {"code": "STUDENT_COMPOSE_ERROR", "message": str(e)},
+                   "hint": "任务描述符可能超出训练分布（封闭词表强制）；扩数据集后重跑 tools/train_plan_proposer.py"}
     except plans.PlanError as e:
         out = {"ok": False, "error": {"code": e.code, "message": e.message}}
     return _respond("mw_plan_student", out, is_error=not out.get("ok", False), started=started)
