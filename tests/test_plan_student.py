@@ -270,3 +270,20 @@ def test_compose_box_and_tower_single_fill(_weights_ready):
     s2 = _pick(_load_samples(), "tower")
     fill2 = [o for o in ps.propose(s2["task"])["plan"] if o["op"] == "block_fill"][0]
     assert fill2["dims"] == [1, s2["task"]["params"]["height"], 1] and fill2["id"] == "tower"
+
+
+def test_shell_box_verify_uses_shaped_semantics_with_union_count():
+    """EV-TAB2-FINDINGS-2（教师补样抓出）：空心盒壳 bbox 内部是空腔，实心语义会把合法空格
+    判失配；且 6 个壳面在棱角重叠 → expect_count 必须是并集格数（非 sum 乘积）。"""
+    skel = [{"op": "block_fill", "id": oid, "args": ["origin", "dims", "blockid", "id"]}
+            for oid in ("floor", "roof", "wall_n", "wall_s", "wall_w", "wall_e")]
+    skel += [{"op": "verify_blocks", "id": None, "args": ["origin", "dims", "expect_blockid"]},
+             {"op": "scene_commit", "id": None, "args": ["name"]}]
+    r = ps.compose_plan({"task": "shell_box",
+                         "params": {"origin": [-10, 7, -10], "dx": 4, "dy": 3, "dz": 4,
+                                    "blockid": 410}}, skel)
+    v = [o for o in r if o["op"] == "verify_blocks"][0]
+    assert v["dims"] == [4, 3, 4] and v["allow_empty"] is True
+    assert v["expect_count"] == 4 * 3 * 4 - 2 * 1 * 2 == 44   # 并集 44（sum 会算成 72）
+    assert v["sample_rate"] == 1.0                              # vol 48 ≤ 512 → 全量
+    assert r[-1]["op"] == "scene_commit"

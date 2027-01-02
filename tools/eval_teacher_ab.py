@@ -29,6 +29,29 @@ OUT = REPO / "runtime" / "eval" / "teacher_ab"
 N_TASKS = 16
 BATCH = 4  # 每个教师实例批 4 任务（两条件同构，批内顺序效应对等）
 
+# 教师可见的任务描述符 schema：单一事实源 = plan_student._TASK_PARAM_KEYS（EV-TAB-SPEC）。
+# 历史坑：静态文案曾漂移（写了 size_x/dims/axis/dir/thickness 等真实 params 里不存在的键），
+# 教师按文案对不上键 → 误 revise。改为动态生成；键名/必填逐项由真实校验表导出，杜绝再漂移。
+_TYPE_SEMANTICS = {
+    "wall": "沿轴 axis 的矩形墙体：占据 length×height 截面、thickness 厚",
+    "platform": "origin.y 高度的平板（厚 1），覆盖 dx×dz",
+    "shell_box": "空心盒体外壳（地/四墙/顶），内部留空；跨 dx×dy×dz",
+    "pillar_row": "count 根 1×height×1 竖柱沿 +x 排列，第 i 根起点 x = origin.x + i*gap（相邻起点间距 gap 格）",
+    "cleanup_region": "把区域 dx×dy×dz 内全部体素清为空气（blockid 冗余可带）",
+    "box_fill": "实心长方体 dx×dy×dz",
+    "tower": "单根实心塔柱 1×height×1",
+    "stair_row": "沿 +x 的 count 级阶梯：第 i 级起点 x = origin.x + i*gap，高 i+1 的 1×(i+1)×1 柱",
+}
+
+
+def _schema_doc() -> str:
+    lines = ["## 任务描述符 schema（task + params，零自然语言；键名逐字与键校验一致，不得臆造键）"]
+    for ttype, (allowed, required) in plan_student._TASK_PARAM_KEYS.items():
+        lines.append(f"- {ttype}: 参数 {', '.join(sorted(allowed))}"
+                     f"（必填: {', '.join(sorted(required))}）—— {_TYPE_SEMANTICS.get(ttype, '')}")
+    return "\n".join(lines) + "\n"
+
+
 # 教师可见的生产级上下文（唯一信息来源；不含组合引擎确定性规则）
 TEACHER_SPEC = """\
 # Plan IR 标注教师规范（生产级文档）
@@ -46,19 +69,7 @@ TEACHER_SPEC = """\
 - scene_commit: 可选 name(str)。语义：场景一次性提交（放在计划末尾）。
 - block_write: 必填 items(list)。语义：逐格写入（block_fill 是它的批量封装，优先用 block_fill）。
 
-## 任务描述符 schema（task + params，零自然语言）
-- wall: origin, axis('x'|'z'), length, height, thickness, blockid —— 沿轴的矩形墙体，
-  占据 length×height 截面、thickness 厚。
-- platform: origin, size_x, size_z, blockid —— origin.y 高度的平板（厚 1）。
-- shell_box: origin, dims, blockid —— 空心盒体（外壳，内部留空）。
-- pillar_row: origin, axis, count, gap, height, thickness, blockid —— 沿轴 count 根柱，
-  相邻柱起点间隔 gap 格（柱本身占 gap 中的 1 格起点位置，间隔=gap-1 空格），每柱
-  thickness×height×thickness。
-- cleanup_region: origin, dims —— 将区域内全部体素清为空气（blockid=0）。
-- box_fill: origin, dims, blockid —— 实心长方体填充。
-- tower: origin, height, blockid —— 实心塔柱（thickness=1 的竖柱）。
-- stair_row: origin, dir('+x'|'-x'|'+z'|'-z'), count, gap, blockid —— 沿方向 count 级阶梯，
-  相邻级起点间隔 gap 格，第 i 级是从地面起高 (i+1) 的 1×1 竖柱（单格宽）。
+""" + _schema_doc() + """
 
 ## 你的工作
 逐条审查学生草稿：草稿是否**精确**实现任务描述符？

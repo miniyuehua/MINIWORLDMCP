@@ -80,8 +80,11 @@ def tpl_shell_box(rng):
         {"op": "block_fill", "origin": [x0, y0, z0 + dz - 1], "dims": [dx, dy, 1], "blockid": bid, "id": "wall_s"},
         {"op": "block_fill", "origin": [x0, y0, z0], "dims": [1, dy, dz], "blockid": bid, "id": "wall_w"},
         {"op": "block_fill", "origin": [x0 + dx - 1, y0, z0], "dims": [1, dy, dz], "blockid": bid, "id": "wall_e"},
-        _verify_op([x0, y0, z0], [dx, dy, dz], bid, rate=0.005),
     ]
+    vol = dx * dy * dz
+    shell_cells = vol - (dx - 2) * (dy - 2) * (dz - 2)   # 壳体并集占格（dw,dz>=4, dy>=3 保证内腔存在）
+    plan.append({**_verify_op([x0, y0, z0], [dx, dy, dz], bid, rate=1.0 if vol <= 512 else 0.05),
+                 "allow_empty": True, "expect_count": shell_cells})
     return {"task": "shell_box", "params": {"origin": origin, "dx": dx, "dy": dy, "dz": dz,
                                             "blockid": bid}}, plan
 

@@ -222,6 +222,13 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 16:55:51 — EV-TAB2-SHELLBOX + EV-TAB2-FINDINGS-2 + EV-TAB-SPEC：shell_box 补样挖出空心盒 verify 实心语义 bug，教师规范 schema 动态对齐
+
+1) EV-TAB-SPEC：教师可见 `TEACHER_SPEC` 静态文案曾与真实 params 漂移（写 size_x/dims/axis/dir/thickness 等实际不存在的键）→ 改为由 `plan_student._TASK_PARAM_KEYS` 动态生成（`_schema_doc` + `_TYPE_SEMANTICS`），杜绝再漂移；注意：EV-TAB-2 的 88 任务主结果采集于旧 spec（caveat，列 U-TAB2-04 待复跑确认）。2) U-TAB2-01 shell_box 补样（EV-TAB2-SHELLBOX）：8 地块 8 条 shell_box（dx/dy/dz/blockid 逐块变化），4 agree/4 perturb，BATCH=4 → A1,A2,B1,B2 四实例。旧金标下：A 决策 50% / exact 0%（8/8 revise），B 决策 100% / exact 75%；归档 runtime/eval/teacher_ab_shellbox_oldgold/。3) EV-TAB2-FINDINGS-2（教师审出的真 bug）：`_SHAPED_TYPES` 只含 pillar_row/stair_row，shell_box 不在 → 空心盒 bbox 内部空腔被实心语义判为失配（与 EV-SEM-V2 stair_row 同病）；且 shell_box 的 6 个壳面在棱角重叠，expect_count 不能用 sum(dims 乘积)（高估）→ 新增 `_union_voxels(fills)` 算并集体素。修复：`_SHAPED_TYPES` 加 shell_box + expect_count=_union_voxels + rate 体积感知（vol≤512→1.0）；`gen_plan_dataset.py::tpl_shell_box` 同步（allow_empty+expect_count=vol-(dx-2)(dy-2)(dz-2)，rate 体积感知）；固定 seed 重生成 datasets（480 行中 60 条 shell_box verify 字段变化；任务/骨架 tokens 不变 → npz 不重训）；新增测试 test_shell_box_verify_uses_shaped_semantics_with_union_count；全套 251 passed 1 skipped。4) 用修正金标重建 prompts 重标（4 实例）：A 决策 100% / exact 75%（2 条失配仅风格：fill 缺 id + 缺 scene_commit）；B 决策 100% / exact 100%（8/8）。结论：金标修对后无范例教师也能 100% 判对（exact 75%），范例增益（B exact 100%）还在。5) 用户迁移决策（2027-01-02）：迁移到 llama.cpp 核心改造 + Vulkan 通用加速（面向多环境分发）；微调定位=用户机可训练；LLM 首层=自然语言→任务描述符（而非先替换骨架生成器）。
+- 新增/更新证据 ID：`EV-TAB-SPEC`, `EV-TAB2-SHELLBOX`, `EV-TAB2-FINDINGS-2`
+- 解决未知项：`U-TAB2-01`
+
+
 ### 2027-01-02 16:31:40 — EV-TAB2-FINDINGS：教师 A/B 失配深挖审出学生金标 pillar_row verify 跨距几何 bug 并修正
 
 对 EV-TAB-2 的 13 条 B 组 style_or_verify 失配做字段级 diff（教师 plan vs 学生金标 gold）后得到三类真实差异：(1) **pillar_row verify bbox 跨距 bug（已修）**：B17/B38（count=3 gap=2 h=3）教师 dims=[5,3,1]、学生金标 [6,3,1]——compose_plan 曾硬编码 `gap*count` 多出 1 列空列（正确 = (count-1)*gap+1，与 fills 几何及 stair_row 的 _bbox 一致）；gen_plan_dataset.py pillar 模板同病。已同步修两处并用固定 seed 重生成 datasets（480 行仅 60 条 pillar_row verify dims 变化，任务采样与骨架 tokens 全同 → npz 无需重训），新增回归 test_pillar_row_verify_bbox_span_is_count_minus_1_gap_plus_1（8 passed）；(2) **小体积非 shaped 类型 verify sample_rate 过低（未修，待决策 U-TAB2-03）**：tower(vol=4) rate=0.02 → _exec_verify samples=max(1,int(0.08))=1、step=4 → 只查底部 1 格；B 组教师给 1.0。shaped 类型已有「vol≤512→1.0」体积感知但未推广，统一会改变行为与验证成本（上限 64 回读），交用户决策；(3) 教师 plan 偶省 block_fill 的 id 字段 → plan_id 必不同，归 style_or_verify 合理。

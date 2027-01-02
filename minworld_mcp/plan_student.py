@@ -238,9 +238,10 @@ DIMS_OF = {
 # wall 的 dims 排布由 axis 决定（x → [length,height,thickness]，z → 翻转）
 VERIFY_RATE = {"wall": 0.02, "platform": 0.01, "shell_box": 0.005,
                "cleanup_region": 0.01, "box_fill": 0.01, "tower": 0.02}
-# 形状化验证类型：bbox 含合法空格（柱阵/阶梯），verify 用 allow_empty+expect_count，
-# rate 体积感知（≤512 全量精确校验占格数，>512 抽样只查异料）
-_SHAPED_TYPES = {"pillar_row", "stair_row"}
+# 形状化验证类型：bbox 含合法空格（柱阵/阶梯/空心盒壳），verify 用 allow_empty+expect_count，
+# rate 体积感知（≤512 全量精确校验占格数，>512 抽样只查异料）。
+# shell_box 由 EV-TAB-2 补样暴露：空心盒 bbox 内部必为空腔，实心语义会把合法空格判失配。
+_SHAPED_TYPES = {"pillar_row", "stair_row", "shell_box"}
 
 
 def _wall_dims(p: dict) -> list[int]:
@@ -258,6 +259,20 @@ def _bbox(fills: list[dict]) -> tuple[list[int], list[int]]:
     lo = [min(f["origin"][i] for f in fills) for i in range(3)]
     hi = [max(f["origin"][i] + f["dims"][i] - 1 for f in fills) for i in range(3)]
     return lo, [hi[i] - lo[i] + 1 for i in range(3)]
+
+
+def _union_voxels(fills: list[dict]) -> int:
+    """fills 并集的体素数（expect_count 正确值）——shell_box 的 6 个壳面在棱角处重叠，
+    简单 sum(dims 乘积) 会高估；柱阵/阶梯 fill 互不相交时与 sum 等价。"""
+    seen: set[tuple[int, int, int]] = set()
+    for f in fills:
+        x0, y0, z0 = f["origin"]
+        dx, dy, dz = f["dims"]
+        for x in range(x0, x0 + dx):
+            for y in range(y0, y0 + dy):
+                for z in range(z0, z0 + dz):
+                    seen.add((x, y, z))
+    return len(seen)
 
 
 def compose_plan(task: dict, skeleton: list[dict]) -> list[dict]:
@@ -326,8 +341,7 @@ def compose_plan(task: dict, skeleton: list[dict]) -> list[dict]:
                 spec.update(origin=lo, dims=dims,
                             expect_blockid=int(fills[0].get("blockid", 0)),
                             allow_empty=True,
-                            expect_count=sum(f["dims"][0] * f["dims"][1] * f["dims"][2]
-                                             for f in fills),
+                            expect_count=_union_voxels(fills),
                             sample_rate=1.0 if vol <= 512 else 0.05)
             else:
                 spec.update(origin=lo, dims=dims,
