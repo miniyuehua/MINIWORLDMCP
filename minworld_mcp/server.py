@@ -157,8 +157,27 @@ _NEXT_HINTS: dict[str, list[str]] = {
 }
 
 
+def _sanitize_json(obj: Any) -> Any:
+    """深度清洗为 JSON 原生类型（EV-BRIEF-HANG 防御）。
+
+    FastMCP 对 structuredContent 走 pydantic 严格序列化：任何非 JSON 原生叶子
+    （如裸 type 对象、numpy 标量、Path）会抛 PydanticSerializationError 且异常
+    被响应任务吞掉 → 客户端收不到任何响应、无限挂起（审计却 ok=True）。
+    此层保证 data 深度可序列化，彻底消除该故障面。"""
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_sanitize_json(v) for v in obj]
+    if isinstance(obj, type):
+        return obj.__name__
+    return str(obj)
+
+
 def _respond(tool_name: str, data: dict[str, Any], is_error: bool = False, images: list[ImageContent] | None = None,
              started: float | None = None, audit_detail: dict[str, Any] | None = None) -> CallToolResult:
+    data = _sanitize_json(data)
     if not is_error and data.get("ok", data.get("success", True)) and "next" not in data:
         hints = _NEXT_HINTS.get(tool_name)
         if hints:

@@ -3,7 +3,7 @@
   "project": "MINIWORLDMCP Route C (offline model import -> local .uasset -> local registration -> local mesh load, zero UI / zero cloud upload)",
   "rea_reference": "https://github.com/morluto/rea (evidence_format:2 concepts, residual unknowns, reconstruction obligation ledgers, guided workflow check-first)",
   "created_at": "2027-01-01 19:16:06",
-  "updated_at": "2027-01-02 14:10:26",
+  "updated_at": "2027-01-02 15:29:54",
   "current_focus": "Architecture converged to 37 pure-API MCP tools + 2 gated emergency FGUI fallback tools (39 total) (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
   "subject_identities": {
     "libSandboxGame.dll": {
@@ -505,6 +505,51 @@
       "path": "runtime/logs/audit.jsonl",
       "what": "考生 56 次调用审计取证（窗口 offset 2292）",
       "recorded_at": "2027-01-02 14:10:26"
+    },
+    {
+      "path": "runtime/logs/audit.jsonl",
+      "what": "复考窗口 10 次调用（offset 2367）",
+      "recorded_at": "2027-01-02 14:36:16"
+    },
+    {
+      "path": "tools/grade_cold_exam.py",
+      "what": "设备真值判定：stair 3/6 失配与首轮完全相同",
+      "recorded_at": "2027-01-02 14:36:16"
+    },
+    {
+      "path": "minworld_mcp/brief.py",
+      "what": "build_semantics 21 处裸 type 对象改字符串 'int'（挂死根因）",
+      "recorded_at": "2027-01-02 15:29:54"
+    },
+    {
+      "path": "minworld_mcp/server.py",
+      "what": "_respond 加 _sanitize_json 深度清洗防御层，structuredContent 保证可序列化",
+      "recorded_at": "2027-01-02 15:29:54"
+    },
+    {
+      "path": "tests/test_brief_serialize.py",
+      "what": "4 回归用例：严格序列化/pydantic/毒叶清洗/原生类型保真",
+      "recorded_at": "2027-01-02 15:29:54"
+    },
+    {
+      "path": "tools/diag_brief_hang.py",
+      "what": "raw stdio 分层诊断：mw_ping 51ms vs mw_brief NO RESP（复现）；修复后 270ms",
+      "recorded_at": "2027-01-02 15:29:54"
+    },
+    {
+      "path": "tools/diag_size_scan.py",
+      "what": "payload 尺寸扫描 0.1KB→32KB 均秒回：排除大响应假设",
+      "recorded_at": "2027-01-02 15:29:54"
+    },
+    {
+      "path": "tools/grade_cold_exam.py",
+      "what": "终考 overall=True 3/3（stair_ok/wall_cleaned/no_stray 全 True）",
+      "recorded_at": "2027-01-02 15:29:54"
+    },
+    {
+      "path": "runtime/logs/audit.jsonl",
+      "what": "终考审计：16 调用语义层 8 次，错误仅 3 预期项",
+      "recorded_at": "2027-01-02 15:29:54"
     }
   ],
   "obligations": [
@@ -752,7 +797,9 @@
     "rebase_decay_semantics": "verdict!=no_module_change 才衰减；例行重算不触发",
     "student_vocab_v2": "8 任务类型/29 token/480 样本（val_exact=1.000）",
     "shaped_verify": "verify_blocks allow_empty+expect_count（体积感知 rate）",
-    "vocab_drift": "级联特征维度变化 -> 陈旧臂自动遗忘 + vocab_drift 事件"
+    "vocab_drift": "级联特征维度变化 -> 陈旧臂自动遗忘 + vocab_drift 事件",
+    "exam_curve": "EXAM-1 2/3 发现率0% → EXAM-2 2/3 效率5.6x → EXAM-3 3/3 强门控 → 终考 3/3 语义层8次 审计干净",
+    "brief_hang_root_cause": "FastMCP structuredContent pydantic 严格序列化失败被任务吞掉 → 响应不写出客户端挂死；防御=_sanitize_json"
   },
   "reusable_assets_and_mappings_index": [
     {
@@ -1016,6 +1063,16 @@
       "time": "2027-01-02 14:10:26",
       "title": "EV-EXAM-1 冷 agent 考试基线：任务得分 2/3（墙建清完美/阶梯语义走样），语义层发现率 0%——冷 agent 完全绕过 mw_plan_student/mw_brief",
       "summary": "设计：全新上下文子智能体，仅给中性 MCP stdio 客户端（tools/mcp_client.py，新增）+ 自然语言目标（建墙+3级阶梯+只清墙留阶梯+确认），红线=禁读仓库文档/禁求助。评分=设备真值（tools/grade_cold_exam.py）+审计日志取证。耗时 10m14s。结果：①墙 24 格建+清+回读全对，零周边损伤（no_stray）——操作性任务冷 agent 完全能干；②阶梯 3/6 格：把「3 级阶梯级间隔 1 格」解读为对角单块（40,7,40)/(41,8,40)/(42,9,40)——语义上可辩护的自然语言歧义，金标 stair_row 实心柱语义藏在 mw_plan_student 的封闭词表里，考生从未发现；③语义层发现率 0%：56 次调用中 mw_plan_student/mw_plan/mw_brief 均为 0 次——直接用原语 mw_block_place_blocks手摆，整个学生/级联/验证栈对冷 agent 不可见；④效率：77% 调用（43 次）是串行单格 mw_block_get 回读（批量验证通道未被发现）；⑤confirm 门控有效：4 次报错全是 CONFIRM_REQUIRED/INVALID_PARAMS，agent 自行恢复。修复排序（对应缺口②）：①mw_ping/mw_game_state 类 T0 高频入口响应加 hint 字段指向 mw_brief 与mw_plan_student（建造任务优先走语义层）；②mw_block_get docstring/next 指向批量回读；③任务描述符映射（自然语言→8 类封闭词表）应通过工具表面暴露而非藏在 docstring。"
+    },
+    {
+      "time": "2027-01-02 14:36:16",
+      "title": "EV-EXAM-2 冷 agent 复考：hint 修复让效率提升 5.6×（10m14s/56 调用→2m04s/10 调用、零错误），但语义层发现率仍 0%——柔性引导对有能力 agent 无转化力",
+      "summary": "复考（同任务书同红线）：效率大幅改善——调用 56→10、时长 10m14s→2m04s、错误 4→0（批量验证内建使回读仅 6 次 vs 首轮 43 次串行）；墙建清零失误、零周边损伤。但语义层发现率仍 0%：考生看到 mw_ping 与 mw_block_place_blocks 响应中的 next hint 后仍然原语手摆，阶梯语义再次走样（对角 3 块 vs 金标实心柱 6 块，3/6）。结论：hint=建议，有能力 agent 在原语足以完成其理解的任务时会无视建议——发现率问题需要在「决策时刻」介入（批量放置响应内嵌规范化形状语义）或结构性解法（语义层成为最低阻力路径）。阶梯语义歧义本身是产品级决策点：规范化语义（实心柱）vs 字面读法（踏步块）需用户拍板介入方式。"
+    },
+    {
+      "time": "2027-01-02 15:29:54",
+      "title": "EV-EXAM-3 终考满分 + EV-BRIEF-HANG 挂死根因修复（四轮考试闭环）",
+      "summary": "【终考（第四轮冷 agent 考试）满分 3/3】overall=True：stair_ok/wall_cleaned/no_stray 全 True；16 调用中语义层 8 次（brief 1 + plan_student 3 + plan 4），门控拦截 2 次全部正确转向，错误仅 3 个预期项（2 SEMANTIC_LAYER_REQUIRED + 1 OPS_EMPTY）。【四轮考试曲线】EXAM-1: 2/3、10m14s、56 调用、发现率 0% → EXAM-2(hint 修复): 2/3、2m04s、10 调用、效率 5.6x 但发现率仍 0%（hint 对有能力 agent 无转化力）→ EXAM-3(强门控 SEMANTIC_LAYER_REQUIRED _SEMANTIC_GATE_MIN=8): 3/3、语义层 10 次 → 终考(bug 修复后): 3/3、语义层 8 次、审计干净。结论：建议(hint)无转化力，拒绝+精确指引(强门控)立竿见影；发现率修复三件套=hint+build_semantics+强门控。【EV-BRIEF-HANG 根因修复】考生两轮报 mw_brief 挂 5-8 分钟而审计 207ms ok=True 的矛盾解开：build_semantics 的 params 表放了 21 处裸 type 对象（\"blockid\": int 类本身），_respond 的 json.dumps(default=str) 只兜底 text 预览，FastMCP 对 structuredContent 走 pydantic 严格序列化 → PydanticSerializationError 被响应任务吞掉 → JSON-RPC 响应从未写出 → 客户端无限挂起（服务端审计却 ok）。修复：①brief.py 21 处 type 对象改字符串 'int'；②server.py _respond 加 _sanitize_json 深度清洗防御层（任何工具返回非 JSON 原生叶子自动转 str/type.__name__，彻底消除该故障面）；③tests/test_brief_serialize.py 4 回归用例。验证：raw stdio 诊断 mw_ping 51ms / mw_brief 270ms 完整 14.5KB 响应（修复前 NO RESP 无限挂）；mcp_client.py 全链 9.5s（含启动）。232 passed 1 skipped。诊断装置 tools/diag_brief_hang.py + diag_size_scan.py（32KB 大响应均秒回，排除 payload 大小假设）。"
     }
   ],
   "safety_red_lines": [

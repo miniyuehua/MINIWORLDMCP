@@ -354,3 +354,13 @@
 | 幂等重放语义注意 | **完全相同的清理计划 plan_id 相同 → 重放跳过**（重复清理不生效）；workaround：差异化 op（拆分/移动一格）。已在真机实测 | ✅ observed | 本节 |
 | 真机端到端 | tower（h3）8/8→occupied 3 精确匹配 +1.0；stair_row（3 级 gap2）shaped 验证 occupied=6==expect_count → 纠正性反馈 +1.0（mean_reward 0.33）；清理 0 失配；replay buffer 3 条演示后清空 | ✅ verified | proposal_id b1d3c528aa6c39c5 / d0321bab3436721c |
 | 测试 | 185 passed 1 skipped（+6 用例：新类型金标/step 按序/box/tower/维度漂移遗忘×2/形状化验证）；capability_index --check True | ✅ | pytest |
+
+### 6.17 2027-01-02 FastMCP structuredContent 序列化约定与 mw_brief 挂死根因（EV-BRIEF-HANG）
+
+| 联系 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| **FastMCP structuredContent 序列化约定（重大陷阱）** | 工具返回 CallToolResult 后，FastMCP 对 `structuredContent` 走 **pydantic 严格序列化（无 default=str 兜底）**；任何非 JSON 原生叶子（裸 type 对象、numpy 标量、Path）→ `PydanticSerializationError` 被 anyio 响应任务**静默吞掉** → JSON-RPC 响应**从未写出**，客户端无限挂起；服务端 `_respond` 审计却 ok=True elapsed 正常（审计写在响应写出之前）。诊断特征：审计有记录 + 客户端零响应 = 序列化层挂死 | ✅ verified | tools/diag_brief_hang.py raw stdio 复现（mw_ping 51ms vs mw_brief NO RESP；audit.jsonl 同刻 ok=True 260ms） |
+| `_sanitize_json(obj)`（server.py 防御层） | 深度清洗：dict/list/tuple/set 递归；裸 type → `__name__`；其余非原生叶子 → `str()`；原生类型（bool/int/float/str/None）原样保真。挂在 `_respond` 入口，任何工具 data 先清洗再进 structuredContent，彻底消除该故障面 | ✅ verified | tests/test_brief_serialize.py 4 用例（毒叶清洗/原生保真/strict json/pydantic） |
+| mw_brief 挂死根因 | `brief._build_semantics()` params 表放 21 处裸 `int`（type 对象本身）当参数类型标注 → EV-EXAM-2 引入、EXAM-3 两轮考生各浪费 5-8 分钟。修复：类型标注全部改字符串 `'int'` | ✅ verified | build_brief 严格 json.dumps 修复前 TypeError / 修复后 7002 chars |
+| payload 大小排除 | FastMCP stdio + Windows 管道对 0.1KB→32KB 响应均秒回（50ms），大响应不是挂死因素 | ✅ verified | tools/diag_size_scan.py 12 档扫描 |
+| 考试环境注意 | 系统 python 无 mcp 模块 → server.py 启动即 ModuleNotFoundError；mcp_client.py 用 `sys.executable` 启 server，必须用仓库 `.venv/Scripts/python.exe` 跑客户端（server 启动失败表现为客户端挂起而非报错，同样是"静默挂"陷阱） | ✅ verified | 系统 python 跑 mcp_client 复现 300s TimeoutExpired；换 .venv 后正常 |
