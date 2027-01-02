@@ -487,3 +487,12 @@
 | **生存态 worldid 探针坑** | 生存玩法态 `Service.World:GetWorldId()` 返回 0（编辑态语义），**正确来源 = `WorldArchiveMgr:getCurWorldId()`**；GO 上下文（GameObjectService/CreatePrefabInstObject/GetGameObject）在生存态完全可用；插模 uasset 预热必须传**绝对路径**（game_data_dir 开头 posix 路径），相对 `data/w...` 路径返回 -1；zipType=2 = 本地 uasset 就绪 | ✅ | probe/canvas1 探针对照 |
 | **图内切图语义** | 在图内直接 `requestEnterWorld(其他id)` 返回 true 但旧图上下文被清空（Service.World:GetWorldId=0、新图需等待加载 ~14s，getCurWorldId 先行更新）；死亡状态（0xC0000005 崩溃图已隔离，本图为正常生存死亡）不影响 GO 上下文与插模 | ✅ | canvas1 切图时序记录 |
 | **route C 导入多图落盘行为** | `import_obj_local` 每次生成新资源 id（s_..._9276/9277/9278 各约 1.07MB），落盘路径跟随导入时刻的资源管理器上下文（图切换后仍可能写旧图目录 `data/w31028371959485/ugc/scene/assets/obj/`）；**uasset 是图级资产但跨图绝对路径预热+挂载可行**（canvas1 挂载 probe 图的 uasset 成功 sub=1）；导入墙钟 3.6-4.6s/个 | ✅ | 3 次 import registration 输出；跨图插模成功记录 |
+
+### 6.27 2027-01-03 截图根因修复：窗口 DC 主路径（EV-SHOT-DC）
+
+| 联系 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| **"窗口移到屏幕右侧只截到一半"根因** | 旧实现 `ImageGrab.grab(bbox=物理像素, all_screens=True)` 依赖线程/进程 DPI 感知状态（`thread_dpi_v2` 注释自证：COM/PIL/第三方库会把线程 DPI 上下文改回 UNAWARE，坐标被按 150% 缩放）；窗口在左上角时偏移小不明显，**窗口移到右侧后缩放错位放大→裁剪出一半画面**，AI 依据残图做错误判断 | ✅ 机制定位 + 治本 | 数值实验：V2 上下文虚拟屏 (0,0,2560,1600) vs UNAWARE (0,0,1707,1067)；registry 本节 |
+| **`grab_window_dc(hwnd, w, h)`** | `PrintWindow(PW_RENDERFULLCONTENT=0x2)` + GetDIBits BGRA→PIL：**窗口自身表面，位置无关**——移动/多屏/遮挡/DPI 变化全免疫；近黑帧守卫（GPU 独占不可读时 RuntimeError）→ 回退 ImageGrab 屏幕抓取 | ✅ 三场景实测（右侧/移回左侧/WorkBuddy 置顶遮挡全通过） | shot_1798912436590/438237/439319.png（遮挡场景截图内容完整） |
+| **PrintWindow 输出坐标系 = 窗口外框** | 输出含标题栏非客户区；须按 `client_origin_screen - window_rect_current.left/top` 偏移裁剪客户区（`get_client_geometry` 新增 `window_rect_current` 字段）；method 标记 `PrintWindow(PW_RENDERFULLCONTENT)+client_crop` | ✅ 裁剪验证 | shot_1798912479285.png（纯客户区无标题栏） |
+| **stdio 独立启动（Trae 接入前提）** | `PYTHONPATH=<repo> .venv/Scripts/python.exe -m minworld_mcp --transport stdio` 握手 `serverInfo: MiniWorld MCP v1.30.0`（管道实测） | ✅ | 本节探针输出 |

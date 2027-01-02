@@ -18,6 +18,65 @@ from PIL import ImageGrab
 from .config import get_config, RUNTIME_DIR
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
+gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+PW_RENDERFULLCONTENT = 0x00000002  # Win8.1+: capture GPU-composited (D3D) window content
+BI_RGB = 0
+DIB_RGB_COLORS = 0
+
+
+def grab_window_dc(hwnd: int, width: int, height: int) -> tuple[Any, str]:
+    """Capture the window's own surface via PrintWindow(PW_RENDERFULLCONTENT).
+
+    Position-independent: window moves, multi-monitor, occlusion and DPI changes do not
+    affect the result (unlike screen-DC ImageGrab, whose bbox coordinate space silently
+    shifts when thread/process DPI context is downgraded by COM/PIL/third-party libs —
+    the root cause of the 'half screenshot after moving window right' incident).
+    Returns (PIL.Image, method). Raises RuntimeError on black-frame (GPU exclusivity).
+    """
+    import io as _io
+    from PIL import Image
+
+    user32.PrintWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+    gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+    gdi32.CreateCompatibleBitmap.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+    gdi32.SelectObject.restype = ctypes.c_void_p
+    gdi32.GetDIBits.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint,
+                                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+
+    hdc_window = user32.GetWindowDC(hwnd)
+    if not hdc_window:
+        raise RuntimeError("GetWindowDC failed")
+    hdc_mem = gdi32.CreateCompatibleDC(hdc_window)
+    bmp = gdi32.CreateCompatibleBitmap(hdc_window, int(width), int(height))
+    old = gdi32.SelectObject(hdc_mem, ctypes.c_void_p(bmp))
+    try:
+        if not user32.PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT):
+            raise RuntimeError("PrintWindow failed")
+        # BITMAPINFOHEADER (40 bytes) + pixel data (BGRA top-down)
+        class BMIH(ctypes.Structure):
+            _fields_ = [("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32),
+                        ("biHeight", ctypes.c_int32), ("biPlanes", ctypes.c_uint16),
+                        ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
+                        ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32),
+                        ("biYPelsPerMeter", ctypes.c_int32), ("biClrUsed", ctypes.c_uint32),
+                        ("biClrImportant", ctypes.c_uint32)]
+        bi = BMIH(ctypes.sizeof(BMIH), int(width), -int(height), 1, 32, BI_RGB, 0, 0, 0, 0, 0)
+        buf = ctypes.create_string_buffer(int(width) * int(height) * 4)
+        if gdi32.GetDIBits(hdc_mem, ctypes.c_void_p(bmp), 0, int(height), buf, ctypes.byref(bi), DIB_RGB_COLORS) == 0:
+            raise RuntimeError("GetDIBits failed")
+        img = Image.frombytes("RGBA", (int(width), int(height)), buf.raw, "raw", "BGRA")
+        # black-frame guard: GPU-exclusive surfaces may print black
+        px = img.convert("RGB").resize((8, 8))
+        colors = set(px.getdata())
+        if len(colors) <= 2:
+            raise RuntimeError("PrintWindow returned a near-black frame (GPU surface not readable)")
+        return img, "PrintWindow(PW_RENDERFULLCONTENT)"
+    finally:
+        gdi32.SelectObject(hdc_mem, ctypes.c_void_p(old))
+        gdi32.DeleteObject(bmp)
+        gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(hwnd, hdc_window)
 user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
 user32.GetThreadDpiAwarenessContext.argtypes = []
@@ -286,6 +345,7 @@ def get_client_geometry(hwnd: int) -> dict[str, Any]:
         cw, ch = int(cr[2] - cr[0]), int(cr[3] - cr[1])
         pt = win32gui.ClientToScreen(hwnd, (int(cr[0]), int(cr[1])))
         ox, oy = int(pt[0]), int(pt[1])
+        wl, wt, wr, wb = win32gui.GetWindowRect(hwnd)  # 物理外框（当前）
         dpi = 96
         try:
             dpi = int(user32.GetDpiForWindow(hwnd) or 96)
@@ -297,6 +357,7 @@ def get_client_geometry(hwnd: int) -> dict[str, Any]:
         "iconic": iconic,
         "client_origin_screen": [ox, oy],
         "client_size": [cw, ch],
+        "window_rect_current": [int(wl), int(wt), int(wr - wl), int(wb - wt)],
         "window_rect_normal": [int(rl), int(rt), int(rr - rl), int(rb - rt)],
         "dpi": dpi,
         "dpi_scale": round(dpi / 96.0, 4),
@@ -308,7 +369,13 @@ def get_client_geometry(hwnd: int) -> dict[str, Any]:
 
 
 def screenshot_game(hwnd: int | None = None, save: bool = True, scope: str = "client") -> tuple[bytes, Path | None, dict[str, Any]]:
-    """截取游戏客户区（默认）或整个外框。客户区截图上的像素坐标可直接传给 space='client_px' 点击。"""
+    """截取游戏客户区（默认）或整个外框。客户区截图上的像素坐标可直接传给 space='client_px' 点击。
+
+    主路径 = grab_window_dc（PrintWindow，窗口自身表面）：窗口移动/多屏/遮挡/DPI 变化全免疫
+    （EV-SHOT-DC，2027-01-03：修"窗口移到屏幕右侧只截到一半"——ImageGrab 屏幕 DC 的 bbox
+    坐标空间会被 COM/PIL 等第三方库改写的线程 DPI 上下文影响，窗口偏离左上角后错位裁剪）。
+    回退路径 = ImageGrab 屏幕抓取（PrintWindow 失败时，如独占全屏 GPU）。
+    """
     hwnd = find_game_window(hwnd=hwnd)
     focus_window(hwnd)
     geo = get_client_geometry(hwnd)
@@ -321,8 +388,21 @@ def screenshot_game(hwnd: int | None = None, save: bool = True, scope: str = "cl
         l, t = geo["client_origin_screen"]
         w, h = geo["client_size"]
         space = "client_px"
-    with thread_dpi_v2():
-        img = ImageGrab.grab(bbox=(l, t, l + w, t + h), all_screens=True)
+    method = "screen_dc(ImageGrab)"
+    img = None
+    # 主路径：窗口自身 DC（位置无关）。PrintWindow 输出整窗（含非客户区），按 client 偏移裁剪。
+    try:
+        wl, wt, ww, wh = geo["window_rect_current"]
+        full, method = grab_window_dc(hwnd, int(ww), int(wh))
+        crop_x, crop_y = l - wl, t - wt  # client 左上相对外框左上的偏移（物理像素）
+        img = full.crop((crop_x, crop_y, crop_x + int(w), crop_y + int(h)))
+        method += "+client_crop"
+    except Exception:  # noqa: BLE001
+        img = None
+    if img is None:
+        # 回退：屏幕 DC（bbox 为物理像素，须在 V2 上下文内 grab）
+        with thread_dpi_v2():
+            img = ImageGrab.grab(bbox=(l, t, l + w, t + h), all_screens=True)
     p = None
     if save:
         d = RUNTIME_DIR / "screenshots"
@@ -334,7 +414,8 @@ def screenshot_game(hwnd: int | None = None, save: bool = True, scope: str = "cl
     img.save(buf, format="PNG")
     meta: dict[str, Any] = {
         "left": l, "top": t, "width": w, "height": h,
-        "coord_space": space, "pixel_to_click": "space='client_px', normalized=False, 传截图上的像素坐标",
+        "coord_space": space, "capture_method": method,
+        "pixel_to_click": "space='client_px', normalized=False, 传截图上的像素坐标",
         "dpi": geo["dpi"], "dpi_scale": geo["dpi_scale"], "process_dpi_aware": DPI_AWARE,
     }
     return buf.getvalue(), p, meta
