@@ -94,6 +94,31 @@ def _audit(tool_name: str, ok: bool, is_error: bool, elapsed_ms: float, extra: d
 
 
 _NEXT_HINTS: dict[str, list[str]] = {
+    "mw_ping": [
+        "建造类任务优先走语义层：mw_brief 快照（含 build_semantics 描述符映射）→ "
+        "mw_plan_student(task_type, params) 提案 → mw_plan(execute)；原语手摆仅适用单点修补",
+    ],
+    "mw_game_state": [
+        "建造类任务优先走语义层：mw_brief 快照（含 build_semantics 描述符映射）→ "
+        "mw_plan_student(task_type, params) 提案 → mw_plan(execute)",
+    ],
+    "mw_game_status": [
+        "游戏状态确认后，建造类任务走 mw_brief → mw_plan_student 提案 → mw_plan(execute) 语义层",
+    ],
+    "mw_block_get": [
+        "多格批量回读用 mw_plan 的 verify_blocks op（体积感知 sample_rate）或 mw_native_batch；"
+        "串行逐格调用在批量任务下放大 RTT 税",
+    ],
+    "mw_block_place_blocks": [
+        "结构化建造（墙/平台/盒/柱阵/清理/塔/阶梯）优先 mw_plan_student 提案：批量合并+回读验证，"
+        "自然语言→描述符映射表见 mw_brief.build_semantics",
+    ],
+    "mw_block_remove_blocks": [
+        "区域性清理用 mw_plan_student(task_type='cleanup_region') → mw_plan(execute)；逐格删除仅适用零散单块",
+    ],
+    "mw_native_batch": [
+        "批量回读验证也可走 mw_plan 的 verify_blocks op（体积感知 sample_rate，shaped 语义支持非实心形状）",
+    ],
     "mw_native_block_write": [
         "坐标回读验证用 mw_block_get；重复写入复用返回结果中的 obj 地址",
         "多模型+地形一次提交可用 mw_scene_commit",

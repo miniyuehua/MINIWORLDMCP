@@ -184,6 +184,37 @@ def _routing(window: int = 200) -> dict[str, Any]:
     }
 
 
+def _build_semantics() -> dict[str, Any]:
+    """自然语言建造意图 → 8 类封闭词表描述符映射（EV-EXAM-1 缺口②③修复）。
+
+    冷 agent 考试实证：语义层发现率 0%（考生全程用原语手摆）。本节把「任务描述符」
+    从 docstring 深处提到 mw_brief 表面，作为自然语言→结构化任务的翻译表。"""
+    return {
+        "entry": "mw_plan_student(task_type=<类型>, params={...}) → 草案 → mw_plan(execute, confirm=True)",
+        "why": "结构化建造优先走语义层：毫秒级提案、批量合并吃 RTT 税、verify_blocks 回读验证、幂等重放；"
+               "原语手摆（mw_block_place_blocks）仅适用于零散单点修补",
+        "task_types": {
+            "wall": {"语义": "沿轴矩形墙", "params": {"origin": "[x,y,z] 最小角", "axis": "x|z",
+                     "length": "int 格", "height": "int 格", "thickness": "int 格", "blockid": int}},
+            "platform": {"语义": "水平平板（厚 1）", "params": {"origin": "[x,y,z]",
+                         "dx": "int 格", "dz": "int 格", "blockid": int}},
+            "box_fill": {"语义": "实心长方体", "params": {"origin": "[x,y,z]", "dx": int, "dy": int,
+                         "dz": int, "blockid": int}},
+            "shell_box": {"语义": "空心盒体（外壳）", "params": {"origin": "[x,y,z]", "dx": int,
+                          "dy": int, "dz": int, "blockid": int}},
+            "cleanup_region": {"语义": "区域清为空气", "params": {"origin": "[x,y,z]",
+                               "dx": int, "dy": int, "dz": int}},
+            "pillar_row": {"语义": "沿 +x 的柱阵：count 根渐高柱，起点间隔 gap 格", "params":
+                           {"origin": "[x,y,z]", "count": int, "gap": int, "height": int, "blockid": int}},
+            "tower": {"语义": "单根实心塔柱", "params": {"origin": "[x,y,z]", "height": int, "blockid": int}},
+            "stair_row": {"语义": "沿 +x 的阶梯：count 级，第 i 级高 (i+1) 的实心柱，起点间隔 gap 格"
+                          "（如 3 级 gap=1 → (40,7,40) 高1、(41,7,40) 高2、(42,7,40) 高3）",
+                          "params": {"origin": "[x,y,z]", "count": int, "gap": int, "blockid": int}},
+        },
+        "note": "pillar_row/stair_row 当前实现固定沿 +x 方向；params 键名以此表为准（与训练分布精确一致）",
+    }
+
+
 def build_brief() -> dict[str, Any]:
     """Assemble the one-call evidence snapshot (all sections fault-tolerant)."""
     out: dict[str, Any] = {
@@ -194,6 +225,7 @@ def build_brief() -> dict[str, Any]:
         "assets": _section(_assets),
         "audit": _section(_audit_tail),
         "routing": _section(_routing),
+        "build_semantics": _section(_build_semantics),
         "skills": _section(_skills),
         "tiers": _TIER_SUMMARY,
         "next": ["先读 tiers 与 route_c.open_obligations；升级层级必须在 reason 里引用本快照字段作为证据"],
