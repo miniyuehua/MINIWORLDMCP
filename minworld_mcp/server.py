@@ -600,7 +600,9 @@ def mw_plan(ops: list[dict[str, Any]] | None = None, mode: str = "dry_run", conf
     ops 为声明式 op 列表（封闭词表：block_fill/block_write/verify_blocks/model_import/lua/scene_commit，
     封闭词表由注册表强制，未知 op loudly 拒绝）。引擎自动合并相邻写块（吃掉 334× 往返税）、
     按 route_learner 经验选后端、干跑返回 RTT 数/预计耗时/门控需求；执行失败即停，重放从断点续跑。
-    API 事实在注册表（version_rebase 跟随更新），神经网络学生只学组合——设计铁律见 plans.py docstring。"""
+    execute 成功且 plan_id 命中学生提案/教师修订时，服务端自动捕获反馈（accepted/verified 从
+    verify_blocks 回读推导，响应附 auto_feedback 字段）——agent 无需再手动两阶段反馈，
+    手动补充仍兼容（幂等去重）。API 事实在注册表（version_rebase 跟随更新），神经网络学生只学组合——设计铁律见 plans.py docstring。"""
     started = time.monotonic()
     try:
         if mode == "validate":
@@ -610,6 +612,17 @@ def mw_plan(ops: list[dict[str, Any]] | None = None, mode: str = "dry_run", conf
             out = plans.dry_run(plans.validate_ops(ops or []))
         elif mode == "execute":
             out = plans.execute(ops or [], confirm=confirm)
+            # EV-FBAUTO-1 反馈自动化：execute 命中学生提案/教师修订 → 服务端自动
+            # 完成 accepted/verified 反馈捕获（verified 从 verify_blocks 回读推导），
+            # agent 无需手动两阶段反馈；幂等去重，绝不阻塞执行主链。
+            if isinstance(out.get("plan_id"), str) and out.get("plan_id"):
+                try:
+                    fb = plan_student.auto_capture(out["plan_id"],
+                                                   out.get("results") or [])
+                    if fb.get("captured") or fb.get("dedup"):
+                        out["auto_feedback"] = fb
+                except Exception as e:  # noqa: BLE001
+                    out["auto_feedback"] = {"captured": False, "error": str(e)}
         else:
             out = {"ok": False, "error": {"code": "MODE_UNKNOWN",
                                           "message": f"mode='{mode}' 不支持，可选 validate/dry_run/execute"}}
@@ -627,7 +640,12 @@ def mw_plan_student(task_type: str = "", params: dict[str, Any] | None = None,
     """【D1 蒸馏学生·plan 提案者 + D2 级联路由】纯 numpy 小网络（约 34 万参数，微秒级前向）：结构化任务描述符 → op 骨架 → 确定性组合引擎填数值槽 → validate+dry_run。训练侧 torch/CUDA（tools/train_plan_proposer.py），服务侧不 import torch。
 
     mode=propose（默认）：task_type∈{wall,platform,shell_box,pillar_row,cleanup_region,box_fill,tower,stair_row}（封闭词表 8 类，训练分布外 loudly 拒绝）+ params（结构化数值槽，零自然语言）→ 返回完整 Plan IR 草案 + 成本估算 + router 建议（LinUCB 级联：student_first=信任草案直接走 mw_plan(execute)；teacher_direct=先让云端修订再执行，奖励语义见反馈；建议调教师时附 teacher_exemplars 最相似已验证对供标注一致性）。**提案绝不执行**。
-    mode=feedback：云端确认结果回流（schema v2，两阶段）——①决策阶段：accepted=True/False（学生原样接受/教师修订）+ teacher_plan（教师最终 plan，用于 agr 精确比对：哈希相等=多余调用 reward-1，不同=有用调用 reward+(1-τ)/τ）②验证阶段：执行回读后 verified=True/False 二次调用（自动合并第一阶段；student_first verified=True→+1/False→-1，真值来自 verify_blocks 回读）。奖励实时喂 cascade LinUCB（探索红利仅 teacher_direct，arXiv:2612.45373 消融）。
+    mode=feedback：云端确认结果回流（schema v2，两阶段）。**通常无需手动调用**：mw_plan(execute)
+    命中学生提案/教师修订时服务端已自动捕获（auto_feedback 字段，幂等去重）。手动补充仅用于：
+    ①执行前的事前修订登记（accepted=False + teacher_plan，agr 精确比对：哈希相等=多余调用 reward-1，
+    不同=有用调用 reward+(1-τ)/τ）②verify 语义外的真值补充（verified=True/False，student_first
+    verified=True→+1/False→-1，真值来自 verify_blocks 回读）。奖励实时喂 cascade LinUCB
+    （探索红利仅 teacher_direct，arXiv:2612.45373 消融）。
     mode=exemplars：教师 few-shot 范例查询——replay 真值对（信任加权）+ plan_cache 缓存骨架按结构相似度合并排序（零 embedding）。
     mode=stats：接受率+奖励+分臂统计。mode=info：权重元信息。三铁律见 plan_student.py docstring。"""
     started = time.monotonic()

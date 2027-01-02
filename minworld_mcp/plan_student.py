@@ -355,20 +355,109 @@ def _load_proposal(pid: str) -> dict[str, Any]:
 
 
 def _remember_feedback_state(pid: str, task: dict, accepted: Any,
-                             teacher_plan: Any) -> None:
+                             teacher_plan: Any, extra: dict | None = None) -> None:
     """把接受状态合并进提案登记（两阶段反馈：先决策后验证）。
 
-    合并而非覆盖：保留此前登记的 plan 等字段（replay 回流要取学生原 plan）。"""
+    合并而非覆盖：保留此前登记的 plan 等字段（replay 回流要取学生原 plan）。
+    extra：附加字段（如 auto_complete 幂等标记），同样合并保留。"""
     try:
         prev = _load_proposal(pid)
         merged = {k: v for k, v in prev.items() if k not in ("ts", "proposal_id")}
         merged.update({"ts": time.time(), "proposal_id": pid, "task": task,
                        "accepted": accepted, "teacher_plan": teacher_plan})
+        if extra:
+            for k, v in extra.items():
+                if isinstance(v, dict) and isinstance(merged.get(k), dict):
+                    nv = dict(merged[k])
+                    nv.update({kk: vv for kk, vv in v.items() if vv is not None})
+                    merged[k] = nv
+                else:
+                    merged[k] = v
         PROPOSALS_PATH.parent.mkdir(parents=True, exist_ok=True)
         with PROPOSALS_PATH.open("a", encoding="utf-8") as f:
             f.write(json.dumps(merged, ensure_ascii=False) + "\n")
     except Exception:
         pass
+
+
+def _find_by_executed_plan(pid: str) -> dict[str, Any]:
+    """执行 plan_id 反查提案登记：先按提案 plan_id 匹配，再按已登记 teacher_plan 哈希匹配。
+
+    teacher_plan 反查用于教师修订被执行的场景（决策阶段已由 agent 登记，
+    服务端只自动补 verified 阶段）。倒序扫描（登记为追加式，最新在尾部）。"""
+    rec = _load_proposal(pid)
+    if rec.get("plan"):
+        return rec
+    try:
+        if PROPOSALS_PATH.exists():
+            data = PROPOSALS_PATH.read_text(encoding="utf-8")[-512 * 1024:]
+            for line in reversed(data.splitlines()):
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                tp = r.get("teacher_plan")
+                if isinstance(tp, list) and tp:
+                    try:
+                        if plans.plan_id(plans.validate_ops(tp)) == pid:
+                            return r
+                    except Exception:
+                        continue
+    except Exception:
+        pass
+    return {}
+
+
+def auto_capture(plan_id: str, exec_results: list[dict] | None,
+                 note: str = "auto:confirm") -> dict[str, Any]:
+    """执行侧自动反馈捕获（EV-FBAUTO-1）：mw_plan(execute, confirm) 成功后由服务端调用。
+
+    闭环自动化：agent 不再需要手动两阶段反馈——
+    - 执行 plan_id 命中学生提案 → 视为 accepted=True（草案被原样执行）；
+    - 命中已登记 teacher_plan → 教师修订被执行（决策阶段归 agent/自动补 False），
+      服务端只补 verified 阶段；
+    - verified 从执行结果中的 verify_blocks op 回读推导：有 verify 且全 ok→True、
+      verify 失败→False；无 verify op 一律 None（不虚构验证真值）；
+    - 幂等：提案状态写 auto_complete 标记，重复捕获与重复手动反馈自动去重，
+      不产生重复奖励（防 LinUCB 双计污染）。
+    失败绝不阻塞业务：任何异常向上返回 captured=False。"""
+    if not plan_id or not isinstance(exec_results, list):
+        return {"captured": False, "why": "bad_args"}
+    try:
+        rec = _find_by_executed_plan(plan_id)
+        target_pid = rec.get("proposal_id")
+        if not rec or not target_pid:
+            return {"captured": False, "why": "no_matching_proposal"}
+        is_draft = plan_id == target_pid
+        prev = _load_proposal(target_pid)
+        verified: bool | None = None
+        verify_res = [r for r in exec_results if r.get("op") == "verify_blocks"]
+        if verify_res:
+            verified = all(bool(r.get("ok")) for r in verify_res)
+        # 无 verify op → verified=None（不虚构）
+        # 幂等去重：同一执行 plan_id 已捕获过 → 跳过
+        ac = prev.get("auto_complete") or {}
+        if ac.get("exec_plan_id") == plan_id:
+            return {"captured": False, "dedup": True, "proposal_id": target_pid}
+        if is_draft:
+            accepted_val: bool = True
+        else:
+            accepted_val = prev.get("accepted")
+            if accepted_val is None:
+                accepted_val = False  # 执行教师修订 ⇒ 学生草案未被原样接受
+        out = record_feedback(target_pid, accepted=accepted_val,
+                              verified=verified, note=note)
+        _remember_feedback_state(
+            target_pid, rec.get("task") or {},
+            accepted_val if accepted_val is not None else prev.get("accepted"),
+            prev.get("teacher_plan"),
+            extra={"auto_complete": {"exec_plan_id": plan_id, "verified": verified}})
+        return {"captured": True, "proposal_id": target_pid,
+                "matched": "draft" if is_draft else "teacher_plan",
+                "verified": verified, "reward": out.get("reward"),
+                "arm": out.get("arm"), "recorded": out.get("recorded")}
+    except Exception as e:
+        return {"captured": False, "error": str(e)}
 
 
 def _router_hint(task: dict) -> dict[str, Any]:
@@ -435,6 +524,14 @@ def record_feedback(proposal_id: str, accepted: bool | None = None,
     if not proposal_id:
         raise ValueError("proposal_id required")
     prop = _load_proposal(proposal_id)
+    # 幂等去重（EV-FBAUTO-1）：auto_complete 标记存在且本次调用不携带新信息
+    # （无新 teacher_plan / accepted/verified 与已记录一致或为空）→ 不重复记账，
+    # 防止服务端自动捕获与 agent 手动反馈双计奖励污染 LinUCB。
+    ac = prop.get("auto_complete") or {}
+    if ac.get("exec_plan_id") and teacher_plan is None \
+            and (accepted is None or accepted == prop.get("accepted")) \
+            and (verified is None or verified == ac.get("verified")):
+        return {"recorded": False, "dedup": True, "proposal_id": proposal_id, **stats()}
     if accepted is None:
         accepted = prop.get("accepted")
     if accepted is None:
@@ -451,7 +548,9 @@ def record_feedback(proposal_id: str, accepted: bool | None = None,
     via = prop.get("via")
     if via == "cache_skeleton":
         arm = "cache_hit"
-    _remember_feedback_state(proposal_id, task, accepted, teacher_plan)
+    _remember_feedback_state(proposal_id, task, accepted, teacher_plan,
+                             extra={"auto_complete": {**ac, **({"verified": verified}
+                                          if verified is not None else {})}} if ac else None)
     rec = {"ts": round(time.time(), 3), "proposal_id": proposal_id, "arm": arm,
            "accepted": accepted, "agr": agr, "verified": verified, "via": via,
            "reward": round(reward, 4), "tau": t, "note": note}

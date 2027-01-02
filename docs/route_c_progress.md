@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 13:52:13 — EV-FBAUTO-1 反馈自动化：mw_plan(execute) 服务端自动捕获 accepted/verified，agent 零手动反馈闭环（+9 用例，219 passed）
+
+缺口①（反馈闭环靠 agent 自觉）修复：plan_student.auto_capture(plan_id, exec_results) 在 mw_plan execute 成功后由服务端调用——执行 plan_id 命中学生提案→accepted=True；命中已登记 teacher_plan→教师修订被执行只补 verified（决策归 agent）；verified 从执行结果的 verify_blocks op 回读推导（全 ok→True/失败→False/无 verify op→None 不虚构）。幂等去重：提案状态 auto_complete 标记（exec_plan_id+verified），重复捕获与携带无新信息的手动反馈均 dedup 跳过——绝不双计奖励污染 LinUCB；verified 有新值时允许覆盖（agent 手动补充真值仍兼容）。响应附 auto_feedback 字段；非提案计划响应保持干净。生产语义澄清：propose 只登记学生草案，教师修订版要么经阶段1 teacher_plan 登记要么不匹配——匹配到提案即草案原样执行是正确语义。测试 9 用例（草稿/去重/手动去重/手动补充/教师修订路径/无 verify None/no-match/server 接线×2）。工具数不变 46。
+- 新增/更新证据 ID：
+
+
 ### 2027-01-02 13:03:11 — EV-TAB-1 教师标注一致性真 A/B 试点：范例把精确 agr 7%→93%、决策正确 50%→100%（14 任务双盲双条件）
 
 教师=全新上下文子智能体（8 实例并行，无本会话历史、不知组合引擎实现，唯一上下文=生产级 op 语义文档+任务+草稿[+范例]）——真盲测，对应生产现实（级联教师本就是 agent 级模型）。任务=14 个（7 类型覆盖，agree 7：草稿=金标理想 accept；perturb 7：dims[1] 单点扰动理想 revise 修正回金标）。金标=学生组合输出。结果：A 无范例——决策正确 50%（agree 全军覆没 0%，全部把正确草稿画蛇添足 revise：改 verify 语义/补 sample_rate/增删 op），精确 agr 仅 7%；B 带范例——决策正确 100%、精确 agr 93%（唯一失配 B14 perturb wall 修正正确但补了 1 个 op），结构一致双条件均 100%（几何都会写对，差异全在风格/验证语义）。公平性：42 条范例 0 条与金标 plan_id 相同（无抄答案），10 条同形状异 origin——提升来自跨平移风格泛化。生产推论：①teacher_exemplars 附带机制被数据证实（propose teacher_direct 自动附带已是现行实现）；②奖励表洞察——无范例教师的风格性修订吃 -1 奖励是假阴性信号源，范例对齐消除之，LinUCB 信号更干净；③shaped verify（allow_empty/expect_count）是教师最容易写错的点，范例把它教对了。局限如实：n=14 试点、每条件单采样（无重复方差估计）、教师与金标同模型家族（不同上下文实例）。云端 LLM 备选路径已开通（wbapp_7knRVZ1Xn8XGGwdJEjVzA0）但 SDK 仅 JS+authenticated 模式，对本地 Python 评测脚本不适用；子智能体方案零额外成本且生态效度更高。
