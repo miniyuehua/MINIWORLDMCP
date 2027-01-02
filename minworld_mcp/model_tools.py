@@ -174,6 +174,71 @@ def _first_base_color(gltf: dict[str, Any]) -> tuple[int | None, tuple[int, int,
     return None, (255, 255, 255, 255)
 
 
+def _mat_texture_spec(gltf: dict[str, Any], mat: Any) -> tuple[str, Any]:
+    """材质 → 贴图规格：("img", 图源索引) 或 ("color", rgba 常量色)。"""
+    mats = gltf.get("materials", [])
+    if mat is not None and 0 <= int(mat) < len(mats):
+        pbr = mats[int(mat)].get("pbrMetallicRoughness", {})
+        fac = pbr.get("baseColorFactor", [1.0, 1.0, 1.0, 1.0])
+        rgba = tuple(max(0, min(255, int(round(float(v) * 255)))) for v in fac[:4])
+        tex = pbr.get("baseColorTexture")
+        if tex and "index" in tex:
+            t_idx = int(tex["index"])
+            src = gltf.get("textures", [{}])[t_idx].get("source")
+            if src is not None:
+                return ("img", int(src))
+        return ("color", rgba)
+    imgs = gltf.get("images", [])
+    if len(imgs) == 1:
+        return ("img", 0)
+    return ("color", (230, 230, 230, 255))
+
+
+def _build_texture_atlas(
+    glb_path: Path,
+    gltf: dict[str, Any],
+    bin_data: bytes,
+    prim_records: list[tuple],
+    max_image_size: int = 1024,
+) -> tuple[Image.Image, list[tuple[int, int]], int, int, int]:
+    """多材质 GLB → 单张图集（EV-ANIME）。
+
+    官方 OBJ 包只认 body.png 单贴图；VRoid/VRM 角色一个网格按 17 个材质切成 67 个
+    primitive、各用不同贴图（29 张）。把每个材质的贴图缩到 tile 尺寸拼成 cols×rows
+    网格图集，同时把该 primitive 的 UV 换算到对应格子内。
+    返回 (atlas_img, per-primitive 的 (col,row), cols, rows, tile)。
+    """
+    specs: list[tuple[str, Any]] = []
+    idx_of: dict[tuple[str, Any], int] = {}
+    prim_spec: list[int] = []
+    for rec in prim_records:
+        key = _mat_texture_spec(gltf, rec[4])
+        if key not in idx_of:
+            idx_of[key] = len(specs)
+            specs.append(key)
+        prim_spec.append(idx_of[key])
+    n = len(specs)
+    cols = max(1, math.ceil(math.sqrt(n)))
+    rows = max(1, math.ceil(n / cols))
+    tile = max(32, min(512, int(max_image_size) // cols, int(max_image_size) // rows))
+    atlas = Image.new("RGBA", (cols * tile, rows * tile), (255, 255, 255, 0))
+    for k, (kind, val) in enumerate(specs):
+        col, row = k % cols, k // cols
+        if kind == "img" and 0 <= int(val) < len(gltf.get("images", [])):
+            single = dict(gltf)
+            single["images"] = [gltf["images"][int(val)]]
+            img = _extract_glb_image(glb_path, single, bin_data)
+            if img is None:
+                img = Image.new("RGBA", (tile, tile), (230, 230, 230, 255))
+        else:
+            img = Image.new("RGBA", (tile, tile), val if kind == "color" else (230, 230, 230, 255))
+        if img.size != (tile, tile):
+            img = img.resize((tile, tile), Image.LANCZOS)
+        atlas.paste(img.convert("RGBA"), (col * tile, row * tile))
+    positions = [(k % cols, k // cols) for k in prim_spec]
+    return atlas, positions, cols, rows, tile
+
+
 def _parse_obj_with_texture(obj_path: Path, work_dir: Path) -> tuple[Path, Path, str]:
     base = re.sub(r"[^A-Za-z0-9_]", "_", obj_path.stem) or "model"
     tex_src: Path | None = None
@@ -281,6 +346,23 @@ def glb_to_obj_and_png(
                 [int(t[0]) for t in _read_accessor(gltf, bin_data, int(prim["indices"]))]
                 if "indices" in prim else list(range(len(positions)))
             )
+            # 顶点紧凑化（EV-ANIME）：同一网格按材质拆多个 primitive 时每个 primitive 都
+            # 引用完整 POSITION 数组，全量写入会让 OBJ 顶点数膨胀 N 倍（VRoid 角色实测
+            # 707k 顶点 / 31k 三角形、obj 54MB）。只保留被索引实际引用的顶点。
+            used: list[int] = []
+            remap: dict[int, int] = {}
+            compact: list[int] = []
+            for vi in indices:
+                ri = remap.get(vi)
+                if ri is None:
+                    ri = len(used)
+                    remap[vi] = ri
+                    used.append(vi)
+                compact.append(ri)
+            positions = [positions[i] for i in used]
+            normals = [normals[i] for i in used] if normals is not None else None
+            uvs = [uvs[i] for i in used] if uvs is not None else None
+            indices = compact
             wpos = [_apply_mat_point(world_m, float(p[0]), float(p[1]), float(p[2])) for p in positions]
             wnrm = [_apply_mat_dir(world_m, float(n[0]), float(n[1]), float(n[2])) for n in normals] if normals else None
             all_world_pts.extend(wpos)
@@ -312,26 +394,50 @@ def glb_to_obj_and_png(
     obj_path = out_dir / f"{base}.obj"
     png_path = out_dir / f"{base}.png"
 
-    # 提取贴图：优先材质 baseColorTexture 对应图像，其次任意 image，最后材质纯色
-    img_idx, rgba = _first_base_color(gltf)
-    pil_img = None
-    if img_idx is not None and img_idx < len(gltf.get("images", [])):
-        single = dict(gltf)
-        single["images"] = [gltf["images"][img_idx]]
-        pil_img = _extract_glb_image(glb_path, single, bin_data)
-    if pil_img is None:
-        pil_img = _extract_glb_image(glb_path, gltf, bin_data)
-    if pil_img is None:
-        pil_img = Image.new("RGBA", (64, 64), rgba)
-    if max(pil_img.size) > max_image_size:
-        pil_img.thumbnail((max_image_size, max_image_size), Image.LANCZOS)
+    # 提取贴图：单材质单贴图保持原样；多材质（VRoid 角色等）拼图集并重映射 UV
+    specs: list[tuple[str, Any]] = []
+    _seen: dict[tuple[str, Any], int] = {}
+    for rec in prim_records:
+        k = _mat_texture_spec(gltf, rec[4])
+        if k not in _seen:
+            _seen[k] = len(specs)
+            specs.append(k)
+    atlas_meta = None
+    prim_tiles: list[tuple[int, int] | None] = [None] * len(prim_records)
+    if len(specs) <= 1:
+        img_idx = specs[0][1] if specs and specs[0][0] == "img" else None
+        rgba = specs[0][1] if specs and specs[0][0] == "color" else (255, 255, 255, 255)
+        pil_img = None
+        if img_idx is not None and int(img_idx) < len(gltf.get("images", [])):
+            single = dict(gltf)
+            single["images"] = [gltf["images"][int(img_idx)]]
+            pil_img = _extract_glb_image(glb_path, single, bin_data)
+        if pil_img is None:
+            pil_img = _extract_glb_image(glb_path, gltf, bin_data)
+        if pil_img is None:
+            pil_img = Image.new("RGBA", (64, 64), rgba)
+        if max(pil_img.size) > max_image_size:
+            pil_img.thumbnail((max_image_size, max_image_size), Image.LANCZOS)
+    else:
+        pil_img, prim_tiles, a_cols, a_rows, a_tile = _build_texture_atlas(
+            glb_path, gltf, bin_data, prim_records, max_image_size=max_image_size)
+        atlas_meta = {"images": len(specs), "grid": [a_cols, a_rows], "tile": a_tile}
     pil_img.save(png_path, format="PNG")
 
     # 写 OBJ（一个合并的 o <base> 对象，符合官方“三处同名”要求）
     lines = [f"# Generated by MiniWorld MCP from {glb_path.name}", f"o {base}"]
     face_lines: list[str] = []
     v_offset, vt_offset, vn_offset = 1, 1, 1
-    for wpos, wnrm, uvs, indices, _mat in prim_records:
+    for (wpos, wnrm, uvs, indices, _mat), tile_pos in zip(prim_records, prim_tiles):
+        if tile_pos is not None and uvs is not None:
+            tcol, trow = tile_pos
+            # 图集 UV：先取 u/v 的小数部分（支持平铺），再落到 [0,1] 格子内。
+            # 边界精确等于 0/1 时保持 1.0（不能把 u=1.0 折回格子左缘，否则贴图错位半格）
+            def _tf(t: float) -> float:
+                f = t - math.floor(t)
+                return 1.0 if (f == 0.0 and t > 0.0) else f
+            uvs = [((tcol + _tf(float(u))) / a_cols, (trow + _tf(float(v))) / a_rows)
+                   for u, v in uvs]
         for p in wpos:
             px, py, pz = transform_pt(p)
             lines.append(f"v {px:.5f} {py:.5f} {pz:.5f}")
@@ -378,6 +484,8 @@ def glb_to_obj_and_png(
         "scale_factor": round(scale, 6),
         "height_units": round(height * scale, 4),
     }
+    if atlas_meta:
+        stats["atlas"] = atlas_meta
     return obj_path, png_path, base, stats
 
 

@@ -66,6 +66,7 @@ def test_skeleton_type_mismatch_rejected():
 
 def test_bad_cached_skeleton_self_heals(monkeypatch):
     from minworld_mcp import plan_cache as pc
+    monkeypatch.setenv("MW_PROPOSE_BACKEND", "student")  # 缓存自愈属学生后端路径
     monkeypatch.setattr(ps.plan_cache, "get_skeleton",
                         lambda task: (_skel_steps(9), {"shape_key_hits": 1}))
     dropped = []

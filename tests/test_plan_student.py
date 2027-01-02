@@ -61,7 +61,8 @@ def test_info_reports_loaded_runtime():
 
 
 @pytest.mark.usefixtures("_weights_ready")
-def test_propose_matches_gold_for_all_five_task_types():
+def test_propose_matches_gold_for_all_five_task_types(monkeypatch):
+    monkeypatch.setenv("MW_PROPOSE_BACKEND", "student")
     samples = _load_samples()
     picked = [_pick(samples, t) for t in
               ["wall", "platform", "shell_box", "pillar_row", "cleanup_region"]]

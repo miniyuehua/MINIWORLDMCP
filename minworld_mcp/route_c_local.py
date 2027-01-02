@@ -277,7 +277,7 @@ return {logicId=t.logicId, dir=t.dir, fileName=t.fileName, zipDir=t.zipDir, asse
     staging_info = write_staging_zip(body_obj_bytes, tex_png, staging_abs)
     enc = _lua_json(f"""
 local mrm = UGCGetInst('UGCMapResourceMgr')
-local okE, outPath = mrm:EncryptFile({json.dumps(lid)}, {json.dumps(task["dir"])}, {json.dumps(task["fileName"])}, true, 2, {json.dumps(display_name)}, {json.dumps(display_desc)}, nil, nil, 1)
+local okE, outPath = mrm:EncryptFile({json.dumps(lid)}, {json.dumps(task["dir"])}, {json.dumps(task["fileName"])}, true, 2, {json.dumps(display_name, ensure_ascii=False)}, {json.dumps(display_desc, ensure_ascii=False)}, nil, nil, 1)
 local ztype, _ = UgcAssetMgr:GetModelZipFileResType({json.dumps(os_full_uasset)}, true)
 return {{okE=okE, outPath=tostring(outPath), zipType=ztype}}
 """)
@@ -300,7 +300,7 @@ pcall(function() fsz = gFunc_getStdioFileSize({json.dumps(rel_uasset)}) end)
 local cbCalled = false
 local okA, errA = pcall(function()
   curMap:AddNewResource(lid, 2, {{
-    name = {json.dumps(display_name)}, desc = {json.dumps(display_desc)},
+    name = {json.dumps(display_name, ensure_ascii=False)}, desc = {json.dumps(display_desc, ensure_ascii=False)},
     fileSize = fsz, fileName = lid, folderIndex = 0,
     fileType = {int(file_type)}, needUpload = false, serverId = "",
   }}, function() cbCalled = true end)

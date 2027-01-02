@@ -102,7 +102,8 @@ def test_invalidate_records_event(_tmp_cache, monkeypatch):
 # ---------------------------------------------------------------- propose 快路径
 
 @pytest.mark.usefixtures("_tmp_cache")
-def test_propose_fast_path_skips_forward_and_is_shift_exact():
+def test_propose_fast_path_skips_forward_and_is_shift_exact(monkeypatch):
+    monkeypatch.setenv("MW_PROPOSE_BACKEND", "student")  # EV-ABLATE 后默认模板优先，此用例专测学生缓存快路径
     if not (TRAIN_DIR / "plan_student.npz").exists():
         pytest.skip("学生权重未生成：先跑 tools/train_plan_proposer.py")
     rt = ps.get_runtime()
@@ -138,6 +139,7 @@ def test_propose_fast_path_skips_forward_and_is_shift_exact():
 @pytest.mark.usefixtures("_tmp_cache")
 def test_cache_hit_feedback_ledgers_separate_arm(tmp_path, monkeypatch):
     """缓存命中的奖励归 cache_hit（ledger-only），select 永不推荐它。"""
+    monkeypatch.setenv("MW_PROPOSE_BACKEND", "student")
     if not (TRAIN_DIR / "plan_student.npz").exists():
         pytest.skip("学生权重未生成：先跑 tools/train_plan_proposer.py")
     monkeypatch.setattr(ps, "FEEDBACK_PATH", tmp_path / "fb.jsonl")

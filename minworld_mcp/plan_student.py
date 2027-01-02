@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any
@@ -419,22 +420,47 @@ def compose_plan(task: dict, skeleton: list[dict]) -> list[dict]:
     return out
 
 
-def propose(task: dict) -> dict[str, Any]:
-    """学生提案：任务描述符 → 骨架 → 完整 Plan IR → validate + dry_run。
+def propose_backend() -> str:
+    """当前 proposer 后端（环境变量 MW_PROPOSE_BACKEND，默认 template）。
 
-    形状键快路径（EV-CACHE-1）：形状命中缓存 → 复用骨架重组（实测骨架一致
-    1.0 + 平移等价 1.0，语义精确），跳过网络前向；未命中走正常前向并回填缓存。
-    via 区分两种来源；缓存命中在级联路由中独立记账（record_feedback）。"""
+    template：先走零权重 template_skeleton（EV-ABLATE 实测 490/490 与学生在封闭
+              分布上逐节点同构、快约 200×）；模板失败才回退学生网络。
+    student ：强制走原学生路径（cache_skeleton / distilled_student，权重 +
+              形状缓存；用于分布漂移探针与消融对照）。
+    auto    ：同 template（先模板后学生）。
+    """
+    return (os.environ.get("MW_PROPOSE_BACKEND") or "template").strip().lower()
+
+
+def propose(task: dict) -> dict[str, Any]:
+    """提案：任务描述符 → 骨架 → 完整 Plan IR → validate + dry_run。
+
+    后端（EV-ABLATE 消融后默认模板优先，可用 MW_PROPOSE_BACKEND=student 切回）：
+    - template_skeleton（默认）：零权重确定性查表，不加载 npz、不依赖权重文件；
+    - 回退学生网络：形状键缓存命中 → cache_skeleton；否则前向解码 → distilled_student；
+      （EV-CACHE-1：形状命中复用骨架重组，实测骨架一致 1.0 + 平移等价 1.0）
+    via 区分来源；缓存命中在级联路由中独立记账（record_feedback）。"""
     _validate_task(task)
-    rt = get_runtime()
-    hit = plan_cache.get_skeleton(task)
-    if hit is not None:
-        skeleton, cache_info = hit
-        via = "cache_skeleton"
-    else:
-        skeleton = rt.tokens_to_skeleton(rt.greedy_decode(task))
-        cache_info = None
-        via = "distilled_student"
+    backend = propose_backend()
+    skeleton = None
+    cache_info = None
+    hit = None
+    via = "template_skeleton"
+    if backend in ("template", "auto", ""):
+        try:
+            skeleton = template_skeleton(task)
+        except ValueError:
+            skeleton = None  # 模板不认识 → 回退学生（保留扩展位：新类型）
+    if skeleton is None:
+        rt = get_runtime()
+        hit = plan_cache.get_skeleton(task)
+        if hit is not None:
+            skeleton, cache_info = hit
+            via = "cache_skeleton"
+        else:
+            skeleton = rt.tokens_to_skeleton(rt.greedy_decode(task))
+            cache_info = None
+            via = "distilled_student"
     if not skeleton:
         raise ValueError("学生解码为空骨架（任务描述符超出训练分布？）")
     try:
@@ -447,7 +473,7 @@ def propose(task: dict) -> dict[str, Any]:
             except Exception:
                 pass
         raise
-    if hit is None:
+    if hit is None and via != "template_skeleton":
         # 仅组合通过护栏的骨架入缓存（EV-STAIR-VALIDATE：坏骨架不得污染缓存）
         plan_cache.put_skeleton(task, skeleton)
     validated = plans.validate_ops(plan)      # 结构 loudly 验证
@@ -784,4 +810,4 @@ def info() -> dict[str, Any]:
             "val_exact_match": rt.meta.get("metrics", {}).get("val_exact_match"),
             "dec_tokens": len(rt.tok), "max_len": rt.max_len,
             "npz": rt.meta.get("npz"), "feedback": stats(),
-            "plan_cache": plan_cache.stats()}
+            "plan_cache": plan_cache.stats(), "propose_backend": propose_backend()}

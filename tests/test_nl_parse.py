@@ -88,7 +88,7 @@ def test_parse_server_mode_and_ask_mode():
     ask = _tool_json(server.mw_plan_student(mode="ask", text="在 (40,7,40) 建 3 级阶梯，每级间隔 2，方块 410"))
     assert ask["ok"] is True and ask["task"]["task"] == "stair_row"
     assert ask["plan"] and ask["plan"][0]["op"] == "block_fill"
-    assert ask["via"] in ("distilled_student", "cache_skeleton")
+    assert ask["via"] in ("template_skeleton", "distilled_student", "cache_skeleton")
 
     bad = _tool_json(server.mw_plan_student(mode="parse", text="帮我做个城堡"))
     assert bad["ok"] is False and bad["error"]["code"] == "PARSE_FAILED"

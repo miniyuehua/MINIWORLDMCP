@@ -116,7 +116,7 @@ def test_propose_success_not_flagged_as_error(exam_fx):
     res = server.mw_plan_student(task_type="wall", params=s["params"])
     assert res.isError is not True  # 客户端不再看到假错误标志
     out = _tool_json(res)
-    assert out["ok"] is True and out["via"] == "distilled_student"
+    assert out["ok"] is True and out["via"] in ("template_skeleton", "distilled_student")
 
 
 def test_wall_missing_axis_loudly_rejected(exam_fx):

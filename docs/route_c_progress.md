@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 18:04:35 — EV-PROPOSE-TEMPLATE + EV-ANIME-IMPORT：propose 默认模板优先；开源二次元角色 CC0 模型端到端导入挂载成功
+
+① 用户拍板暂时 template_skeleton 优先：plan_student.propose 默认后端改为 template（MW_PROPOSE_BACKEND=template/auto，零权重不加载 npz，via=template_skeleton；失败回退学生；student 可强制原 cache_skeleton/distilled_student 路径）；提案登记与反馈闭环保留；info() 增 propose_backend。相关测试显式设 student 后端保留学生路径覆盖；nl_bench10 复跑 10/10（mean_propose 12.3ms）。② 为了让开源二次元 GLB/VRM 角色可导入，修了两处通用缺陷：model_tools.glb_to_obj_and_png 顶点紧凑化（VRoid 角色 707k→22.8k 顶点，obj 54MB→3.3MB）与多材质单贴图图集 UV 重映射（17 材质贴图拼 1020×816 图集，支持平铺/边界 1.0）；route_c_local.import_obj_local 中文名称 Lua 注入改 ensure_ascii=False（旧转 \uXXXX 导致 Lua invalid escape sequence 报错）。③ 真机端到端：OpenGameArt 'VRoid Studio CC0 models' 的 Sendagaya Shino（CC0，VRM 0.x 14.8MB）→ .glb → mw_model_import(name='二次元少女 Shino', target_height=2.0) 5.4s 成功：logic_id s_7726148066789994173_9317，model_str UGCObj_s_7726148066789994173_9317，uasset=[body.obj,body.png,desc.json] zip_type=2，offline_verified=true，uploaded=false，ui_clicks_used=0，mount.verified=true，final_stat={custom:true,finished:true,matcount:1,submesh:1}；asset_registry count=2 新条目 confidence=verified_geometry。④ 测试：全套 284 passed 1 skipped；capability_index --check True。
+- 新增/更新证据 ID：
+
+
 ### 2027-01-02 17:34:24 — EV-NL-BENCH + EV-ABLATE：10 条中文建房基准全绿 + 模板骨架≡学生骨架 490/490（学生=查表器实证）
 
 ① NL 基准（tools/nl_bench10.json，10 条中文指令覆盖 8 类型）+ tools/eval_nl_bench10.py：parse_request 10/10 精确等于期望描述符、propose 10/10 通过 validate_ops+dry_run，mean_parse 0.70ms / mean_propose 34.1ms。② 消融：plan_student 新增零权重 template_skeleton(task)（与 tokens_to_skeleton(greedy_decode(task)) 逐节点同构，8 类型，count/类型非法 loudly raise）；tools/eval_ablation_template.py 在 plans_dataset.jsonl 480 + nl_bench10 10 = 490 条上：骨架全等 490/490（0 mismatch），模板计划 validate+dry_run 490/490 有效；student_decode mean 1.77ms vs template 0.0088ms（约 200×）。结论：该封闭分布上学生网络可被确定性模板 100% 等价替换，学生角色降级为分布漂移探针/反馈闭环，非主链必需；确定性层才是 agent 性能主导。③ tests/test_ablation_nl_bench.py 新增 15 用例；全套 281 passed 1 skipped；capability_index --check True。

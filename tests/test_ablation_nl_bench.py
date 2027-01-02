@@ -93,3 +93,26 @@ def test_template_skeleton_equals_student_skeleton(suite):
         plan = ps.compose_plan(t, sk_t)
         plans.validate_ops(plan)
         plans.dry_run(plan)
+
+
+def test_propose_defaults_to_template_backend(tmp_path, monkeypatch):
+    """EV-ABLATE 后默认模板优先：不加载权重、不写形状缓存，via=template_skeleton。"""
+    monkeypatch.delenv("MW_PROPOSE_BACKEND", raising=False)
+    monkeypatch.setattr(ps, "PROPOSALS_PATH", tmp_path / "prop.jsonl")
+    task = {"task": "wall", "params": {"origin": [0, 7, 0], "axis": "x", "length": 5,
+                                       "height": 3, "thickness": 1, "blockid": 410}}
+    r = ps.propose(task)
+    assert r["via"] == "template_skeleton"
+    plans.validate_ops(r["plan"])
+    plans.dry_run(r["plan"])
+    assert (tmp_path / "prop.jsonl").exists()  # 提案登记保留（反馈回流闭环不断）
+
+
+def test_propose_backend_env_student_restores_student_path(tmp_path, monkeypatch):
+    if not (TRAIN_DIR / "plan_student.npz").exists():
+        pytest.skip("学生权重未生成：先跑 tools/train_plan_proposer.py")
+    monkeypatch.setenv("MW_PROPOSE_BACKEND", "student")
+    monkeypatch.setattr(ps, "PROPOSALS_PATH", tmp_path / "prop.jsonl")
+    task = {"task": "tower", "params": {"origin": [0, 7, 0], "height": 4, "blockid": 410}}
+    r = ps.propose(task)
+    assert r["via"] in ("distilled_student", "cache_skeleton")
