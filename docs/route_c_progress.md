@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 17:18:45 — EV-STUDENT-RETRAIN：现有 numpy plan 学生用最新修正数据集重训交付（val_exact=1.000）
+
+用户定调：不引入外部 LLM/llama.cpp（性能增益有限），尽快把现有专用学生（numpy 前向 plan 学生）训练交付。执行：用最新修正数据集（480 样本 445/35，含 pillar_row bbox 修正、shell_box shaped verify、确定性 scene_commit name）在 ai_pytorch venv 重训 torch seq2seq（345,245 参数，400ep，64.3s，CUDA）→ 产出 runtime/training/plan_student.npz + student_vocab.json，**val_exact_match=1.000**（ep80 起稳定 1.000）。验证：tests/test_plan_student.py + test_stair_validate.py 30 passed；全套 252 passed 1 skipped；plan_cache 以 npz 内容哈希失效（重训后自动重建）。用户澄清：「幽灵模型」= 游戏侧建模任务（与 AI 模型重名，非本议题）；「特异学生模型」= 现有 plan 学生交付。下一步待用户给幽灵模型（建模）需求细节。
+- 新增/更新证据 ID：`EV-STUDENT-RETRAIN`
+
+
 ### 2027-01-02 17:05:46 — EV-TAB2-RERUN（U-TAB2-04 复跑）+ EV-TAB2-DET（scene_commit name 跨进程确定性修复）
 
 1) U-TAB2-04 复跑（新规范 TEACHER_SPEC/_schema_doc + 修正金标：pillar dims、shell_box shaped 不影响 88 任务集）重建 88 任务/16 提示词并重标（A1..A8/B1..B8，全部 done，176/176 行无缺失重复）：**A 决策 75.0% / exact 34.1%（agree 50%/50%，perturb 100%/18%）；B 决策 100% / exact 100%（agree、perturb 全 100%）；双组 struct 100% / valid 100%**。对照旧结果（归档 runtime/eval/teacher_ab_full_oldgold/）：A 81%/39%，B 93%/85%。解读：spec 澄清 + 金标修正没有让无范例 A 更一致（75/34 vs 81/39，波动属教师判定非确定性/风格偏好，上轮方差已证）；B 100% exact 的关键原因是 exemplars 含同任务 plan_cache 骨架（source=plan_cache 命中自身 task，源 `exemplars.for_task`）——本质是强提示下复现，而非独立泛化；production 形态（propose 附 exemplars）下稳定满分。2) EV-TAB2-DET（新 bug）：`scene_commit` name 用了内置 `hash((ttype, params))`——Python 每进程随机盐（PYTHONHASHSEED）→ 同一 task 跨进程 propose 出不同 name → **plan_id 漂移** → plan_done 幂等账本跨进程失效、教师金标/评测不可复现。修复：改 sha1(json.dumps([ttype, p], sort_keys=True))[:8] 取 16 进制模 1000 命名；新增 test_scene_commit_name_deterministic_across_processes（subprocess 不同 PYTHONHASHSEED 断言同 name）。全套 252 passed 1 skipped；capability_index --check True。
