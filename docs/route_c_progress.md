@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-03 00:13:07 — ROUTE-ENGINE: 三层路由引擎落地（L1 程序快路径 167ms 实证 / L2 升级契约 / L3 回写自增长）
+
+master asset table 五域分片（lua_api/official_tools/native_slots/re_anchors/secrets，secrets 不入 git）；asset_router：意图标签→配方→probe TTL 缓存→precondition 校验（brief.map_state 程序断言）→执行→postcondition 断言，escalate 四级（capability_gap/version_drift/precondition_failed/confirm_required），pipeline 组合器（from_step 输出线程化+并发），意图习得 intent_log（2 次重复提示固化），L3 register 回写；drift_sentinel：全配方 L0 probe 健康报告，漂移自动标 drifted，恢复自动 re-verified（自愈闭环实战验证：6 条误标条目自动恢复）；配方契约：RECIPE 声明 intent_tags/capability_boundary/preconditions/postconditions/version_probe/confirm_required；首个配方 map_create_insert（创建→进图→route C 导入→玩家周边插模→sub==1 断言）+ scene_tree_ops（官方工具面全链）；mw_route_exec MCP 工具暴露（T1 执行通道，T0 brief 不变，47 工具一致性与 live server 校验通过）；真机 L1 实证：scene_tree_ops 167ms completed 全链零 LLM 参与（此前手动 6 轮调用）。
+- 新增/更新证据 ID：`EV-ROUTE-ENGINE-1`
+
+
 ### 2027-01-02 21:12:04 — EV-T1-CANVAS: t1 图插模压测 5/5 全绿 + 幽灵问题澄清（延迟销毁，存档无污染）
 
 t1 创造图 canvas1(31032666926781) 5 轮插入-验证-销毁压测 5/5 verified（首冷 1079ms 含模型解析，热路径 36-43ms 单事务零重试）；GO:Destroy 后瞬时 GetGameObject 仍命中=异步释放，2s 后 5/5 全部清除（运行时层无残留）；canvas1 存档 chunk 扫描无 s_77 引用、m0/m1 空=本会话未触发存档写入；对照 t0 生存图 probe 同资源同姿势 sub=3 回退=worldtype 决定插模支持；CC0 AvatarSample_F（VRM→GLB→OBJ 19086 顶点/27002 三角形/16 图图集）route C 导入 3.6s，uasset 绝对路径预热 zipType=2，跨图挂载成功。

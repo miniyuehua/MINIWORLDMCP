@@ -13,7 +13,9 @@ import asyncio
 import base64
 import json
 import os
+import sys
 import time
+from pathlib import Path
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -1249,7 +1251,46 @@ def mw_game_state() -> Any:
 
 
 # ============================================================================
-# 7.8 MCP 侧审计日志查询（本地 audit.jsonl）
+# 7.8 路由执行通道（L1 程序快路径；T0=mw_brief 信息通道不变，本工具为 T1 执行层）
+# ============================================================================
+@mcp.tool(annotations=RW)
+def mw_route_exec(intent: str, params_json: str = "", confirm: bool = False, brief_first: bool = True) -> Any:
+    """【路由执行】按意图标签在 master asset table 上走程序化路由（tools/asset_router.py）：
+    意图→配方→version_probe→precondition 校验（brief.map_state）→执行→postcondition 断言。
+    intent 可为逗号分隔标签（如 "map_create,model_insert"）或配方 id。
+    params_json 为配方参数 JSON 字符串（如 map_create_insert 的 {"world_type":1,"model_path":"..."}）。
+    返回契约结果 {status, route, steps, verify, escalate, elapsed_ms}：非 completed 必带 escalate
+    （capability_gap/version_drift/precondition_failed/confirm_required），LLM 只读 status+escalate 即可决策。
+    创建类配方（confirm_required）需 confirm=True。brief_first=True 时自动装配 brief 作为 precondition 输入。"""
+    _native_auto("mw_route_exec")
+    sys_path = str(Path(__file__).resolve().parent.parent / "tools")
+    if sys_path not in sys.path:
+        sys.path.insert(0, sys_path)
+    try:
+        import asset_router as ar  # type: ignore
+    except Exception as e:  # noqa: BLE001
+        return _respond("mw_route_exec", {"ok": False, "status": "failed",
+                                          "error": _err("ROUTER_UNAVAILABLE", f"{type(e).__name__}: {e}", retryable=False)})
+    params: dict[str, Any] = {}
+    if params_json.strip():
+        try:
+            params = json.loads(params_json)
+        except json.JSONDecodeError as e:
+            return _respond("mw_route_exec", {"ok": False, "status": "precondition_failed",
+                                              "error": _err("BAD_PARAMS_JSON", str(e), retryable=True)})
+    brief_state = None
+    if brief_first:
+        try:
+            from minworld_mcp import brief as _brief
+            brief_state = _brief.build_brief()
+        except Exception as e:  # noqa: BLE001
+            brief_state = {"map_state": {}, "brief_error": str(e)[:120]}
+    res = ar.run(intent, params, confirm=confirm, brief_state=brief_state)
+    return _respond("mw_route_exec", {"ok": res.get("status") == "completed", **res})
+
+
+# ============================================================================
+# 7.9 MCP 侧审计日志查询（本地 audit.jsonl）
 # ============================================================================
 def _read_audit_tail(limit: int = 50, tool: str = "", only_failed: bool = False, max_bytes: int = 512 * 1024) -> list[dict[str, Any]]:
     p = RUNTIME_DIR / "logs" / "audit.jsonl"

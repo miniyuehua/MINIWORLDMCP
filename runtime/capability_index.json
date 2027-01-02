@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "generator": "tools/build_capability_index.py（请勿手改本 JSON 与对应 md 的工具表；改 TOOL_META 后重跑生成器）",
-  "mcp_tool_count": 46,
+  "mcp_tool_count": 47,
   "mcp_tools": [
     {
       "name": "mw_ping",
@@ -236,6 +236,15 @@
       "summary": "当前游戏状态快照（界面/地图/玩家摘要）",
       "confirm_required": false,
       "example": "mw_game_state()"
+    },
+    {
+      "name": "mw_route_exec",
+      "group": "路由执行通道",
+      "tier": "T1",
+      "signature": "mw_route_exec(intent, params_json='', confirm=False, brief_first=True)",
+      "summary": "L1 程序快路径：意图标签→master asset table 配方→version_probe→precondition 校验→执行→postcondition 断言；非 completed 必带 escalate 分级（capability_gap/version_drift/precondition_failed/confirm_required），LLM 只读 status+escalate 决策",
+      "confirm_required": true,
+      "example": "mw_route_exec(intent=\"map_create,model_insert\", params_json=\"{\\\"world_type\\\":1,\\\"model_path\\\":\\\"...\\\",\\\"name\\\":\\\"ai_canvas\\\"}\", confirm=True)"
     },
     {
       "name": "mw_player_get_pos",

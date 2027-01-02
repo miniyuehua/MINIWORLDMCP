@@ -3,7 +3,7 @@
   "project": "MINIWORLDMCP Route C (offline model import -> local .uasset -> local registration -> local mesh load, zero UI / zero cloud upload)",
   "rea_reference": "https://github.com/morluto/rea (evidence_format:2 concepts, residual unknowns, reconstruction obligation ledgers, guided workflow check-first)",
   "created_at": "2027-01-01 19:16:06",
-  "updated_at": "2027-01-02 21:12:04",
+  "updated_at": "2027-01-03 00:13:07",
   "current_focus": "Architecture converged to 37 pure-API MCP tools + 2 gated emergency FGUI fallback tools (39 total) (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
   "subject_identities": {
     "libSandboxGame.dll": {
@@ -835,6 +835,13 @@
       "detail": "5/5 insert verified + delayed destroy clean + chunk scan clean",
       "path": "runtime/screenshots/shot_1798895386600.png",
       "recorded_at": "2027-01-02 21:12:04"
+    },
+    {
+      "evidence_id": "EV-ROUTE-ENGINE-1",
+      "kind": "runtime_validation",
+      "detail": "router true-machine run scene_tree_ops completed 167ms; pytest 297 passed; drift sentinel self-heal 6->verified",
+      "path": "runtime/assets/drift_report.json",
+      "recorded_at": "2027-01-03 00:13:07"
     }
   ],
   "obligations": [
@@ -1218,7 +1225,11 @@
     "requestEnterWorld": "(self, worldid[, bool]) -> bool 进图",
     "ugc_mcp_direct_call": "ToolRegistry:GetInst().tools[name].run(args) 118 tools, ping/init_session/list_prefabs/create_prefab/list_nodes/add_node/set_transform/remove_node",
     "scene_tree_libdir": "data/w1528213181/scenetree/prefab",
-    "worldtype_semantics": "t0=survival(no custom model mount, sub=3 fallback); t1=creative(mount ok sub=1); via requestCreateWorldNotEnter arg2"
+    "worldtype_semantics": "t0=survival(no custom model mount, sub=3 fallback); t1=creative(mount ok sub=1); via requestCreateWorldNotEnter arg2",
+    "route_L1": "asset_router.run(intent_tags, params, confirm, brief_state) -> contract result",
+    "route_L2_escalate_levels": "completed/capability_gap/version_drift/precondition_failed/confirm_required",
+    "route_L3_writeback": "asset_router.register(entry_id, domain, intent_tags, ..., recipe_path)",
+    "mcp_route_tool": "mw_route_exec(intent, params_json, confirm, brief_first) T1"
   },
   "reusable_assets_and_mappings_index": [
     {
@@ -1562,6 +1573,11 @@
       "time": "2027-01-02 21:12:04",
       "title": "EV-T1-CANVAS: t1 图插模压测 5/5 全绿 + 幽灵问题澄清（延迟销毁，存档无污染）",
       "summary": "t1 创造图 canvas1(31032666926781) 5 轮插入-验证-销毁压测 5/5 verified（首冷 1079ms 含模型解析，热路径 36-43ms 单事务零重试）；GO:Destroy 后瞬时 GetGameObject 仍命中=异步释放，2s 后 5/5 全部清除（运行时层无残留）；canvas1 存档 chunk 扫描无 s_77 引用、m0/m1 空=本会话未触发存档写入；对照 t0 生存图 probe 同资源同姿势 sub=3 回退=worldtype 决定插模支持；CC0 AvatarSample_F（VRM→GLB→OBJ 19086 顶点/27002 三角形/16 图图集）route C 导入 3.6s，uasset 绝对路径预热 zipType=2，跨图挂载成功。"
+    },
+    {
+      "time": "2027-01-03 00:13:07",
+      "title": "ROUTE-ENGINE: 三层路由引擎落地（L1 程序快路径 167ms 实证 / L2 升级契约 / L3 回写自增长）",
+      "summary": "master asset table 五域分片（lua_api/official_tools/native_slots/re_anchors/secrets，secrets 不入 git）；asset_router：意图标签→配方→probe TTL 缓存→precondition 校验（brief.map_state 程序断言）→执行→postcondition 断言，escalate 四级（capability_gap/version_drift/precondition_failed/confirm_required），pipeline 组合器（from_step 输出线程化+并发），意图习得 intent_log（2 次重复提示固化），L3 register 回写；drift_sentinel：全配方 L0 probe 健康报告，漂移自动标 drifted，恢复自动 re-verified（自愈闭环实战验证：6 条误标条目自动恢复）；配方契约：RECIPE 声明 intent_tags/capability_boundary/preconditions/postconditions/version_probe/confirm_required；首个配方 map_create_insert（创建→进图→route C 导入→玩家周边插模→sub==1 断言）+ scene_tree_ops（官方工具面全链）；mw_route_exec MCP 工具暴露（T1 执行通道，T0 brief 不变，47 工具一致性与 live server 校验通过）；真机 L1 实证：scene_tree_ops 167ms completed 全链零 LLM 参与（此前手动 6 轮调用）。"
     }
   ],
   "safety_red_lines": [

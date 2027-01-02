@@ -22,7 +22,7 @@
 
 ---
 
-## 1. MCP 工具索引（共 46 个，全部走纯 API / 原生桥）
+## 1. MCP 工具索引（共 47 个，全部走纯 API / 原生桥）
 
 ### Lua 与原生桥核心
 
@@ -72,6 +72,12 @@
 | `mw_player_get_pos` | T1 | `mw_player_get_pos(target='host_player')` | 获取玩家坐标（默认 host_player 宿主） | 否 | `mw_player_get_pos()` |
 | `mw_player_teleport` | T1 | `mw_player_teleport(x, y, z, target='host_player')` | 传送玩家到 (x,y,z)（纯 API Actor/Player 调用） | 否 | `mw_player_teleport(x=100, y=70, z=100)` |
 | `mw_spawn_prefab` | T1 | `mw_spawn_prefab(prefab_id=None, object_type='Mob', x=0, y=0, z=0, num=1, asset_id=None, world_id=None, trigger=False)` | 在指定世界坐标生成生物/预制体（支持 prefab_id 或 asset_id） | 否 | `mw_spawn_prefab(prefab_id="<prefab_id>", x=100, y=65, z=100)` |
+
+### 路由执行通道
+
+| 工具 | 层级 | 精确签名 | 用途与说明 | 需 confirm | 调用示例 |
+|---|---|---|---|---|---|
+| `mw_route_exec` | T1 | `mw_route_exec(intent, params_json='', confirm=False, brief_first=True)` | L1 程序快路径：意图标签→master asset table 配方→version_probe→precondition 校验→执行→postcondition 断言；非 completed 必带 escalate 分级（capability_gap/version_drift/precondition_failed/confirm_required），LLM 只读 status+escalate 决策 | 是 | `mw_route_exec(intent="map_create,model_insert", params_json="{\"world_type\":1,\"model_path\":\"...\",\"name\":\"ai_canvas\"}", confirm=True)` |
 
 ### 官方能力与探查
 

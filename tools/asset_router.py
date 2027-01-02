@@ -41,10 +41,15 @@ def save_index(data: dict[str, Any]) -> None:
 # --------------------------------------------------------------------------- recipe loading
 
 def _load_recipe(recipe_path: str) -> Any:
-    """Import a recipe module by file path and return the module."""
+    """Import a recipe module by file path. Relative paths resolve against, in order:
+    master_index dir (runtime/assets), repo root, CWD."""
     p = Path(recipe_path)
     if not p.is_absolute():
-        p = ROOT / recipe_path
+        for base in (MASTER_INDEX.parent, ROOT, Path.cwd()):
+            cand = base / recipe_path
+            if cand.exists():
+                p = cand
+                break
     spec = importlib.util.spec_from_file_location(f"recipe_{p.stem}", p)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)  # type: ignore[union-attr]

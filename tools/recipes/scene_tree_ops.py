@@ -41,17 +41,38 @@ def probe_v0(params: dict[str, Any] | None = None) -> dict[str, Any]:
     return {"ok": ok, "status": "verified" if ok else "version_drift", "detail": val}
 
 
+def _lua_table(obj: Any) -> str:
+    """Python -> Lua table literal (quote-safe; avoids JSON-in-Lua syntax collisions)."""
+    if obj is None:
+        return "nil"
+    if isinstance(obj, bool):
+        return "true" if obj else "false"
+    if isinstance(obj, (int, float)):
+        return repr(obj)
+    if isinstance(obj, str):
+        return "'" + obj.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n") + "'"
+    if isinstance(obj, dict):
+        return "{" + ", ".join(f"[{_lua_table(str(k))}] = {_lua_table(v)}" for k, v in obj.items()) + "}"
+    if isinstance(obj, (list, tuple)):
+        return "{" + ", ".join(_lua_table(v) for v in obj) + "}"
+    raise TypeError(f"unsupported type {type(obj)}")
+
+
 def _tool(name: str, args: dict[str, Any], timeout_ms: int = 12000) -> dict[str, Any]:
     from minworld_mcp import native_bridge
     lua = ("local R=package.loaded['luascript.ugc.mcp.tools.ToolRegistry']; "
            "local t=R:GetInst().tools['" + name + "']; "
-           "local ok,r=pcall(function() return t.run(JSON:decode(ARGS)) end); "
+           "local ok,r=pcall(function() return t.run(ARGS) end); "
            "return JSON:encode({ok=ok, r=(ok and r or tostring(r):gsub('[\\r\\n]+',' '):sub(1,300))})")
-    lua = lua.replace("ARGS", json.dumps(args, ensure_ascii=False).replace("'", "\\'"))
+    lua = lua.replace("ARGS", _lua_table(args))
     r = native_bridge.lua(lua, timeout_ms=timeout_ms)
     if not r.get("ok"):
         raise RuntimeError(f"tool bridge error: {str(r.get('error'))[:200]}")
-    return json.loads((r.get("results") or ["{}"])[0])
+    out = json.loads((r.get("results") or ["{}"])[0])
+    inner = out.get("r")
+    if out.get("ok") is not True:
+        raise RuntimeError(f"tool {name} rpc error: {json.dumps(inner, ensure_ascii=False)[:200]}")
+    return inner if isinstance(inner, dict) else {"value": inner}
 
 
 def run(params: dict[str, Any]) -> dict[str, Any]:
@@ -71,7 +92,12 @@ def run(params: dict[str, Any]) -> dict[str, Any]:
     steps.append({"step": "mcp_status", "ok": st.get("prefab_logged_on") is True, "detail": {"logged_on": st.get("prefab_logged_on")}})
     if st.get("prefab_logged_on") is not True:
         init = _tool("init_session", {"owid": owid, "uin": owid})
-        steps.append({"step": "init_session", "ok": "error" not in json.dumps(init)[:80], "detail": init})
+        # init_session may report skill_session subsystem errors (harmless); judge by prefab_logged_on after re-check
+        st2 = _tool("mcp_status", {})
+        steps.append({"step": "init_session", "ok": st2.get("prefab_logged_on") is True,
+                      "detail": {"logged_on": st2.get("prefab_logged_on"),
+                                 "skill_session": (init.get("skill_session") or {}).get("code")}})
+        st = st2
 
     prefab_uuid = params.get("prefab_uuid")
     node_uuid = None
