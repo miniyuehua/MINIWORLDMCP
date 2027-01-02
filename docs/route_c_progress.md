@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 13:03:11 — EV-TAB-1 教师标注一致性真 A/B 试点：范例把精确 agr 7%→93%、决策正确 50%→100%（14 任务双盲双条件）
+
+教师=全新上下文子智能体（8 实例并行，无本会话历史、不知组合引擎实现，唯一上下文=生产级 op 语义文档+任务+草稿[+范例]）——真盲测，对应生产现实（级联教师本就是 agent 级模型）。任务=14 个（7 类型覆盖，agree 7：草稿=金标理想 accept；perturb 7：dims[1] 单点扰动理想 revise 修正回金标）。金标=学生组合输出。结果：A 无范例——决策正确 50%（agree 全军覆没 0%，全部把正确草稿画蛇添足 revise：改 verify 语义/补 sample_rate/增删 op），精确 agr 仅 7%；B 带范例——决策正确 100%、精确 agr 93%（唯一失配 B14 perturb wall 修正正确但补了 1 个 op），结构一致双条件均 100%（几何都会写对，差异全在风格/验证语义）。公平性：42 条范例 0 条与金标 plan_id 相同（无抄答案），10 条同形状异 origin——提升来自跨平移风格泛化。生产推论：①teacher_exemplars 附带机制被数据证实（propose teacher_direct 自动附带已是现行实现）；②奖励表洞察——无范例教师的风格性修订吃 -1 奖励是假阴性信号源，范例对齐消除之，LinUCB 信号更干净；③shaped verify（allow_empty/expect_count）是教师最容易写错的点，范例把它教对了。局限如实：n=14 试点、每条件单采样（无重复方差估计）、教师与金标同模型家族（不同上下文实例）。云端 LLM 备选路径已开通（wbapp_7knRVZ1Xn8XGGwdJEjVzA0）但 SDK 仅 JS+authenticated 模式，对本地 Python 评测脚本不适用；子智能体方案零额外成本且生态效度更高。
+- 新增/更新证据 ID：
+
+
 ### 2027-01-02 04:04:27 — EV-LUA-WRITE RU-LUA-SETBLOCK-EX 完全解决：world_userdata 获取配方 + setBlockEx 签名实机三段实证（写/读/清全通过）
 
 纯内省证据链（零盲调）：①string.dump(Block.GetBlockID/DestroyBlock) 常量串还原调用序列（GetWorldById/World/Service/getBlockID/destroyBlockEx）②debug hook 捕获 svc:GetBlockID 真实执行——GetWorldById 接收者=luascript.ugc.framework.services.World 服务模块（反查 package.loaded 确认），worldId 传 nil 取当前世界，返回 tolua userdata ③获取配方落地：local w = package.loaded['luascript.ugc.framework.services.World']:GetWorldById()。签名实证：World.setBlockEx(w, 605, 6, 20, 6, 0) → ret=true，实例读/服务读双源回读均 605；清理写 0 回读 0；face 0-5 合法（普通方块 dir 恒 0）。实例只读 w:getBlockID(x,y,z) 与服务读跨源一致。微步策略救崩溃窗口：Stage1 仅获取→Stage2 只读→Stage3 写入，每次 health 确认。崩溃 #4（诚实记录）：上一会话 Stage2 同时调了 tolua 大写类方法 w:GetBlockId 疑似诱因（本次小写 getBlockID 安全通过，大写变体未复现前按禁用处理）。残留项全清：RU-SLOT85-UNLOADED-CHUNK + RU-LUA-SETBLOCK-EX 均 ✅。途中游戏崩溃一次（无事件日志，非标准崩溃），v2.7.8 恢复链 11s 全自动闭环再次验证。潜在后续（未实施）：stdlib 可选新增 lua_setBlockEx 低延迟写路径（单格写比 slot85 批量接口更贴近引擎原生，但需先评估与 slot85 的权威性/一致性，当前主链仍以 slot85 为准）。
