@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -99,8 +100,17 @@ def _map_state() -> dict[str, Any]:
         return {"bridge_online": False, "in_map": None,
                 "note": "桥不在线，无法探测地图态（先 ensure_bridge_on_pid）"}
     try:
-        r = native_bridge.lua(_MAP_PROBE_LUA, timeout_ms=900, http_timeout=2.5)
-        val = (r.get("results") or [None])[0] if r.get("ok") else None
+        val = None
+        last_err = ""
+        # 进图瞬间主线程忙于加载资源，单次 0.9s 探针可能超时（EV-BOOT-FAST-2）；重试一次再判定
+        for attempt in range(2):
+            r = native_bridge.lua(_MAP_PROBE_LUA, timeout_ms=1500, http_timeout=3.5)
+            if r.get("ok"):
+                val = (r.get("results") or [None])[0]
+                break
+            last_err = str(r.get("error"))[:120]
+            if attempt == 0:
+                time.sleep(0.4)
         if isinstance(val, str):
             val = json.loads(val)
         if isinstance(val, dict):
@@ -109,7 +119,7 @@ def _map_state() -> dict[str, Any]:
                     "world_id": str(val.get("world_id") or "0"),
                     "edit_mode": bool(val.get("edit")), "cur_map": bool(val.get("map")),
                     "warn": None if in_map else "Lua 可执行但不在地图内：世界/对象/模型 API 拿到的是空上下文，先 session_bootstrap.ensure_logged_in_map 进图"}
-        return {"bridge_online": True, "in_map": None, "note": f"probe failed: {str(r.get('error'))[:120]}"}
+        return {"bridge_online": True, "in_map": None, "note": f"probe failed: {last_err}"}
     except Exception as e:  # noqa: BLE001
         return {"bridge_online": True, "in_map": None, "note": f"probe error: {e}"}
 

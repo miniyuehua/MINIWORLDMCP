@@ -5,8 +5,8 @@
 2. 区分「桥 HTTP 存活（/health 工作线程即可响应）」与「UI 线程 WM_APP 泵是否响应」；
    连续 3 次 ui_thread 超时立即诊断窗口线程响应性并触发桥重绑，绝不盲等数分钟；
 3. 严格校验 /health 返回的 pid == 目标 MiniGameApp.exe PID，防止连到旧进程残留的 7801；
-4. 登录判定与点击合并在**同一次 Lua 往返**完成（检查 login_homepageAutoGen.ctrl.Btn_into_loginClick 就绪即点），
-   登录请求限次（默认最多 2 次、实际间隔 >=30s，见代码常量），避免重复点击；
+   4. 登录判定与点击合并在**同一次 Lua 往返**完成（检查 login_homepageAutoGen.ctrl.Btn_into_loginClick 就绪即点），
+      登录请求限次（默认最多 2 次、实际间隔 >=8s，EV-BOOT-FAST-2），避免重复点击又不白等半分钟；
 5. 进图前隔离地图 omod/temp 下可疑的微小损坏 .uasset（历史 36B 假包会导致进图进程退出）。
 """
 from __future__ import annotations
@@ -329,7 +329,9 @@ def ensure_logged_in_map(
     last_state: dict[str, Any] = {}
 
     while time.time() < login_dl and remaining() > 5.0:
-        code = _LOGIN_SNIPPET.replace("DO_LOGIN", "true" if (do_login and login_attempts < 2 and time.time() - last_login_at >= 30.0) else "false")
+        # EV-BOOT-FAST-2：冷启动首击可能落在登录 UI 未完全就绪窗口，30s 门槛白等半分钟；
+        # 收紧到 8s（仍限最多 2 次点击，避免点击风暴）
+        code = _LOGIN_SNIPPET.replace("DO_LOGIN", "true" if (do_login and login_attempts < 2 and time.time() - last_login_at >= 8.0) else "false")
         r = nb.lua(code, timeout_ms=1200, http_timeout=4.8)
         val = (r.get("results") or [None])[0] if r.get("ok") else None
         err_l = str(r.get("error", "")).lower()

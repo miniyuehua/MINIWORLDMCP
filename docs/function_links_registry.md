@@ -446,3 +446,17 @@
 | **EV-BOOT-FAST 引导去误导** | ① `ensure_bridge_on_pid` 遇 HELPER_NOT_RUNNING 立即 fail-fast（原 94s 空转：确定性失败重试 4 次到 deadline）；② 端口 reachable 时不再重复注入（原 63.5s：8s 间隔×4 重注固化等待）；③ `ensure_injected` 增 `ready`（=lua_state 已捕获）区分注入成功与业务就绪；④ 死参数 `trigger_state`/假字段 `triggered_state_probe`（7800 兜底从未实现）从 ensure_injected/auto_inject 移除；⑤ `infer_latest_world_id()`：game_data_dir 最新含 ugc/scene 的 w<id> 目录推断；⑥ brief 新增 `map_state`（in_map/world_id——lua_state=true 只代表登录 UI 的 Lua，不代表地图态）；⑦ `click_at` normalized 0..1 校验 + 最小化几何(-32000)与 UIPI 拦截分开报错 | ✅ | session_bootstrap.py / native_bridge.py / brief.py / winops.py；tests/test_audit_fixes.py（+3 用例） |
 | **纯 API 登录+进图（优化后实测）** | `ensure_logged_in_map()` 零 UI 点击：world_id 推断（31024076992189）→ Btn_into_loginClick（Lua API）→ requestEnterWorld → IN MAP EDIT MODE，**全程 11.5s**（误导路径同目标曾耗 ~5min） | ✅ | bootstrap 输出 phases（launch 12ms/inject 45ms/login 5121ms/enter_map 6314ms） |
 | 全套回归 | **286 passed, 1 skipped**；capability_index --check True（46 工具） | ✅ | pytest；build_capability_index.py |
+
+### 6.24 2027-01-02 重复登录进图 + 快速坐标插模稳定性验证（EV-API-LOGIN-LOOP）
+
+| 联系 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| **tools/verify_api_login_model_loop.py（可复用验证器）** | 每轮：终止 MiniGameApp.exe（模拟崩溃恢复）→ MicroMiniNew 启动链 → `session_bootstrap.ensure_logged_in_map()` 纯 API 登录进图 → `brief.map_state` 校验 → 单次 Lua 事务坐标插模（`CreatePrefabInstObject` + `Model` 包装层挂载）→ 几何回读+截图 → `GO:Destroy`。`--rounds N --screenshot-every-round` | ✅ | runtime/eval/api_login_model_loop.json；runtime/screenshots/api_login_loop_r1..r3.png |
+| **3 轮连测结果（全绿）** | 3/3 轮稳定进图：boot_ms `[32477, 31762, 31980]`（mean 32073, max 32477）；快速插模 insert_wall_ms `[13.54, 19.35, 23.79]`（mean 18.9, max 23.79，Lua 侧约 2ms）；每轮 `sub=1 / fin=true / model=UGCObj_s_7726156605184978621_9323`，逻辑对象清理 `still_exists=false` | ✅ | 同上 JSON |
+| **冷启动登录重试门槛收紧（EV-BOOT-FAST-2）** | `session_bootstrap.ensure_logged_in_map` 首击落空后 30s 门槛 → 8s（仍限最多 2 次）：冷启动登录+进图 **54.2s → 31.7s**，每轮稳定两次点击进大厅（首击 ~16s，二次 ~24s，lobby ~28s，进图 ~32s） | ✅ | session_bootstrap.py；验证日志 phases |
+| **brief.map_state 探针重试** | 进图瞬间主线程加载资源，0.9s 单次探针曾超时导致 `in_map=null` 假阴性；改 2 次尝试、timeout_ms=1500/http_timeout=3.5、间隔 0.4s | ✅ | brief.py `_map_state` |
+| **坐标对象挂载必须用 Model 包装层** | `obj:GetComponent('Model')` → `cmp:SetCustomModel(true)` → `cmp:SetModel('UGCObj_...')`；裸 `smc:SetModel` 在冷启动缓存未预热时回退到默认网格 `sub=3`（负对照语义见 §6.4） | ✅ | tools/verify_api_login_model_loop.py INSERT_LUA；shot_1798888822129.png（贴图正常） |
+| **objid 复用冲突（关键稳定性发现）** | 进程重启重置 objid 分配器，轮 1 与轮 2 拿到同一 id（如 `4298167326`）；由于 `GO:Destroy` 的渲染幽灵，同 id 复用时 `cmp:SetModel` 持续回退 `sub=3`（15 次重试 15s 无效）。每轮插入前创建+销毁一枚哨兵对象推进 id 后 **3/3 全绿** | ✅ | 对照实验（r1/r2 同 id 失败 vs 哨兵推进后 3/3）；verify_api_login_model_loop.py |
+| **⚠️ 遗留：GO:Destroy 不清除渲染幽灵模型** | `GO:Destroy(id)` 后 `GameObjectMgr:GetGameObject(id)` 为 nil，但渲染出的 Shino 模型仍在场景中并跨进程重启累积（3 轮后画面 4 个 Shino，截图 api_login_loop_r3.png）——即用户所称「幽灵模型」。候选清理接口 `ClientActor.RemoveActorBody` / `ActorComponentBase.delete`（debug.getregistry 只读列出），**未确认签名前严禁盲调**，留待下一阶段标定 | ⚠️ | api_login_loop_r1..r3.png；debug.getregistry 只读枚举 |
+| **首注入偶发 INJECT_FAILED** | 冷启动首轮 `inject #1 -> INJECT_FAILED`（助手与游戏初始化竞态），8s 后第二次注入成功（ready=True）；fail-fast 仅对 HELPER_NOT_RUNNING 生效，此类 retryable 自动重试成功，非阻塞 | ✅ | 3 轮 bootstrap 日志 |
+| 全套回归 | **286 passed, 1 skipped**；capability_index --check True | ✅ | pytest；build_capability_index.py |

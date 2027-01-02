@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 19:34:48 — EV-API-LOGIN-LOOP
+
+重复登录进图+快速坐标插模稳定性验证 3/3 全绿：boot_ms [32477,31762,31980] mean 32073；insert_wall_ms [13.54,19.35,23.79] mean 18.9（Lua 侧 ~2ms）；每轮 sub=1/fin=true/贴图正常。新发现并修复：①冷启动登录重试门槛 30s→8s（54.2s→31.7s）；②brief.map_state 进图瞬间超时改 2 次重试；③坐标对象挂载必须走 Model 包装层 cmp:SetCustomModel(true)+cmp:SetModel，裸 smc:SetModel 冷缓存回退 sub=3；④进程重启重置 objid 分配器 + GO:Destroy 渲染幽灵 → 同 id 复用导致 sub=3 持续失败，每轮哨兵推进 id 后 3/3 全绿。⚠️ 遗留：GO:Destroy 只删逻辑 GameObject，渲染 Shino 仍累积（真正幽灵模型），候选 ClientActor.RemoveActorBody 未标定严禁盲调。
+- 新增/更新证据 ID：
+
+
 ### 2027-01-02 19:02:38 — EV-VIS-SCALE + EV-COORD-PLACE
 
 「透明空气」根因=官方 OBJ 单位尺度：1 方块=100 模型单位（EV-VIS-SCALE 实证：离线解密 22 个官方 Mod OBJ .uasset，坐标范围 0..100 量级；A/B 立方体 2 单位不可见→100 单位可见，排除 alpha/绕序/file_type/登记问题，Status=91+isLocal 为正常态）。model_tools.py 增加 UNITS_PER_BLOCK=100.0，target_height=2.0 现输出 height_units=200。EV-COORD-PLACE：坐标放置链路打通——GameObjectService:CreatePrefabInstObject(prefab, world_id, x_gameplay, y, z, true) 单次 Lua 事务内 smc:SetIsEnable(true)+smc:SetModel(UGCObj_...) 即得世界坐标实例（返回 objid，actor pos=游戏坐标×100）；实测 gameplay(-6,7,-2) 挂载新尺度 Shino：sub=1/fin=true，第三人称截图可见（shot_1798887566874.png），销毁差分（shot_1798887721112.png）确证视觉归属；注意 SetIsEnable(false) 不隐藏该类实例，隐藏/删除须 Destroy。EV-BOOT-FAST：消除两类误导性长等待——ensure_bridge_on_pid 遇 HELPER_NOT_RUNNING 立即 fail-fast（原 94s 空转）；端口 reachable 时不再重复注入（原 63.5s 8s×4 重注）；ensure_injected 增 ready(lua_state) 区分注入成功与业务就绪，删除死参数 trigger_state/假字段 triggered_state_probe（7800 兜底从未实现）；ensure_logged_in_map world_id 缺省时从 game_data_dir 最新 w<id> 目录自动推断；brief 新增 map_state 段（in_map/world_id，防 lua_state=true 假就绪误导）；click_at normalized 坐标范围校验 + 最小化几何(-32000)与 UIPI 拦截分开报错。纯 API 登录+进图全程 11.5s（world_id 推断=31024076992189，Btn_into_loginClick + requestEnterWorld，零 UI 点击）。全套 pytest 286 passed, 1 skipped。
