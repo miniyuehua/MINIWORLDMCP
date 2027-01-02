@@ -31,7 +31,7 @@ _TIER_SUMMARY = {
     "T1": "主链纯 API：方块 / 模型导入 / 会话 / 地图 / scene_commit —— 默认所有业务走这里",
     "T2": "应急 UI 备选：mw_ui_tree_probe(只读) → mw_ui_fallback(confirm+reason)；仅 T1 失效/超时后",
     "T3": "深层原生：mw_native_callv / mw_native_probe(confirm+reason)；仅 T1+T2 均无法达成且有证据",
-    "T3-offline": "离线反汇编/重算：tools/version_rebase.py + docs/version_rebase_playbook.md；不碰游戏进程",
+    "T3-offline": "离线反汇编/重算：tools/version_rebase.py + docs/version_rebase_playbook.md；未公开资产总册（打包密码/绑定/槽位/内部 API 参数，版本漂移重算必读）见 docs/high_value_knowledge.md；不碰游戏进程",
     "upgrade_rule": "逐级升级 T0→T1→T2→T3；每次升级必须在 reason 中引用实际证据；禁止跨层盲调",
 }
 

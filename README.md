@@ -2,43 +2,22 @@
 
 面向智能体自动建图、模型导入与场景控制的标准 **Model Context Protocol（MCP）** 服务端（支持 `stdio` 与 `streamable-http`），可直接接入 WorkBuddy、Claude Desktop、Cursor 等 MCP 客户端。
 
-当前版本 **0.8.0**，原生桥 **`mw_bridge.dll` v2.7.8**（进程内注入，监听 `127.0.0.1:7801` + 隔离会话助手库 `native_stdlib.lua` 1.4.1），默认暴露 **45 个分层工具：37 个纯 API 主链 + 2 个门控应急 FGUI 备选（T2）+ `mw_brief` 决策证据包（T0）+ 2 个 T3 深层原生逃生舱 + `mw_toolset` 运行时工具面管理（b 路线：轻任务 compact 档省 83% 描述 token）+ `mw_plan` Plan IR 执行引擎 + `mw_plan_student` D1 蒸馏学生提案者（纯 numpy，毫秒级 plan 草案）**（分层模型与证据先行纪律见 `docs/skills/README.md`）。
+设计原则：主链全部走游戏 API（进程内 Lua 桥 + 原生端点），零 UI 点击、零文件对话框、零云上传审核；仅用于开发者/编辑模式下的个人创作自动化。
 
-> **架构与能力纪律（2027-01-01 收敛）**：
-> - **单一主通道**：只走 **7801 原生桥**在游戏主 LuaJIT 状态同步执行 Lua 并回读结构化结果，或走带准入护栏的 C++ 原生端点（如槽 85 批量写块）。
-> - **已删除的低能/重复能力**：FGUI/Win32 点击与文件对话框导入链（`importer.py`、`import_events.py`）、三套重复的 7800 HTTP 客户端（`official_bridge.py`、`official_mcp.py` 及 `mw_7800_*` / `mw_official_mcp_call`）、无返回值的 7800 Lua 盲发回退、裸内存/盲虚表探针 MCP 包装均已删除（详见 `docs/capability_index.md` §5）。
-> - **应急 UI 备选通道（2027-01-01 按用户指令适应性保留）**：FGUI 语义自动化以门控备选形式保留在 `minworld_mcp/ui_fallback.py`，暴露 `mw_ui_tree_probe`（只读诊断）与 `mw_ui_fallback`（写操作）。**仅当纯 API 完全失效或等待超时后使用**：强制 `confirm=True` + 非空 `reason` 审计，环境变量 `MW_UI_FALLBACK=0` 可整体停用；语义选择器（按钮文字/名称/类名/路径）优先，盲坐标仅作步骤内显式 fallback。
-> - **游戏安全与反作弊边界**：仅用于开发者/编辑模式。桥只绑回环地址、使用随机 Token 鉴权、有指令计数超时护栏与槽位白名单；提权注入需用户显式运行提权脚本并同意一次 UAC。不对外连、不绕过反作弊。
-> - **知识红线**：新取得的函数联系必须登记 `docs/function_links_registry.md`；动手反汇编前先查该表与 `runtime/lua_bindings.csv`，严禁重复逆向已有成果。
+## 核心功能
 
----
-
-## 1. 文档导航（找什么看哪里，别在一堆文档里迷路）
-
-| 你要查什么 | 权威入口（路径固定，优先看这几份） |
+| 能力 | 说明 |
 |---|---|
-| **当前任务进度 + 42 个工具索引表 + Python/离线工具签名与路径** | **`docs/capability_index.md`**（由 `python tools/build_capability_index.py` 自动生成；机器可读版 `runtime/capability_index.json`） |
-| **官方未公布的高价值资产**（ZipCrypto 密码与包格式、Lua↔C 绑定、槽 85/128、未公开 API、自定义 LuaJIT FR2 opcode） | **`docs/high_value_knowledge.md`** |
-| **版本更新后快速重算路线、方法论与工具** | **`docs/version_rebase_playbook.md`**（一键工具 `tools/version_rebase.py`） |
-| **全量函数联系、精确栈参数/寄存器/行号与证据** | `docs/function_links_registry.md` |
-| **路线 C 阶段进度与 REA 台账** | `docs/route_c_progress.md` 与 `runtime/route_c_progress.json` |
-| 桥协议端点细节与注入机制 | `docs/native_bridge.md`（工具列表快照以 `capability_index.md` 为准） |
-| BlockOperation 方块写链路与寿命工程 | `docs/blockop_re.md`、`docs/longevity.md` |
-| 早期 7800 / IO 可行性探索记录 | 已在文件顶部标注「历史归档」保留备查，**非主链路** |
+| **本地模型导入** | `.obj` / `.glb` → 自动规范化打包 → 本地注册挂载（不经过云上传），带内容哈希缓存与几何校验；配套查询 / 删除 / 换装 / 恢复 |
+| **方块与场景建造** | 单点读写、批量放置/删除（带准入护栏的高速批量通道）、声明式场景提交（方块 + 模型 + 传送一次性完成），回读校验保证数据完整 |
+| **语义层建造** | 8 类封闭词表结构化任务（墙/平台/盒体/柱阵/阶梯/塔等）毫秒级生成建造计划，执行引擎支持成本预估（dry_run）、断点重放、自动验证反馈 |
+| **会话与开图** | 游戏拉起、登录、进图全 API 化，冷启动一键完成；地图列表 / 打开地图 / 状态查询 / 传送 |
+| **Lua 与官方模块** | 沙箱化 Lua 执行入口（持久会话 / 批处理 / 条件等待），可调用游戏内置官方工具模块 |
+| **分层工具面** | 观测证据包 → 纯 API 主链 → 门控应急 UI 备选 → 深层诊断，按需裁剪暴露省 token；每步决策可依据证据快照与路由建议 |
 
----
+工具总数与签名以自动生成的索引为准：`docs/capability_index.md`（机器可读版 `runtime/capability_index.json`）。
 
-## 2. 核心能力（主链全部纯 API，零 UI 点击、零文件对话框、零云上传审核；另含门控应急 UI 备选）
-
-1. **路线 C 本地模型导入（`mw_model_import`）**：输入 `.obj` 或 `.glb` → 离线规范化为官方 OBJ 包（根目录 `body.obj` + `body.png`）→ `mrm:EncryptFile` 官方 ZipCrypto 加密（密码与离线验证见高价值资产册）→ `curMap:AddNewResource(needUpload=false)` 本地零上传注册 → 生成 `UGCObj_<logicId>` 挂载并用真实组件 `cmp` 校验 `submesh/matcount/finished`（防默认兜底网格误判）。支持内容哈希缓存命中跳过打包；配套 `mw_model_local_remove`（安全删除本地资源）、`mw_asset_registry`（查缓存）、`mw_model_set` / `mw_model_recover`。
-2. **方块与场景建造**：`mw_block_place_blocks` / `mw_block_get` / `mw_block_remove_blocks`（纯 Lua 服务 API + 回读校验）；`mw_native_block_write`（C++ `/block_write` 槽 85 批量高速写，受 `slot_policy` 白名单护栏保护）；`mw_scene_commit`（批量写块 + 模型挂载 + 传送一次声明式提交）。
-3. **会话与开图**：`mw_game_launch`（走 `MicroMiniNew.exe` 正确启动链）、`mw_local_maps`、`mw_open_map`（`WorldArchiveMgr:requestEnterWorld` API 直进编辑态）、`mw_game_state`、`mw_player_teleport`。从冷启动一键完成拉起+登录+进图用 `python -m minworld_mcp.session_bootstrap <worldid>`（实测约 45.5s）。
-4. **Lua 与官方模块**：通用执行唯一入口 `mw_lua_exec(code, session=..., confirm=True)`（另有持久 REPL `mw_native_session`、批处理 `mw_native_batch`、条件等待 `mw_native_wait`）；官方编辑器能力用 `mw_official_tool` 经 7801 直调游戏内 `luascript.ugc.mcp.tools.*` 模块，**无需 7800 HTTP 服务**。
-5. **应急 UI 备选（仅纯 API 完全失效或等待超时后使用）**：`mw_ui_tree_probe`（只读语义探测 FGUI 树，判断备选通道是否可行，可附 Set-of-Mark 标注截图）与 `mw_ui_fallback`（门控执行 fgui_click/fgui_wait/fgui_set/fill_file_dialog/Win32 显式兜底步骤）。强制 `confirm=True` + 非空 `reason` 审计，`MW_UI_FALLBACK=0` 整体停用；语义选择器优先、盲坐标仅显式 fallback，正常业务永远走纯 API。
-
----
-
-## 3. 环境安装与接入 AI 外壳
+## 安装
 
 ```bash
 cd <repo>
@@ -48,10 +27,9 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install -e .
 ```
 
-- **离线反汇编 / 版本重算工具**额外需要 `capstone`（本机系统 Python 已装，用系统 `python` 运行 `tools/version_rebase.py` 等，仓库 `.venv` 默认不含 capstone）。
-- 打包 wheel：`python -m pip wheel --no-deps -w dist .` → 生成 `py3-none-win_amd64` 标签（含 x64 DLL 与 Win32 依赖，不能打纯 py3-none-any），安装后在任意 cwd（含中文目录）可导入。
+## 接入 MCP 客户端
 
-### stdio 接入（推荐）
+**stdio（推荐）**：
 ```json
 {
   "mcpServers": {
@@ -62,38 +40,44 @@ python -m venv .venv
   }
 }
 ```
-也可在 `command` 指定仓库 `.venv/Scripts/python.exe`、`args` 指定 `["<repo>/server.py"]` 或 `["-m", "minworld_mcp"]`。在 WorkBuddy 保存后需到连接器管理页点 **信任（Trust）**。
+也可在 `command` 指定仓库 `.venv/Scripts/python.exe`、`args` 指定 `["<repo>/server.py"]`。在 WorkBuddy 保存后需到连接器管理页点 **信任（Trust）**。
 
-### Streamable HTTP（可选）
+**Streamable HTTP（可选）**：
 ```bash
 python -m minworld_mcp --transport streamable-http --host 127.0.0.1 --port 8765
 ```
 非回环绑定必须配置 `MW_MCP_HTTP_TOKEN`（自带 Bearer 鉴权与 Host 白名单）。
 
----
+接入后智能体会通过服务器内置的分层引导与 `mw_brief` 证据快照获得完整使用说明，无需阅读本仓库文档。
 
-## 4. 原生桥上线与运行目录隔离（重要机制）
+## 安全说明
 
-- **启动链**：桌面/微端外壳 `MicroMiniNew.exe` → `iworldpc.exe`（携带登录 `baseinfo`）→ `MiniGameApp.exe`（High IL，加载 ACE）。**严禁裸启 `MiniGameApp.exe`**（缺登录参数会卡在「更新出错 1225」弹窗且 Lua 状态永不建立）。
-- **自动注入**：用户同意一次 UAC 运行提权助手（`tools/start_native_bridge_admin.bat` 或工具调用触发 `auto_inject`）后，`mw_bridge.dll` 在游戏重启后会自动重注入，`lua_State` 由桥的 IAT hook 每帧自动捕获（不再依赖 7800 触发）。Lua 敏感调用要求 `lua_tid == hwnd_tid`。
-- **桥 DLL 重编**（修改 `mw_bridge.cpp` 后）：
-  ```bash
-  clang++ -target x86_64-w64-mingw32 -shared -O2 -g0 -fno-exceptions -fno-rtti -static \
-    -o minworld_mcp/native/mw_bridge.dll minworld_mcp/native/mw_bridge.cpp -lws2_32 -lpsapi
-  ```
-- **跨运行目录便携镜像**：提权助手与 MCP 若 `MW_RUNTIME_DIR` 不同，助手会把 `native_bridge.json`/`native_helper.json` 镜像到 `%LOCALAPPDATA%\MiniWorldMCP\`，客户端自动读取镜像找到桥。
-  **隔离守卫**：一旦环境变量 `MW_RUNTIME_DIR` 被**显式设置**（如测试、隔离沙盒），客户端只读写该目录，绝不读共享镜像、绝不误连真实游戏。测试由 `tests/conftest.py` 统一隔离。
+- 桥只绑定回环地址（127.0.0.1），使用随机 Token 鉴权、指令计数超时护栏与操作白名单；
+- 提权注入需用户显式运行提权脚本并同意一次 UAC；不对外连接、不绕过反作弊；
+- 非回环 HTTP 绑定强制鉴权，否则拒绝启动；
+- 仅用于开发者/编辑模式，请遵守游戏用户协议与当地法律法规。
 
-常用环境变量：`MW_RUNTIME_DIR`（运行时目录+显式隔离）、`MW_GAME_INSTALL_DIR`（游戏目录覆盖）、`MW_GAME_DATA_DIR`（数据目录覆盖，默认 `%APPDATA%/miniworddata112/data`）、`MW_AUTO_INJECT=0`（关闭自动注入）、`MW_MCP_HTTP_TOKEN`（HTTP 鉴权）。
+## 常用环境变量
 
----
+| 变量 | 作用 |
+|---|---|
+| `MW_RUNTIME_DIR` | 运行时目录 + 显式隔离（设置后不读共享镜像、不误连真实游戏） |
+| `MW_GAME_INSTALL_DIR` | 游戏安装目录覆盖 |
+| `MW_GAME_DATA_DIR` | 游戏数据目录覆盖 |
+| `MW_AUTO_INJECT=0` | 关闭自动注入 |
+| `MW_UI_FALLBACK=0` | 停用应急 UI 备选通道 |
+| `MW_DEEP_NATIVE=0` | 停用深层原生逃生舱 |
+| `MW_MCP_HTTP_TOKEN` | HTTP 传输鉴权 Token |
 
-## 5. 测试与提交前检查
+## 测试
 
 ```bash
 # 全量单测（.venv，自动隔离真实游戏桥）
 ./.venv/Scripts/python.exe -m pytest tests/ -q
 # 若改过工具列表或工具签名，重新生成索引并校验一致
-python tools/build_capability_index.py
 python tools/build_capability_index.py --check
 ```
+
+## 文档目录
+
+仓库 `docs/` 下按主题组织：能力索引与工具签名（`capability_index.md`）、桥协议与注入机制（`native_bridge.md`）、语义层与路由表（`skills/README.md`）、各专项实现说明与开发过程记录。内部实现细节与开发协作文档不构成使用承诺，接口以 MCP 工具签名与运行时索引为准。
