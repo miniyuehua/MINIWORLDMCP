@@ -134,7 +134,7 @@ PYTHON_APIS = [
      "interpreter": ".venv", "path": "minworld_mcp/native_bridge.py",
      "summary": "Python 侧直接调 C++ /block_write 槽 85 批量写块"},
     {"module": "minworld_mcp.native_bridge", "func": "status / ensure_injected / auto_inject",
-     "signature": "status() / ensure_injected(pid=None, trigger_state=False, wait_s=8.0) / auto_inject(...)",
+     "signature": "status() / ensure_injected(pid=None, wait_s=8.0) / auto_inject(...)",
      "interpreter": ".venv", "path": "minworld_mcp/native_bridge.py",
      "summary": "桥健康查询与自动注入（已移除 official_bridge 7800 探活兜底）"},
     {"module": "minworld_mcp.route_c_local", "func": "import_obj_local",

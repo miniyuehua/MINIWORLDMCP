@@ -925,7 +925,7 @@ def mw_native_status() -> Any:
 def mw_native_inject(pid: int | None = None) -> Any:
     """强制注入随包 mw_bridge.dll 并等待 7801 端口与 Lua 状态就绪（通常自动注入即可，无需手调）。
     Lua 状态由桥自身 IAT hooks 在游戏每帧执行 Lua 时捕获，已移除 7800 触发兜底。"""
-    return _safe_call("mw_native_inject", native_bridge.ensure_injected, pid=pid, trigger_state=False)
+    return _safe_call("mw_native_inject", native_bridge.ensure_injected, pid=pid)
 
 
 @mcp.tool(annotations=RO)

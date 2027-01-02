@@ -668,13 +668,12 @@ def test_auto_inject_calls_helper_when_alive(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(nb, "helper_status", lambda: {"running": True, "pid": 7})
     monkeypatch.setattr(nb, "ensure_injected",
-                        lambda pid=None, trigger_state=True, wait_s=8.0: (
-                            calls.append({"pid": pid, "trigger_state": trigger_state, "wait_s": wait_s}),
-                            {"ok": True, "injected_now": True, "lua_state": True, "pid": 321, "port": 7801})[1])
+                        lambda pid=None, wait_s=8.0: (
+                            calls.append({"pid": pid, "wait_s": wait_s}),
+                            {"ok": True, "ready": True, "injected_now": True, "lua_state": True, "pid": 321, "port": 7801})[1])
     a = nb.auto_inject(reason="unit")
     assert a["ok"] is True and a["already"] is False and a["injected_now"] is True and a["pid"] == 321
-    # auto path never asks for the 7800 trigger fallback
-    assert calls == [{"pid": None, "trigger_state": False, "wait_s": 7.0}]
+    assert calls == [{"pid": None, "wait_s": 7.0}]
     st = nb.auto_status()
     assert st["attempts"] == 1 and st["injected"] == 1 and st["last_ok"] is True and st["last_reason"] == "unit"
     nb.reset_auto_state()

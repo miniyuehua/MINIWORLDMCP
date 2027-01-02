@@ -290,6 +290,13 @@ def _parse_obj_with_texture(obj_path: Path, work_dir: Path) -> tuple[Path, Path,
     return out_obj, out_png, base
 
 
+# 官方 OBJ 包单位（EV-VIS-SCALE 实证）：离线解密 22 个官方 Mod .uasset，
+# 方块/角色尺寸落在 0..100 量级（如 100×100×100 立方体 = 1 个方块），即 1 方块 = 100 模型单位。
+# glTF/VRM 常以米为单位，target_height=2.0 表示 2 个方块高 → OBJ y 必须缩放到 200 单位，
+# 否则 2 单位模型只有 0.02 方块，挂载指标 submesh=1/finished=true 全绿但画面中是「透明空气」。
+UNITS_PER_BLOCK = 100.0
+
+
 def glb_to_obj_and_png(
     glb_path: Path,
     out_dir: Path,
@@ -378,7 +385,8 @@ def glb_to_obj_and_png(
     cz = (min(zs) + max(zs)) / 2.0
     base_y = min(ys)
     height = max(ys) - min(ys) or 1.0
-    scale = (float(target_height) / height) if target_height and float(target_height) > 0 else 1.0
+    scale = UNITS_PER_BLOCK * ((float(target_height) / height)
+                               if target_height and float(target_height) > 0 else 1.0)
 
     def transform_pt(p):
         px = (p[0] - (cx if ground_origin else 0.0)) * scale
@@ -483,6 +491,7 @@ def glb_to_obj_and_png(
         "triangles": len(face_lines),
         "scale_factor": round(scale, 6),
         "height_units": round(height * scale, 4),
+        "units_per_block": UNITS_PER_BLOCK,
     }
     if atlas_meta:
         stats["atlas"] = atlas_meta

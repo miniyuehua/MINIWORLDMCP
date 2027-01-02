@@ -407,9 +407,21 @@ def click_at(hwnd: int | None = None, x: float = 0, y: float = 0, normalized: bo
         if space == "screen_px":
             sx, sy = int(round(x)), int(round(y))
         else:
+            if normalized and not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                raise ValueError(
+                    f"normalized=True 时坐标必须是 0..1 归一化比例，收到 ({x}, {y})。"
+                    "传像素坐标请用 normalized=False（EV-CLICK-FAST：防止像素被当比例放大出荒谬落点）"
+                )
             geo = get_client_geometry(hwnd)
             if geo["iconic"] or geo["client_size"][0] <= 0:
                 raise RuntimeError("游戏窗口处于最小化状态，不能执行坐标点击。")
+            if geo["client_origin_screen"][0] <= -20000 or geo["client_origin_screen"][1] <= -20000:
+                # 最小化窗口的 Win32 约定位置是 (-32000,-32000)；此时几何不可信
+                raise RuntimeError(
+                    f"游戏窗口几何异常（client_origin_screen={geo['client_origin_screen']}），"
+                    "窗口可能刚被最小化。先 launcher.restore_game_window() 再点击，"
+                    "不要把该坐标误报为 UIPI 拦截（EV-CLICK-FAST）"
+                )
             if space == "window_px":
                 l, t, _w, _h = get_window_rect(hwnd)
                 sx = l + (int(x * _w) if normalized else int(round(x)))

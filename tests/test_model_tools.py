@@ -88,7 +88,9 @@ def test_glb_to_obj_png_conversion(tmp_path: Path):
     assert png_img.size == (8, 8) and png_img.mode == "RGBA"
     ys = [float(ln.split()[2]) for ln in obj_text.splitlines() if ln.startswith("v ")]
     assert abs(min(ys) - 0.0) < 1e-4  # 脚底对齐 y=0
-    assert abs(max(ys) - 2.0) < 1e-4  # 高度缩放到 2.0
+    # EV-VIS-SCALE：官方 OBJ 1 方块 = 100 单位，target_height=2.0 → 200 单位（2 方块高）
+    assert abs(max(ys) - 200.0) < 1e-3
+    assert stats["height_units"] == 200.0 and stats["units_per_block"] == 100.0
     assert stats["triangles"] == 2
 
 

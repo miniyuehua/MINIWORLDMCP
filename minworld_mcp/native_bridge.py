@@ -581,8 +581,7 @@ def auto_enabled() -> bool:
     return str(os.environ.get("MW_AUTO_INJECT", "1")).strip().lower() not in ("0", "false", "no", "off")
 
 
-def auto_inject(reason: str = "", force: bool = False, wait_s: float = 7.0,
-                trigger_state: bool = False) -> dict[str, Any]:
+def auto_inject(reason: str = "", force: bool = False, wait_s: float = 7.0) -> dict[str, Any]:
     """Ensure the bridge is online without a manual mw_native_inject call.
 
     Fast path: one /health probe. When the port is already up but lua_State was not captured yet,
@@ -624,7 +623,7 @@ def auto_inject(reason: str = "", force: bool = False, wait_s: float = 7.0,
                                attempts=int(_AUTO_STATE.get("attempts") or 0) + 1)
             return {"ok": False, "skipped": "helper_not_running", "reason": reason,
                     "hint": f"运行 {launcher_hint()}（一次 UAC）后会自动注入，无需手动调用 mw_native_inject"}
-        res = ensure_injected(trigger_state=trigger_state, wait_s=wait_s)
+        res = ensure_injected(wait_s=wait_s)
         ok = bool(res.get("ok"))
         err = ""
         if not ok:
@@ -640,7 +639,8 @@ def auto_inject(reason: str = "", force: bool = False, wait_s: float = 7.0,
             injected=int(_AUTO_STATE.get("injected") or 0) + (1 if ok and res.get("injected_now") else 0),
         )
         out: dict[str, Any] = {"ok": ok, "already": False, "injected_now": bool(res.get("injected_now")),
-                               "lua_state": bool(res.get("lua_state")), "reason": reason,
+                               "lua_state": bool(res.get("lua_state")),
+                               "ready": bool(res.get("ready")), "reason": reason,
                                "pid": res.get("pid"), "port": res.get("port")}
         if err:
             out["error"] = err
@@ -712,11 +712,13 @@ def status() -> dict[str, Any]:
     return out
 
 
-def ensure_injected(pid: int | None = None, trigger_state: bool = False, wait_s: float = 8.0) -> dict[str, Any]:
+def ensure_injected(pid: int | None = None, wait_s: float = 8.0) -> dict[str, Any]:
     """Make sure the native bridge DLL is injected and the Lua state is captured.
 
     The bridge captures lua_State* itself through IAT hooks (and retries in the background while
-    the game keeps running), so 7800 is only used as an optional last-resort trigger.
+    the game keeps running). ``ok`` means the DLL is loaded and the port answers; ``ready``
+    additionally requires ``lua_state`` — callers must treat ready=False as "game has not
+    reached a Lua-bearing state yet (e.g. still on the login screen)", NOT as an inject failure.
     """
     cur = health(timeout=1.5)
     injected_now = False
@@ -725,6 +727,7 @@ def ensure_injected(pid: int | None = None, trigger_state: bool = False, wait_s:
         if not helper.get("running"):
             return {
                 "ok": False,
+                "ready": False,
                 "error": {"code": "HELPER_NOT_RUNNING",
                           "message": f"原生注入助手未运行：请运行 {launcher_hint()}（一次 UAC 同意）",
                           "outcome": "failed", "retryable": True},
@@ -732,9 +735,9 @@ def ensure_injected(pid: int | None = None, trigger_state: bool = False, wait_s:
         try:
             inj = helper_rpc({"op": "inject", "pid": pid} if pid else {"op": "inject"}, timeout=30.0)
         except NativeBridgeError as e:
-            return {"ok": False, "error": {"code": e.code, "message": str(e), "outcome": "failed", "retryable": False}}
+            return {"ok": False, "ready": False, "error": {"code": e.code, "message": str(e), "outcome": "failed", "retryable": False}}
         if not inj.get("loaded"):
-            return {"ok": False, "error": {"code": "INJECT_FAILED", "message": f"注入失败: {json.dumps(inj, ensure_ascii=False, default=str)}", "outcome": "failed", "retryable": False}}
+            return {"ok": False, "ready": False, "error": {"code": "INJECT_FAILED", "message": f"注入失败: {json.dumps(inj, ensure_ascii=False, default=str)}", "outcome": "failed", "retryable": False}}
         injected_now = True
         deadline = time.time() + wait_s
         while time.time() < deadline:
@@ -743,13 +746,12 @@ def ensure_injected(pid: int | None = None, trigger_state: bool = False, wait_s:
             if cur.get("reachable"):
                 break
     if not cur.get("reachable"):
-        return {"ok": False, "error": {"code": "BRIDGE_NOT_REACHABLE",
+        return {"ok": False, "ready": False, "error": {"code": "BRIDGE_NOT_REACHABLE",
                                        "message": f"已注入但原生桥端口未就绪: {cur.get('error')}",
                                        "outcome": "unknown", "retryable": True}}
 
     # Wait for the bridge's own IAT hooks to capture lua_State (game calls lua every frame).
     state_captured = bool(cur.get("lua_state"))
-    triggered = False
     if not state_captured:
         deadline = time.time() + wait_s
         while time.time() < deadline and not state_captured:
@@ -758,8 +760,8 @@ def ensure_injected(pid: int | None = None, trigger_state: bool = False, wait_s:
             state_captured = bool(cur.get("lua_state"))
     return {
         "ok": True,
+        "ready": state_captured,
         "injected_now": injected_now,
-        "triggered_state_probe": triggered,
         "lua_state": state_captured,
         "pid": cur.get("pid"),
         "port": cur.get("port"),

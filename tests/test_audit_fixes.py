@@ -31,13 +31,49 @@ def test_ensure_bridge_on_pid_uses_helper_rpc_path(monkeypatch):
         @staticmethod
         def ensure_injected(pid=None):
             calls.append(("ensure_injected", pid))
-            return {"ok": False, "error": {"code": "HELPER_NOT_RUNNING", "message": "x"}}
+            return {"ok": False, "ready": False,
+                    "error": {"code": "HELPER_NOT_RUNNING", "message": "x"}}
+
+    monkeypatch.setattr(sb, "nb", _NB)
+    # EV-BOOT-FAST：HELPER_NOT_RUNNING 是确定性失败，fail-fast 抛 RuntimeError 而非空耗 deadline
+    with pytest.raises(RuntimeError, match="HELPER_NOT_RUNNING"):
+        sb.ensure_bridge_on_pid(12345, deadline=__import__("time").time() + 30.0,
+                                log=lambda m: None, inject_attempts=4)
+    assert calls and calls[0][0] == "ensure_injected" and calls[0][1] == 12345
+
+
+def test_ensure_bridge_on_pid_no_reinject_when_reachable(monkeypatch):
+    """EV-BOOT-FAST：端口已 reachable 但 lua_state 未捕获时绝不重复注入（卡点通常是未进图）。"""
+    import time as _t
+
+    class _NB:
+        @staticmethod
+        def health(timeout=1.0):
+            return {"ok": True, "pid": 999, "lua_state": False, "reachable": True}
+
+        @staticmethod
+        def ensure_injected(pid=None):  # pragma: no cover - 若被调用即失败
+            raise AssertionError("reachable 时不应再次注入")
 
     monkeypatch.setattr(sb, "nb", _NB)
     with pytest.raises(TimeoutError):
-        sb.ensure_bridge_on_pid(12345, deadline=__import__("time").time() + 0.6,
-                                log=lambda m: None, inject_attempts=1)
-    assert calls and calls[0][0] == "ensure_injected" and calls[0][1] == 12345
+        sb.ensure_bridge_on_pid(999, deadline=_t.time() + 1.2, log=lambda m: None)
+
+
+def test_infer_latest_world_id(monkeypatch, tmp_path):
+    """EV-BOOT-FAST：config 缺 world_id 时从 game_data_dir 最新 w<id> 目录推断。"""
+    import os
+    monkeypatch.setattr(sb, "get_config", lambda: {"game_data_dir": str(tmp_path)})
+    assert sb.infer_latest_world_id() is None  # 空目录
+    (tmp_path / "not_a_world").mkdir()
+    (tmp_path / "w123").mkdir()  # 缺 ugc/scene 结构，不合格
+    w_old = tmp_path / "w111"
+    (w_old / "ugc" / "scene").mkdir(parents=True)
+    w_new = tmp_path / "w222"
+    (w_new / "ugc" / "scene").mkdir(parents=True)
+    os.utime(w_old, (1000, 1000))
+    os.utime(w_new, (2000, 2000))
+    assert sb.infer_latest_world_id() == 222
 
 
 # ---------------------------------------------------------------- P1 #7

@@ -98,6 +98,10 @@ def ensure_bridge_on_pid(pid: int, deadline: float, log: Callable[[str], None],
 
     注入一律走 nb.ensure_injected（提权助手 helper_rpc 路径，EV-AUDIT-FIX-2）：
     MCP server 进程通常不提权，直接调 native_helper.inject() 会因 NOT_ADMIN 必败。
+
+    EV-BOOT-FAST（2027-01-02）：消除两类误导性长等待——
+    1. HELPER_NOT_RUNNING 是确定性失败（助手进程退出），重试 4 次不可能自愈，立即 fail-fast；
+    2. 桥端口已 reachable 时绝不重复注入（旧逻辑每 8s 重注一次、固化等 wait_s，实际卡点常是"未进图"）。
     """
     last_h: dict[str, Any] = {}
     last_inj: Any = None
@@ -110,6 +114,10 @@ def ensure_bridge_on_pid(pid: int, deadline: float, log: Callable[[str], None],
             if h.get("lua_state"):
                 return h
         now = time.time()
+        if h.get("reachable"):
+            # 端口已在线：lua_state 由桥自身 IAT hook 后台捕获，重复注入无意义
+            time.sleep(0.5)
+            continue
         if attempts < inject_attempts and now >= next_inject_at:
             attempts += 1
             next_inject_at = now + 8.0
@@ -117,9 +125,15 @@ def ensure_bridge_on_pid(pid: int, deadline: float, log: Callable[[str], None],
                 last_inj = nb.ensure_injected(pid=pid)
                 if not last_inj.get("ok"):
                     err = last_inj.get("error") or {}
-                    log(f"inject #{attempts} -> {err.get('code', 'UNKNOWN')}: {str(err.get('message'))[:120]}")
+                    code = str(err.get("code", "UNKNOWN"))
+                    log(f"inject #{attempts} -> {code}: {str(err.get('message'))[:120]}")
+                    if code == "HELPER_NOT_RUNNING":
+                        # 确定性失败：fail-fast，不再空耗 deadline（EV-BOOT-FAST）
+                        raise RuntimeError(f"HELPER_NOT_RUNNING: {err.get('message')}（桥注入需要提权助手，无法在 MCP 侧自愈）")
                 else:
-                    log(f"inject #{attempts} -> ok (pid={last_inj.get('pid')})")
+                    log(f"inject #{attempts} -> ok (pid={last_inj.get('pid')}, ready={last_inj.get('ready')})")
+            except RuntimeError:
+                raise
             except Exception as e:  # noqa: BLE001
                 log(f"inject #{attempts} error: {e}")
         time.sleep(0.5)
@@ -207,6 +221,28 @@ def _parse_hwnd(v: Any) -> int:
         return 0
 
 
+def infer_latest_world_id() -> int | None:
+    """从 game_data_dir 里 mtime 最新的 w<id> 目录推断当前活跃地图（EV-BOOT-FAST）。
+
+    崩溃/重启后 config 常缺 world_id，但上一会话的地图目录就在磁盘上；
+    取 mtime 最新且包含 ugc/scene 结构的 w<id> 目录，避免卡在参数门被迫回落 UI。
+    """
+    root = Path(str(get_config().get("game_data_dir")))
+    if not root.is_dir():
+        return None
+    best: tuple[float, int] | None = None
+    for d in root.iterdir():
+        name = d.name
+        if not (d.is_dir() and name.startswith("w") and name[1:].isdigit()):
+            continue
+        if not (d / "ugc" / "scene").is_dir():
+            continue
+        mtime = d.stat().st_mtime
+        if best is None or mtime > best[0]:
+            best = (mtime, int(name[1:]))
+    return best[1] if best else None
+
+
 def ensure_logged_in_map(
     world_id: int | None = None,
     *,
@@ -219,14 +255,23 @@ def ensure_logged_in_map(
 ) -> dict[str, Any]:
     """一键完成游戏拉起、桥注入、API 登录、API 进图。返回含各阶段耗时与状态的结构化字典。
 
-    world_id 缺省时从 config 的 world_id 读取；两处都没有则 loudly 拒绝
-    （EV-AUDIT-FIX: 不再硬编码作者个人地图 ID）。
+    world_id 缺省时依次回退：config 的 world_id → game_data_dir 最新 w<id> 目录（EV-BOOT-FAST）；
+    两处都没有才 loudly 拒绝（EV-AUDIT-FIX: 不再硬编码作者个人地图 ID）。
     """
+    inferred_from = "explicit"
     if world_id is None:
         cfg_wid = get_config().get("world_id")
-        if not cfg_wid:
-            raise ValueError("world_id 未指定：请传参或在 config 中设置 world_id（此前硬编码的默认地图已移除）")
-        world_id = int(cfg_wid)
+        if cfg_wid:
+            world_id = int(cfg_wid)
+            inferred_from = "config"
+        else:
+            world_id = infer_latest_world_id()
+            inferred_from = "game_data_dir"
+            if world_id is None:
+                raise ValueError(
+                    "world_id 未指定且无法推断：请传参、在 config 设置 world_id，"
+                    "或确保 game_data_dir 下存在历史 w<id> 地图目录（此前硬编码的默认地图已移除）"
+                )
     t0 = time.time()
     phases: list[dict[str, Any]] = []
 
@@ -343,7 +388,8 @@ def ensure_logged_in_map(
     cv = (chk.get("results") or [{}])[0] or {}
     if cv.get("e") and cv.get("m"):
         record("enter_map", True, "already_in_map", int((time.time() - ts) * 1000))
-        return {"ok": True, "pid": pid, "world_id": world_id, "already_in_map": True, "total_ms": int((time.time() - t0) * 1000), "phases": phases}
+        return {"ok": True, "pid": pid, "world_id": world_id, "world_id_source": inferred_from,
+                "already_in_map": True, "total_ms": int((time.time() - t0) * 1000), "phases": phases}
 
     log(f"requestEnterWorld({int(world_id)}) via API...")
     nb.lua(f"WorldArchiveMgr:requestEnterWorld({int(world_id)}); return true", timeout_ms=1500, http_timeout=4.0)
@@ -354,7 +400,8 @@ def ensure_logged_in_map(
         if isinstance(v, dict) and v.get("edit") and v.get("map"):
             record("enter_map", True, v, int((time.time() - ts) * 1000))
             log(f"IN MAP EDIT MODE! total={time.time()-t0:.1f}s")
-            return {"ok": True, "pid": pid, "world_id": world_id, "total_ms": int((time.time() - t0) * 1000), "phases": phases}
+            return {"ok": True, "pid": pid, "world_id": world_id, "world_id_source": inferred_from,
+                    "total_ms": int((time.time() - t0) * 1000), "phases": phases}
         time.sleep(1.2)
     record("enter_map", False, "map edit mode not reached", int((time.time() - ts) * 1000))
     return {"ok": False, "error": "MAP_ENTER_TIMEOUT", "pid": pid, "phases": phases}

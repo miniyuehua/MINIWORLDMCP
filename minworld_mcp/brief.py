@@ -77,6 +77,43 @@ def _game() -> dict[str, Any]:
     }
 
 
+_MAP_PROBE_LUA = (
+    "return (function() local e=(IsUGCEditMode and IsUGCEditMode()) or false; "
+    "local m=false; local w='0'; "
+    "pcall(function() m=(UGCGetInst('UGCMapResourceMgr'):GetCurMap()~=nil) end); "
+    "pcall(function() w=tostring(Service.World:GetWorldId(nil)) end); "
+    "return JSON:encode({edit=e, map=m, world_id=w}) end)()"
+)
+
+
+def _map_state() -> dict[str, Any]:
+    """地图业务上下文就绪态（EV-BRIEF-MAP，2027-01-02 假就绪事故修复）。
+
+    事故：桥 lua_state=true 只说明捕获到某个 lua_State（登录 UI 也有），
+    旧证据包全绿但 Service.World:GetWorldId 返回 0，业务 API 全部空转，
+    诱导调用方误判"API 线路失效"并回落 UI。本节显式区分三层：桥在线 / Lua 可执行 / 地图上下文就绪。
+    """
+    from . import native_bridge
+    h = native_bridge.health(timeout=1.0)
+    if not h.get("reachable"):
+        return {"bridge_online": False, "in_map": None,
+                "note": "桥不在线，无法探测地图态（先 ensure_bridge_on_pid）"}
+    try:
+        r = native_bridge.lua(_MAP_PROBE_LUA, timeout_ms=900, http_timeout=2.5)
+        val = (r.get("results") or [None])[0] if r.get("ok") else None
+        if isinstance(val, str):
+            val = json.loads(val)
+        if isinstance(val, dict):
+            in_map = bool(val.get("edit")) and bool(val.get("map"))
+            return {"bridge_online": True, "in_map": in_map,
+                    "world_id": str(val.get("world_id") or "0"),
+                    "edit_mode": bool(val.get("edit")), "cur_map": bool(val.get("map")),
+                    "warn": None if in_map else "Lua 可执行但不在地图内：世界/对象/模型 API 拿到的是空上下文，先 session_bootstrap.ensure_logged_in_map 进图"}
+        return {"bridge_online": True, "in_map": None, "note": f"probe failed: {str(r.get('error'))[:120]}"}
+    except Exception as e:  # noqa: BLE001
+        return {"bridge_online": True, "in_map": None, "note": f"probe error: {e}"}
+
+
 def _route_c(max_open: int = 8) -> dict[str, Any]:
     from . import progress_ledger
     d = progress_ledger.load()
@@ -221,6 +258,7 @@ def build_brief() -> dict[str, Any]:
         "ok": True,
         "bridge": _section(_bridge),
         "game": _section(_game),
+        "map_state": _section(_map_state),
         "route_c": _section(_route_c),
         "assets": _section(_assets),
         "audit": _section(_audit_tail),

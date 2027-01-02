@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 19:02:38 — EV-VIS-SCALE + EV-COORD-PLACE
+
+「透明空气」根因=官方 OBJ 单位尺度：1 方块=100 模型单位（EV-VIS-SCALE 实证：离线解密 22 个官方 Mod OBJ .uasset，坐标范围 0..100 量级；A/B 立方体 2 单位不可见→100 单位可见，排除 alpha/绕序/file_type/登记问题，Status=91+isLocal 为正常态）。model_tools.py 增加 UNITS_PER_BLOCK=100.0，target_height=2.0 现输出 height_units=200。EV-COORD-PLACE：坐标放置链路打通——GameObjectService:CreatePrefabInstObject(prefab, world_id, x_gameplay, y, z, true) 单次 Lua 事务内 smc:SetIsEnable(true)+smc:SetModel(UGCObj_...) 即得世界坐标实例（返回 objid，actor pos=游戏坐标×100）；实测 gameplay(-6,7,-2) 挂载新尺度 Shino：sub=1/fin=true，第三人称截图可见（shot_1798887566874.png），销毁差分（shot_1798887721112.png）确证视觉归属；注意 SetIsEnable(false) 不隐藏该类实例，隐藏/删除须 Destroy。EV-BOOT-FAST：消除两类误导性长等待——ensure_bridge_on_pid 遇 HELPER_NOT_RUNNING 立即 fail-fast（原 94s 空转）；端口 reachable 时不再重复注入（原 63.5s 8s×4 重注）；ensure_injected 增 ready(lua_state) 区分注入成功与业务就绪，删除死参数 trigger_state/假字段 triggered_state_probe（7800 兜底从未实现）；ensure_logged_in_map world_id 缺省时从 game_data_dir 最新 w<id> 目录自动推断；brief 新增 map_state 段（in_map/world_id，防 lua_state=true 假就绪误导）；click_at normalized 坐标范围校验 + 最小化几何(-32000)与 UIPI 拦截分开报错。纯 API 登录+进图全程 11.5s（world_id 推断=31024076992189，Btn_into_loginClick + requestEnterWorld，零 UI 点击）。全套 pytest 286 passed, 1 skipped。
+- 新增/更新证据 ID：
+
+
 ### 2027-01-02 18:04:35 — EV-PROPOSE-TEMPLATE + EV-ANIME-IMPORT：propose 默认模板优先；开源二次元角色 CC0 模型端到端导入挂载成功
 
 ① 用户拍板暂时 template_skeleton 优先：plan_student.propose 默认后端改为 template（MW_PROPOSE_BACKEND=template/auto，零权重不加载 npz，via=template_skeleton；失败回退学生；student 可强制原 cache_skeleton/distilled_student 路径）；提案登记与反馈闭环保留；info() 增 propose_backend。相关测试显式设 student 后端保留学生路径覆盖；nl_bench10 复跑 10/10（mean_propose 12.3ms）。② 为了让开源二次元 GLB/VRM 角色可导入，修了两处通用缺陷：model_tools.glb_to_obj_and_png 顶点紧凑化（VRoid 角色 707k→22.8k 顶点，obj 54MB→3.3MB）与多材质单贴图图集 UV 重映射（17 材质贴图拼 1020×816 图集，支持平铺/边界 1.0）；route_c_local.import_obj_local 中文名称 Lua 注入改 ensure_ascii=False（旧转 \uXXXX 导致 Lua invalid escape sequence 报错）。③ 真机端到端：OpenGameArt 'VRoid Studio CC0 models' 的 Sendagaya Shino（CC0，VRM 0.x 14.8MB）→ .glb → mw_model_import(name='二次元少女 Shino', target_height=2.0) 5.4s 成功：logic_id s_7726148066789994173_9317，model_str UGCObj_s_7726148066789994173_9317，uasset=[body.obj,body.png,desc.json] zip_type=2，offline_verified=true，uploaded=false，ui_clicks_used=0，mount.verified=true，final_stat={custom:true,finished:true,matcount:1,submesh:1}；asset_registry count=2 新条目 confidence=verified_geometry。④ 测试：全套 284 passed 1 skipped；capability_index --check True。

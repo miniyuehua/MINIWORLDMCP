@@ -96,7 +96,7 @@ IAT hook 捕获 `lua_State*`，在 `127.0.0.1:7801` 上提供结构化 Lua 执�
 
 ## 后续（协议 v2）：进一步降低对 7800 的依赖
 
-- **状态捕获去 7800 化**：注入后由 `watch_thread` 后台重试 IAT hook（幂等），不再需要 7800 触发一次脚本执行；`ensure_injected` 仅在等待超时后才把 7800 作为可选兜底（`triggered_state_probe` 字段标注）。
+- **状态捕获去 7800 化**：注入后由 `watch_thread` 后台重试 IAT hook（幂等），不再需要 7800 触发一次脚本执行；EV-CLEAN-2027-01-02：7800 兜底触发与 `triggered_state_probe` 假字段已彻底移除；`ensure_injected` 返回 `ready`（=lua_state 已捕获）区分注入成功与业务就绪。
 - **接口发现去 7800 化**：`GET /api` / `mw_native_api` 反射枚举游戏 Lua 全局与 `World/Player/Actor/Block` 等表成员。
 - **玩法动作去 7800 化**：`native_stdlib.lua` 15 个 op 部署在隔离会话 `__mw`，`mw_ping / mw_player_* / mw_block_place_blocks / mw_job_status / mw_spawn_prefab / mw_model_* / mw_item_* / mw_notify / mw_probe_*` 在线时全部走原生通道。
 - **可观测性**：`GET /logs` 游标分页日志环（2048 条）+ `POST /log` 智能体标记；MCP 侧 `mw_mcp_audit_log` 查询 `audit.jsonl`。

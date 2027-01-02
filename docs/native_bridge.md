@@ -228,7 +228,7 @@ MCP 工具（均不再回退文件桥：UGC3.0 沙盒无文件 IO、实测离线
 - **原生桥端口**：只绑回环、必须 Token；先鉴权再读请求体（401 不读取 body），`Content-Length` > 4 MiB 直接 413，并发连接上限 64（超出 503），每连接收/发超时 15s；DLL 不做文件/网络外连，不读写磁盘（除配置/日志路径外）。
 - **线程安全**：Lua 只在游戏 UI 线程执行（`WndProc` 子类 + 任务队列 + `WM_APP`）；任务泵用 `compare_exchange` 防重入/并发竞态，`g_hwnd` 为原子变量；若找不到主窗口则返回 `stage:"nowindow"`，绝不从工作线程直接调用 Lua（LuaJIT 状态非线程安全）。
 - **UAC 流程**：用户双击 `tools/start_native_bridge_admin.bat`（按 `%~dp0` 定位，可随仓库放到任意路径/盘符）→ 同意 UAC；之后本会话内无需再操作。pip 安装场景由 `launchers.ensure_launcher_bat("native_helper")` 生成到 `<runtime>/tools/start_native_bridge_admin.bat`（与仓库内文件名一致）。
-- **自动注入**：提权助手在线期间，MCP 会自行完成注入——启动时后台监视（默认每 8s，`MW_AUTO_INJECT=0` 关闭、`MW_AUTO_INJECT_INTERVAL` 调整）发现桥不可达立即 `inject`；`mw_lua_run` / `mw_native_lua|session|batch|api` / 各玩法工具执行前也会尝试一次；游戏重启后自动重新注入。失败节流（注入失败 20s 冷却、助手离线 45s 退避），不会拖慢热路径；`mw_native_status().auto` 暴露 {enabled, watcher, last_ok, last_reason, last_error, attempts, injected}。自动路径绝不使用 7800 兜底（`trigger_state=False`）。唯一必须由人完成的是同意 UAC 启动助手（OS 权限限制）。
+- **自动注入**：提权助手在线期间，MCP 会自行完成注入——启动时后台监视（默认每 8s，`MW_AUTO_INJECT=0` 关闭、`MW_AUTO_INJECT_INTERVAL` 调整）发现桥不可达立即 `inject`；`mw_lua_run` / `mw_native_lua|session|batch|api` / 各玩法工具执行前也会尝试一次；游戏重启后自动重新注入。失败节流（注入失败 20s 冷却、助手离线 45s 退避），不会拖慢热路径；`mw_native_status().auto` 暴露 {enabled, watcher, last_ok, last_reason, last_error, attempts, injected}。自动路径绝不使用 7800 兜底（EV-CLEAN-2027-01-02：死参数 `trigger_state`/假字段 `triggered_state_probe` 已从 ensure_injected/auto_inject 移除，改以 `ready`=lua_state 已捕获 显式区分注入成功与业务就绪）。唯一必须由人完成的是同意 UAC 启动助手（OS 权限限制）。
 
 ---
 
