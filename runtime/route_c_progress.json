@@ -3,7 +3,7 @@
   "project": "MINIWORLDMCP Route C (offline model import -> local .uasset -> local registration -> local mesh load, zero UI / zero cloud upload)",
   "rea_reference": "https://github.com/morluto/rea (evidence_format:2 concepts, residual unknowns, reconstruction obligation ledgers, guided workflow check-first)",
   "created_at": "2027-01-01 19:16:06",
-  "updated_at": "2027-01-02 21:03:35",
+  "updated_at": "2027-01-02 21:12:04",
   "current_focus": "Architecture converged to 37 pure-API MCP tools + 2 gated emergency FGUI fallback tools (39 total) (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
   "subject_identities": {
     "libSandboxGame.dll": {
@@ -828,6 +828,13 @@
       "detail": "requestCreateWorldNotEnter 五参创建 + requestEnterWorld 单参进图 + 场景树 6 工具全链输出",
       "path": "docs/function_links_registry.md §6.26",
       "recorded_at": "2027-01-02 21:03:35"
+    },
+    {
+      "evidence_id": "EV-T1-CANVAS-1",
+      "kind": "stress_test",
+      "detail": "5/5 insert verified + delayed destroy clean + chunk scan clean",
+      "path": "runtime/screenshots/shot_1798895386600.png",
+      "recorded_at": "2027-01-02 21:12:04"
     }
   ],
   "obligations": [
@@ -1210,7 +1217,8 @@
     "requestCreateWorldNotEnter": "(self, num1_worldtype, str_name, num3, num4, num5) -> new_worldid",
     "requestEnterWorld": "(self, worldid[, bool]) -> bool 进图",
     "ugc_mcp_direct_call": "ToolRegistry:GetInst().tools[name].run(args) 118 tools, ping/init_session/list_prefabs/create_prefab/list_nodes/add_node/set_transform/remove_node",
-    "scene_tree_libdir": "data/w1528213181/scenetree/prefab"
+    "scene_tree_libdir": "data/w1528213181/scenetree/prefab",
+    "worldtype_semantics": "t0=survival(no custom model mount, sub=3 fallback); t1=creative(mount ok sub=1); via requestCreateWorldNotEnter arg2"
   },
   "reusable_assets_and_mappings_index": [
     {
@@ -1549,6 +1557,11 @@
       "time": "2027-01-02 21:03:35",
       "title": "EV-MAP-CREATE/EV-UGC3-TOOLS: 地图创建与进入 API 标定 + 官方 UGC3 编辑器 MCP 工具面直调全链 6/6",
       "summary": "大厅态 pcall 错误试探标定 WorldArchiveMgr:requestCreateWorldNotEnter(self, num1, str_name, num3, num4, num5)，实测 (0,\"probe\",0,0,0) 创建 31028371959485 成功（列表 27→28，worldtype=0）；requestEnterWorld(self, worldid[, bool]) 单参进图成功（FPS 230.5 生存开局，进图后自动生成 ugc/scene 结构=UGC3 目录层）；官方编辑器 MCP 工具面 118 工具直调通道打通：ToolRegistry:GetInst().tools[name].run(args) 绕过 7800 HTTP；ping→init_session(owid=1528213181)→create_prefab(s_7726193473184247485_9274)→list_nodes→add_node→set_transform→remove_node(confirm 门) 全链 6/6；场景树=prefab 数据层（data/w<uin>/scenetree/prefab），remove_node 落盘可靠 = §6.24 GO:Destroy 幽灵的根源解法；架构区分：prefab 数据层 vs 运行时 GO 实例层，模型挂载应迁移至 prefab 层 + place_blueprint（106 官方蓝图）。"
+    },
+    {
+      "time": "2027-01-02 21:12:04",
+      "title": "EV-T1-CANVAS: t1 图插模压测 5/5 全绿 + 幽灵问题澄清（延迟销毁，存档无污染）",
+      "summary": "t1 创造图 canvas1(31032666926781) 5 轮插入-验证-销毁压测 5/5 verified（首冷 1079ms 含模型解析，热路径 36-43ms 单事务零重试）；GO:Destroy 后瞬时 GetGameObject 仍命中=异步释放，2s 后 5/5 全部清除（运行时层无残留）；canvas1 存档 chunk 扫描无 s_77 引用、m0/m1 空=本会话未触发存档写入；对照 t0 生存图 probe 同资源同姿势 sub=3 回退=worldtype 决定插模支持；CC0 AvatarSample_F（VRM→GLB→OBJ 19086 顶点/27002 三角形/16 图图集）route C 导入 3.6s，uasset 绝对路径预热 zipType=2，跨图挂载成功。"
     }
   ],
   "safety_red_lines": [

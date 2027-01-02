@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 21:12:04 — EV-T1-CANVAS: t1 图插模压测 5/5 全绿 + 幽灵问题澄清（延迟销毁，存档无污染）
+
+t1 创造图 canvas1(31032666926781) 5 轮插入-验证-销毁压测 5/5 verified（首冷 1079ms 含模型解析，热路径 36-43ms 单事务零重试）；GO:Destroy 后瞬时 GetGameObject 仍命中=异步释放，2s 后 5/5 全部清除（运行时层无残留）；canvas1 存档 chunk 扫描无 s_77 引用、m0/m1 空=本会话未触发存档写入；对照 t0 生存图 probe 同资源同姿势 sub=3 回退=worldtype 决定插模支持；CC0 AvatarSample_F（VRM→GLB→OBJ 19086 顶点/27002 三角形/16 图图集）route C 导入 3.6s，uasset 绝对路径预热 zipType=2，跨图挂载成功。
+- 新增/更新证据 ID：`EV-T1-CANVAS-1`
+
+
 ### 2027-01-02 21:03:35 — EV-MAP-CREATE/EV-UGC3-TOOLS: 地图创建与进入 API 标定 + 官方 UGC3 编辑器 MCP 工具面直调全链 6/6
 
 大厅态 pcall 错误试探标定 WorldArchiveMgr:requestCreateWorldNotEnter(self, num1, str_name, num3, num4, num5)，实测 (0,"probe",0,0,0) 创建 31028371959485 成功（列表 27→28，worldtype=0）；requestEnterWorld(self, worldid[, bool]) 单参进图成功（FPS 230.5 生存开局，进图后自动生成 ugc/scene 结构=UGC3 目录层）；官方编辑器 MCP 工具面 118 工具直调通道打通：ToolRegistry:GetInst().tools[name].run(args) 绕过 7800 HTTP；ping→init_session(owid=1528213181)→create_prefab(s_7726193473184247485_9274)→list_nodes→add_node→set_transform→remove_node(confirm 门) 全链 6/6；场景树=prefab 数据层（data/w<uin>/scenetree/prefab），remove_node 落盘可靠 = §6.24 GO:Destroy 幽灵的根源解法；架构区分：prefab 数据层 vs 运行时 GO 实例层，模型挂载应迁移至 prefab 层 + place_blueprint（106 官方蓝图）。
