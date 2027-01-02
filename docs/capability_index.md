@@ -192,6 +192,8 @@
 | `lua_api.GameObjectService.destroy_delay` | lua_api | verified | model_insert | GO:Destroy is async: GetGameObject may still hit right after destroy; objects verified gon | — |
 | `secrets.zipcrypto_password` | secrets | verified | route_c_decrypt | ZipCrypto password for .assetpacket offline decryption. Payload lives in shards/secrets_sh | — |
 | `lua_api.session_bootstrap.recover` | lua_api | verified | bridge_recover、game_launch、session_recover | Does NOT create worlds; in-map switching unverified (needs QuitWorld). | `tools/recipes/bridge_recover.py` |
+| `native.slot85.block_write` | native_slots | verified | block_write、block_build、place_batch | Mutates world blocks - confirm required. native=True slot-85 path is a recorded capability | `tools/recipes/block_write_batch.py` |
+| `tools.version_rebase` | re_anchors | verified | version_rebase、drift_diagnose、post_update_check | Diagnose only by default; --apply is a separate AI-reviewed step; manual verdict requires  | `tools/recipes/version_rebase_trigger.py` |
 
 ---
 

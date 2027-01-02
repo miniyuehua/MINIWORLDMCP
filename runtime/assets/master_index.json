@@ -225,6 +225,43 @@
    ],
    "superseded_by": null,
    "probe_hint": null
+  },
+  "native.slot85.block_write": {
+   "domain": "native_slots",
+   "status": "verified",
+   "intent_tags": [
+    "block_write",
+    "block_build",
+    "place_batch"
+   ],
+   "summary": "Primary verified path: stdlib block service (place_batch, read-back verify). C++ slot-85 direct write exists but obj-pointer semantics UNCALIBRATED (RTTI not_instance on name string) - router refuses params.native=True.",
+   "signature": "dispatch('place_batch', {blocks:[{x,y,z,blockid?,face?,color?}], mode, verify}) via native_ops",
+   "boundary": "Mutates world blocks - confirm required. native=True slot-85 path is a recorded capability_gap until obj-pointer calibration.",
+   "recipe_path": "tools/recipes/block_write_batch.py",
+   "evidence_ids": [
+    "registry §3",
+    "EV-ROUTE-ENGINE-3 (83ms verified=1)"
+   ],
+   "superseded_by": null,
+   "probe_hint": "slot_policy.load_kb contains 85"
+  },
+  "tools.version_rebase": {
+   "domain": "re_anchors",
+   "status": "verified",
+   "intent_tags": [
+    "version_rebase",
+    "drift_diagnose",
+    "post_update_check"
+   ],
+   "summary": "Post-update anchor recalculation (system python + capstone). verdict: no_module_change / auto_rebase_ready / manual_attention.",
+   "signature": "version_rebase.py rebase [--apply] [--update-manifest] -> runtime/version_rebase_report.json",
+   "boundary": "Diagnose only by default; --apply is a separate AI-reviewed step; manual verdict requires playbook string-xref.",
+   "recipe_path": "tools/recipes/version_rebase_trigger.py",
+   "evidence_ids": [
+    "docs/version_rebase_playbook.md"
+   ],
+   "superseded_by": null,
+   "probe_hint": "capstone importable"
   }
  }
 }
