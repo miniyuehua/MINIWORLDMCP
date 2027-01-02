@@ -460,3 +460,12 @@
 | **⚠️ 遗留：GO:Destroy 不清除渲染幽灵模型** | `GO:Destroy(id)` 后 `GameObjectMgr:GetGameObject(id)` 为 nil，但渲染出的 Shino 模型仍在场景中并跨进程重启累积（3 轮后画面 4 个 Shino，截图 api_login_loop_r3.png）——即用户所称「幽灵模型」。候选清理接口 `ClientActor.RemoveActorBody` / `ActorComponentBase.delete`（debug.getregistry 只读列出），**未确认签名前严禁盲调**，留待下一阶段标定 | ⚠️ | api_login_loop_r1..r3.png；debug.getregistry 只读枚举 |
 | **首注入偶发 INJECT_FAILED** | 冷启动首轮 `inject #1 -> INJECT_FAILED`（助手与游戏初始化竞态），8s 后第二次注入成功（ready=True）；fail-fast 仅对 HELPER_NOT_RUNNING 生效，此类 retryable 自动重试成功，非阻塞 | ✅ | 3 轮 bootstrap 日志 |
 | 全套回归 | **286 passed, 1 skipped**；capability_index --check True | ✅ | pytest；build_capability_index.py |
+
+### 6.25 2027-01-02 手动进图崩溃根因定位与实验地图隔离（EV-CRASH-DIAG）
+
+| 联系 | 参数/语义 | 状态 | 证据 |
+|---|---|---|---|
+| **手动进图崩溃根因 = 实验地图幽灵 chunk（非程序损坏）** | Launch.log：手动拉起进图 `0xC0000005`（ACCESS_VIOLATION）×多次 + `0xC000042C` / `0xE24C4A02`；实验地图 `w31024076992189` 的 chunk `a-1_-1.a` 内嵌 `s_7726156605184978621_9323` 引用——坐标插模验证对象被写入地图存档，`GO:Destroy` 只删逻辑对象不落盘删除（渲染幽灵，§6.24 ⚠️），3 轮验证累积 4 个幽灵 actor，进图重建触发访问违例 | ✅ 实锤 | `D:/花生搬家/miniworldLauncher/Launch.log`（行 419983/420594/424083/425594/426371）；chunk 扫描（a-1_-1.a 命中 s_77 引用） |
+| **实验地图隔离处置（可逆）** | 完整备份 `runtime/backup/w31024076992189_20270102_202623`（141 文件 / 13,955,563 B 逐字节核对一致）→ 原目录改名 `w31024076992189_quarantine_20270102_202623`（同盘 rename，未删除）；恢复 = 改回原名 | ✅ | 备份核对输出 |
+| **隔离后进图正常（根因坐实）** | API 登录 → `requestEnterWorld(46408649846461)`（干净历史地图）→ 进入成功 FPS 224 无崩溃；大厅地图列表 28→27 张（隔离图消失）；该图为工具/玩法态非 UGC 编辑态，`IsUGCEditMode()=false` 属预期，`enter_map` 判据未满足不影响崩溃结论 | ✅ | shot_1798892905729.png；bootstrap phases |
+| **重装游戏指引** | 重装只换 `D:/花生搬家/miniworldLauncher/` 程序文件，**不清 AppData 地图数据**，幽灵 chunk 仍在→崩溃复现；版本通用性演练走 `tools/version_rebase.py rebase`（11 锚点：signature_drifted/ambiguous 一律手工 xref 重锚，见 docs/version_rebase_playbook.md），游戏自动更新（patch 177681→新版）后先跑 rebase 再回归 | ✅ | 规则 6；runtime/version_manifest.json |

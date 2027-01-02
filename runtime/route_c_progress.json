@@ -3,7 +3,7 @@
   "project": "MINIWORLDMCP Route C (offline model import -> local .uasset -> local registration -> local mesh load, zero UI / zero cloud upload)",
   "rea_reference": "https://github.com/morluto/rea (evidence_format:2 concepts, residual unknowns, reconstruction obligation ledgers, guided workflow check-first)",
   "created_at": "2027-01-01 19:16:06",
-  "updated_at": "2027-01-02 19:34:48",
+  "updated_at": "2027-01-02 20:28:49",
   "current_focus": "Architecture converged to 37 pure-API MCP tools + 2 gated emergency FGUI fallback tools (39 total) (Route C OBJ verified end-to-end via mw_model_import). High-value undocumented assets catalogued in docs/high_value_knowledge.md; tool index docs/capability_index.md; version rebase via tools/version_rebase.py (see docs/version_rebase_playbook.md). Optional non-blocking follow-ups: OMOD/body.omod channel, FBX direct support, unobstructed third-person screenshot.",
   "subject_identities": {
     "libSandboxGame.dll": {
@@ -806,6 +806,21 @@
       "path": "tools/verify_api_login_model_loop.py",
       "claim": "可复用重复登录+插模验证器",
       "recorded_at": "2027-01-02 19:34:48"
+    },
+    {
+      "path": "runtime/backup/w31024076992189_20270102_202623",
+      "claim": "实验地图完整备份（可恢复）",
+      "recorded_at": "2027-01-02 20:28:49"
+    },
+    {
+      "path": "D:/花生搬家/miniworldLauncher/Launch.log",
+      "claim": "手动进图崩溃 0xC0000005 ×多次",
+      "recorded_at": "2027-01-02 20:28:49"
+    },
+    {
+      "path": "runtime/screenshots/shot_1798892905729.png",
+      "claim": "隔离后进干净地图 46408649846461 正常无崩溃",
+      "recorded_at": "2027-01-02 20:28:49"
     }
   ],
   "obligations": [
@@ -1181,7 +1196,10 @@
     "coordinate_model_mount": "obj:GetComponent(\"Model\") -> cmp:SetCustomModel(true) -> cmp:SetModel(UGCObj_...)；勿用裸 smc:SetModel",
     "objid_reuse_after_restart": "重启重置 objid 分配器；GO:Destroy 留渲染幽灵，同 id 复用致 sub=3；每轮哨兵对象推进 id 规避",
     "login_retry_gate": "session_bootstrap 8s（最多 2 次点击），冷启动进图 ~31.7s",
-    "ghost_model_residual": "GO:Destroy(id) 后 GetGameObject=nil 但渲染 Shino 仍累积；待标定 actor 级销毁接口"
+    "ghost_model_residual": "GO:Destroy(id) 后 GetGameObject=nil 但渲染 Shino 仍累积；待标定 actor 级销毁接口",
+    "crash_root_cause": "幽灵 actor 写入 chunk 存档（a-1_-1.a 含 s_77 引用），进图重建触发 0xC0000005；GO:Destroy 不落盘删除",
+    "quarantine_procedure": "备份到 runtime/backup/<world>_<stamp> -> 原目录改名 _quarantine_<stamp>（可逆）；恢复=改回原名",
+    "reinstall_guidance": "重装不清 AppData 地图数据；版本通用性走 version_rebase.py 重算 11 锚点"
   },
   "reusable_assets_and_mappings_index": [
     {
@@ -1510,6 +1528,11 @@
       "time": "2027-01-02 19:34:48",
       "title": "EV-API-LOGIN-LOOP",
       "summary": "重复登录进图+快速坐标插模稳定性验证 3/3 全绿：boot_ms [32477,31762,31980] mean 32073；insert_wall_ms [13.54,19.35,23.79] mean 18.9（Lua 侧 ~2ms）；每轮 sub=1/fin=true/贴图正常。新发现并修复：①冷启动登录重试门槛 30s→8s（54.2s→31.7s）；②brief.map_state 进图瞬间超时改 2 次重试；③坐标对象挂载必须走 Model 包装层 cmp:SetCustomModel(true)+cmp:SetModel，裸 smc:SetModel 冷缓存回退 sub=3；④进程重启重置 objid 分配器 + GO:Destroy 渲染幽灵 → 同 id 复用导致 sub=3 持续失败，每轮哨兵推进 id 后 3/3 全绿。⚠️ 遗留：GO:Destroy 只删逻辑 GameObject，渲染 Shino 仍累积（真正幽灵模型），候选 ClientActor.RemoveActorBody 未标定严禁盲调。"
+    },
+    {
+      "time": "2027-01-02 20:28:49",
+      "title": "EV-CRASH-DIAG",
+      "summary": "用户手动拉起进图崩溃（Launch.log 0xC0000005 ACCESS_VIOLATION ×多次 + 0xC000042C / 0xE24C4A02）根因定位：实验地图 w31024076992189 的 chunk 存档 a-1_-1.a 内嵌 s_7726156605184978621_9323 引用——坐标插模验证对象被写入地图存档，GO:Destroy 只删逻辑对象不落盘删除（渲染幽灵，§6.24 遗留），3 轮验证累积 4 个幽灵 actor；进图重建这些幽灵触发访问违例。处置：完整备份（141 文件/13.96MB 逐字节核对一致）到 runtime/backup/w31024076992189_20270102_202623 后，原目录改名隔离为 w31024076992189_quarantine_20270102_202623（可逆，未删除任何文件）。验证：隔离后 API 登录进干净地图 46408649846461 成功（FPS 224，无崩溃，大厅地图列表 28→27 张）。结论：崩溃源在地图数据而非游戏程序文件——重装游戏不会清理 AppData 地图数据，治不了本因；版本通用性演练应走 tools/version_rebase.py（11 锚点）而非重装。"
     }
   ],
   "safety_red_lines": [

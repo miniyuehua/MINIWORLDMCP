@@ -222,6 +222,12 @@ local modelStr = "UGCObj_" .. task.logicId -- 实测 crate 模型串 -> submesh=
 
 <!-- APPEND_PROGRESS_LOG_BELOW -->
 
+### 2027-01-02 20:28:49 — EV-CRASH-DIAG
+
+用户手动拉起进图崩溃（Launch.log 0xC0000005 ACCESS_VIOLATION ×多次 + 0xC000042C / 0xE24C4A02）根因定位：实验地图 w31024076992189 的 chunk 存档 a-1_-1.a 内嵌 s_7726156605184978621_9323 引用——坐标插模验证对象被写入地图存档，GO:Destroy 只删逻辑对象不落盘删除（渲染幽灵，§6.24 遗留），3 轮验证累积 4 个幽灵 actor；进图重建这些幽灵触发访问违例。处置：完整备份（141 文件/13.96MB 逐字节核对一致）到 runtime/backup/w31024076992189_20270102_202623 后，原目录改名隔离为 w31024076992189_quarantine_20270102_202623（可逆，未删除任何文件）。验证：隔离后 API 登录进干净地图 46408649846461 成功（FPS 224，无崩溃，大厅地图列表 28→27 张）。结论：崩溃源在地图数据而非游戏程序文件——重装游戏不会清理 AppData 地图数据，治不了本因；版本通用性演练应走 tools/version_rebase.py（11 锚点）而非重装。
+- 新增/更新证据 ID：
+
+
 ### 2027-01-02 19:34:48 — EV-API-LOGIN-LOOP
 
 重复登录进图+快速坐标插模稳定性验证 3/3 全绿：boot_ms [32477,31762,31980] mean 32073；insert_wall_ms [13.54,19.35,23.79] mean 18.9（Lua 侧 ~2ms）；每轮 sub=1/fin=true/贴图正常。新发现并修复：①冷启动登录重试门槛 30s→8s（54.2s→31.7s）；②brief.map_state 进图瞬间超时改 2 次重试；③坐标对象挂载必须走 Model 包装层 cmp:SetCustomModel(true)+cmp:SetModel，裸 smc:SetModel 冷缓存回退 sub=3；④进程重启重置 objid 分配器 + GO:Destroy 渲染幽灵 → 同 id 复用导致 sub=3 持续失败，每轮哨兵推进 id 后 3/3 全绿。⚠️ 遗留：GO:Destroy 只删逻辑 GameObject，渲染 Shino 仍累积（真正幽灵模型），候选 ClientActor.RemoveActorBody 未标定严禁盲调。
